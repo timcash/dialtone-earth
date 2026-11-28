@@ -84,3 +84,17 @@ This repository follows [`timcash/template`](https://github.com/timcash/template
 Old monorepo `src/plugins/*` and `dialtone_mod` launchers have been removed in favor of Dialtone v0.5.5+ standalone per-repo blob-binary plugins (`dialtone install shell --repo timcash/dialtone-shell`, stdio RPC, SHA-256 `iroh-blobs` digests).
 
 See [`docs/plugins-and-live-gateway.md`](docs/plugins-and-live-gateway.md) for the plugin workflow, read-only origin bridge (`registry/scripts/mesh-origin-bridge.mjs`), and live `metal.dialtone.earth` E2E test (`pnpm --dir registry test:live`).
+
+## 7. Agent & Kiosk Self Sign-In (`POST /api/auth/agent-login`)
+
+Trusted worker and kiosk nodes can obtain a normal `dialtone_session` cookie without human typing using Ed25519 challenge signatures from `timcash/auth`:
+
+- `POST /api/auth/agent-login`: accepts JSON `{node, host, ts, nonce, sig}` where `sig` is base64 Ed25519 over `agent-login-v1|host|node|ts|nonce`. Requires `host` to match the request host, `ts` within 60 seconds, a single-use `nonce` tracked in `DIALTONE_AUTH_TOKENS` under `agent-nonce:<nonce>`, and a public key configured in the plain `AGENT_LOGIN_KEYS` var. Issues the normal `dialtone_session` cookie for the owner entry in `MAGIC_LINK_ALLOWLIST` with session ID prefix `agent-<node>`. Returns `404` when `AGENT_LOGIN_KEYS` is empty or unset, and `401` on invalid requests.
+- `GET /api/auth/me`: returns `{signed_in, subject, via}` for the current session cookie.
+
+### One-Time Setup Required by Tim
+
+1. On each node that should sign in automatically, run `auth site key init --node <node>` in `timcash/auth` to create its Ed25519 keypair and print its public key.
+2. Set the `AGENT_LOGIN_KEYS` plain Worker var on the `test.dialtone.earth` Worker to `{"<node>":"<base64-public-key>",...}`.
+3. Deploy the test Worker after reviewing `feat/agent-login`.
+

@@ -15,6 +15,9 @@
       "name": "SEND_EMAIL"
     }
   ],
+  "vars": {
+    "AGENT_LOGIN_KEYS": ""
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
