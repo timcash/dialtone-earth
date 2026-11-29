@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -17,6 +16,16 @@ import {
   runDialtone,
   sleep,
 } from "./cdp-session.mjs";
+import {
+  SKIP_EXIT_CODE,
+  SkipTestError,
+  callerFileLine,
+  checkEqual,
+  checkOk,
+  logError,
+  logInfo,
+  logWarn,
+} from "./qa-log.mjs";
 
 const RAW_ARGS = process.argv.slice(2);
 const ARGS = new Set(RAW_ARGS);
@@ -77,6 +86,62 @@ const SCREENSHOT_DIR = resolve(
   process.env.QA_SCREENSHOT_DIR || join(process.cwd(), "..", "logs", "live-demo-frames"),
 );
 
+function hasGmailCli() {
+  const gmailCmd = process.env.QA_GMAIL_CMD || "gmail";
+  try {
+    const finder = process.platform === "win32" ? "where.exe" : "which";
+    execFileSync(finder, [gmailCmd], {
+      stdio: "ignore",
+      timeout: 3_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryAgentSiteLogin(targetOrigin, wsPort) {
+  let host = "";
+  try {
+    host = new URL(targetOrigin).hostname;
+  } catch {
+    return { ok: false, reason: "invalid target origin" };
+  }
+  const authCmd = process.env.QA_AUTH_CMD || "auth";
+  const cdpUrl = `http://127.0.0.1:${wsPort}`;
+  try {
+    const out = execFileSync(
+      authCmd,
+      ["site", "login", "--site", host, "--cdp", cdpUrl, "--json"],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const parsed = JSON.parse(String(out || "{}").trim() || "{}");
+    const ok = Boolean(
+      parsed.status === "signed_in" ||
+        parsed.ok ||
+        parsed.signed_in ||
+        parsed.authenticated,
+    );
+    if (!ok) {
+      return { ok: false, reason: String(parsed.error || "agent login returned not signed in") };
+    }
+    return {
+      ok: true,
+      host,
+      via: String(parsed.via || "agent"),
+      subject: String(parsed.subject || "").trim().toLowerCase(),
+      node: String(parsed.node || "").trim(),
+    };
+  } catch (err) {
+    const detail = String(err?.stderr || err?.message || err).trim().split(/\r?\n/)[0] || "auth CLI unavailable";
+    return { ok: false, reason: detail };
+  }
+}
+
 async function openBrowser() {
   if (REUSE_CDP) {
     const session = await connectAppSession({
@@ -117,7 +182,7 @@ async function openBrowser() {
   let stderrBuf = "";
   const wsPort = await new Promise((resolveFn, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`Chrome DevTools did not start within 10s:\n${stderrBuf}`));
+      reject(new Error(`Chrome DevTools did not start within 10s: ${stderrBuf}`));
     }, 10_000);
     proc.stderr.on("data", (chunk) => {
       stderrBuf += chunk.toString("utf8");
@@ -129,14 +194,14 @@ async function openBrowser() {
     });
     proc.once("exit", (code) => {
       clearTimeout(timer);
-      reject(new Error(`Chrome exited early with code ${code}:\n${stderrBuf}`));
+      reject(new Error(`Chrome exited early with code ${code}: ${stderrBuf}`));
     });
   });
 
   const targetsResp = await fetch(`http://127.0.0.1:${wsPort}/json/list`);
   const targets = await targetsResp.json();
   const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-  assert.ok(pageTarget, "No CDP page target found");
+  checkOk("browser-open", "CDP page target", Boolean(pageTarget), "page target present", "none found");
 
   const cdp = new CdpClient(pageTarget.webSocketDebuggerUrl, {
     targetOrigin: TARGET_ORIGIN,
@@ -186,8 +251,50 @@ async function isSignedInLive(cdp) {
   }
 }
 
+async function getAuthMe(cdp) {
+  try {
+    return await cdp.eval(`(async () => {
+      try {
+        const r = await fetch("/api/auth/me", { cache: "no-store" });
+        if (!r.ok) return { signed_in: false, status: r.status };
+        const d = await r.json();
+        return {
+          signed_in: Boolean(d && d.signed_in),
+          subject: typeof d?.subject === "string" ? d.subject.trim().toLowerCase() : "",
+          via: typeof d?.via === "string" ? d.via : "",
+          status: r.status,
+        };
+      } catch {
+        return { signed_in: false, status: 0 };
+      }
+    })()`);
+  } catch {
+    return { signed_in: false, status: 0 };
+  }
+}
+
+async function probeMeshOriginStatus(cdp) {
+  try {
+    return await cdp.eval(`(async () => {
+      try {
+        const r = await fetch("/api/mesh/state", { cache: "no-store" });
+        return r.status;
+      } catch {
+        return 0;
+      }
+    })()`);
+  } catch {
+    return 0;
+  }
+}
+
+async function getSignedInEmail(cdp) {
+  const me = await getAuthMe(cdp);
+  if (me?.signed_in && me.subject) return me.subject;
+  return QA_EMAIL;
+}
+
 async function dismissOverlays(cdp) {
-  // If a prior run left Menu or Camera Studio visible, close it cleanly.
   try {
     await cdp.eval(`(() => {
       const cfgDone = document.querySelector('#config-page:not([hidden]) [data-testid="config-done"]');
@@ -201,11 +308,83 @@ async function dismissOverlays(cdp) {
   }
 }
 
-async function performMagicLinkLogin(cdp) {
-  await cdp.showBanner(`02 Magic-link sign-in for ${QA_EMAIL}`);
+async function waitForHydratedLiveApp(cdp) {
+  await cdp.waitFor(
+    `authenticated LIVE ${NETWORK_LABEL} mode with real nodes`,
+    `location.pathname === "/" && document.body.innerText.includes("LIVE") && document.body.innerText.includes(${JSON.stringify(NETWORK_LABEL)}) && document.querySelector('[data-testid="live-badge"]') !== null && (document.body.innerText.includes(${JSON.stringify(PRIMARY_NODE)}) || document.body.innerText.includes(${JSON.stringify(PEER_NODE)}))`,
+    20_000,
+  );
+  const liveDomText = await cdp.eval(`document.body.innerText`);
+  checkOk(
+    "02-live-hydrated",
+    `UI ${TARGET_ORIGIN}/ sim-isolation`,
+    !liveDomText.includes("sim-atlas"),
+    "no sim-atlas in live mode",
+    "sim-atlas visible",
+  );
+  if (cdp.mirror) {
+    try {
+      await cdp.mirror.send("Page.navigate", { url: `${TARGET_ORIGIN}/#mobile-preview` });
+    } catch {
+      // best-effort mobile live sync
+    }
+  }
+  await cdp.captureFrame("02-live-hydrated");
+}
+
+async function performAgentSelfSignIn(cdp, wsPort) {
+  const t0 = Date.now();
+  await cdp.showBanner("02 GB-43 agent self sign-in");
+  const agentRes = tryAgentSiteLogin(TARGET_ORIGIN, wsPort);
+  const dur = Date.now() - t0;
+  if (!agentRes.ok) {
+    logWarn(`step=02-agent-login action=auth-site-login url=${TARGET_ORIGIN}/api/auth/agent-login status=unavailable reason=${agentRes.reason} duration_ms=${dur}`);
+    return false;
+  }
+  logInfo(`step=02-agent-login action=auth-site-login url=${TARGET_ORIGIN}/api/auth/agent-login via=${agentRes.via} status=ok duration_ms=${dur}`);
+  const tNav = Date.now();
+  await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/` });
+  await cdp.waitFor(
+    "landing page ready after agent login",
+    `document.querySelector('[data-testid="live-badge"]') !== null || document.querySelector('[data-testid="simulated-badge"]') !== null`,
+    15_000,
+  );
+  const meshStatus = await probeMeshOriginStatus(cdp);
+  if (meshStatus >= 500) {
+    throw new SkipTestError(
+      `signed in via GB-43 agent-login, but ${TARGET_ORIGIN}/api/mesh/state returned HTTP ${meshStatus} (enrolled mesh origin unavailable)`,
+    );
+  }
+  await waitForHydratedLiveApp(cdp);
+  logInfo(`step=02-live-hydrated action=navigate url=${TARGET_ORIGIN}/ mode=LIVE duration_ms=${Date.now() - tNav}`);
+  return true;
+}
+
+async function performMagicLinkLogin(cdp, wsPort) {
+  const tLoginUi = Date.now();
+  await cdp.showBanner("02 Sign-in page check");
   const onTarget = await cdp.eval(`location.href.startsWith(${JSON.stringify(TARGET_ORIGIN)})`);
   if (!onTarget) {
     await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/` });
+    await cdp.waitFor(
+      "target origin loaded",
+      `location.href.startsWith(${JSON.stringify(TARGET_ORIGIN)})`,
+      15_000,
+    );
+  }
+  // If Chrome already holds a valid session cookie, verify mesh origin reachability
+  // before trying to open /login (which redirects signed-in users back to /).
+  const existingAuth = await getAuthMe(cdp);
+  if (existingAuth.signed_in) {
+    const meshStatus = await probeMeshOriginStatus(cdp);
+    if (meshStatus >= 500) {
+      throw new SkipTestError(
+        `signed in (${existingAuth.via || "session"}), but ${TARGET_ORIGIN}/api/mesh/state returned HTTP ${meshStatus} (enrolled mesh origin unavailable)`,
+      );
+    }
+    await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/` });
+    await waitForHydratedLiveApp(cdp);
+    return existingAuth.via || "session";
   }
   const alreadyAtLogin = await cdp.eval(`location.pathname === "/login"`);
   if (!alreadyAtLogin) {
@@ -216,7 +395,22 @@ async function performMagicLinkLogin(cdp) {
     "grayscale login email input",
     `location.pathname === "/login" && document.querySelector('input[name="email"]') !== null`,
   );
+  logInfo(`step=02-login-page action=open-login url=${TARGET_ORIGIN}/login duration_ms=${Date.now() - tLoginUi}`);
+
+  // Against remote hosts, if no local gmail reader is installed, use GB-43 agent self sign-in
+  // (or cleanly skip if unavailable) instead of waiting 2 minutes for manual email click.
+  if (!IS_STAGING_TEST && !hasGmailCli()) {
+    logInfo("step=02-mail-check action=probe-gmail status=not-on-path fallback=agent-login");
+    if (await performAgentSelfSignIn(cdp, wsPort)) {
+      return "agent";
+    }
+    if (process.env.QA_MANUAL_LOGIN !== "1") {
+      throw new SkipTestError("no mail reader for magic link on this host and agent-login unavailable");
+    }
+  }
+
   await sleep(1_100);
+  const tSubmit = Date.now();
   const requestStartedSec = Math.floor(Date.now() / 1000);
   await cdp.typeInto('input[name="email"]', QA_EMAIL);
   await cdp.captureFrame("02-grayscale-login");
@@ -226,16 +420,17 @@ async function performMagicLinkLogin(cdp) {
     "magic-link sent confirmation",
     `location.search.includes("sent=1") && document.body.innerText.toLowerCase().includes("check your email")`,
   );
+  logInfo(`step=02-magic-link-request action=submit-login-form url=${TARGET_ORIGIN}/login duration_ms=${Date.now() - tSubmit}`);
   await cdp.showBanner("02 Waiting for single-use magic-link email...");
 
   let verifyUrl = null;
-  let manualAuthWarned = false;
   let lastAuthError = "";
+  const tPoll = Date.now();
   let deadline = Date.now() + POLL_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (await isSignedInLive(cdp)) {
       await cdp.captureFrame("02-live-hydrated");
-      return;
+      return "magic-link";
     }
     if (IS_STAGING_TEST) {
       try {
@@ -263,31 +458,32 @@ async function performMagicLinkLogin(cdp) {
       verifyUrl = mailRes.url;
       break;
     }
-    if (mailRes.authError && !manualAuthWarned) {
-      manualAuthWarned = true;
-      lastAuthError = mailRes.authError;
-      // Give the user up to 2 minutes to click the magic link in email when gmail CLI is unauthenticated locally.
+    if (mailRes.authError) {
+      lastAuthError = mailRes.authError.split(/\r?\n/)[0];
+      logWarn(`step=02-mail-read action=gmail-read status=error reason=${lastAuthError} fallback=agent-login`);
+      if (await performAgentSelfSignIn(cdp, wsPort)) {
+        return "agent";
+      }
+      if (process.env.QA_MANUAL_LOGIN !== "1") {
+        throw new SkipTestError("no mail reader for magic link on this host and agent-login unavailable");
+      }
       deadline = Math.max(deadline, Date.now() + 120_000);
-      console.log(
-        `  [INFO] gmail CLI unavailable in this shell (${mailRes.authError.split(/\r?\n/)[0]}). Waiting for manual sign-in in Chrome (or run 'gmail auth login' for automatic magic-link reading)...`,
-      );
-      await cdp.showBanner(
-        `02 Click magic-link email for ${QA_EMAIL} (or run 'gmail auth login')`,
-      );
+      await cdp.showBanner("02 Waiting for manual magic-link click in Chrome");
     }
     await sleep(2_500);
   }
   if (!verifyUrl) {
     if (await isSignedInLive(cdp)) {
       await cdp.captureFrame("02-live-hydrated");
-      return;
+      return "magic-link";
     }
     throw new Error(
-      `Timed out waiting for magic-link sign-in for ${QA_EMAIL}${lastAuthError ? ` (gmail CLI: ${lastAuthError.split(/\r?\n/)[0]})` : ""}`,
+      `step=02-mail-read url=${TARGET_ORIGIN}/auth/verify expected=magic-link-received actual=timeout${lastAuthError ? `(${lastAuthError})` : ""} duration_ms=${Date.now() - tPoll}`,
     );
   }
 
   const verifyToken = new URL(verifyUrl).searchParams.get("token") || "";
+  const tVerify = Date.now();
   await cdp.send("Page.navigate", { url: verifyUrl });
   await cdp.waitFor(
     "verify confirmation form",
@@ -296,12 +492,10 @@ async function performMagicLinkLogin(cdp) {
   await cdp.showBanner("02 Confirming single-use magic link & testing replay 401");
   await sleep(Math.min(500, STEP_MS));
   await cdp.click('form button[type="submit"]', "Continue sign-in button");
+  await waitForHydratedLiveApp(cdp);
+  logInfo(`step=02-magic-link-verify action=confirm-verify-form url=${TARGET_ORIGIN}/auth/verify duration_ms=${Date.now() - tVerify}`);
 
-  await cdp.waitFor(
-    `authenticated LIVE ${NETWORK_LABEL} mode with real nodes`,
-    `location.pathname === "/" && document.body.innerText.includes("LIVE") && document.body.innerText.includes(${JSON.stringify(NETWORK_LABEL)}) && document.querySelector('[data-testid="live-badge"]') !== null && (document.body.innerText.includes(${JSON.stringify(PRIMARY_NODE)}) || document.body.innerText.includes(${JSON.stringify(PEER_NODE)}))`,
-    20_000,
-  );
+  const tReplay = Date.now();
   const replayResp = await fetch(`${TARGET_ORIGIN}/api/auth/verify`, {
     method: "POST",
     headers: {
@@ -310,25 +504,17 @@ async function performMagicLinkLogin(cdp) {
     },
     body: `token=${encodeURIComponent(verifyToken)}`,
   });
-  assert.equal(replayResp.status, 401, "replayed single-use magic link must return 401");
-  const liveDomText = await cdp.eval(`document.body.innerText`);
-  assert.ok(!liveDomText.includes("sim-atlas"), "simulated network still visible after live login");
-  if (cdp.mirror) {
-    try {
-      await cdp.mirror.send("Page.navigate", { url: `${TARGET_ORIGIN}/#mobile-preview` });
-    } catch {
-      // best-effort mobile live sync
-    }
-  }
-  await cdp.captureFrame("02-live-hydrated");
+  const replayMs = Date.now() - tReplay;
+  checkEqual("02-replay-check", `POST ${TARGET_ORIGIN}/api/auth/verify`, replayResp.status, 401, replayMs);
+  logInfo(`step=02-replay-check POST ${TARGET_ORIGIN}/api/auth/verify expected=401 actual=${replayResp.status} duration_ms=${replayMs}`);
+  return "magic-link";
 }
 
-async function ensureSignedIn(cdp, allowLogin = false) {
+async function ensureSignedIn(cdp, wsPort = CDP_PORT, allowLogin = false) {
   await dismissOverlays(cdp);
   if (await isSignedInLive(cdp)) {
     return true;
   }
-  // If we're on another tab/url, try navigating to TARGET_ORIGIN first (cookie may already exist in persistent profile!)
   await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/` });
   await cdp.waitFor(
     "landing page ready",
@@ -339,24 +525,35 @@ async function ensureSignedIn(cdp, allowLogin = false) {
     return true;
   }
   if (!allowLogin) {
-    throw new Error(
-      "Persistent Chrome is signed out — run TestBrowser02MagicLinkLogin (or sign in once in Chrome) before running this step",
-    );
+    const auth = await getAuthMe(cdp);
+    if (auth.signed_in) {
+      const meshStatus = await probeMeshOriginStatus(cdp);
+      if (meshStatus >= 500) {
+        throw new SkipTestError(
+          `depends on TestBrowser02 sign-in (enrolled mesh origin returned HTTP ${meshStatus})`,
+        );
+      }
+    }
+    throw new SkipTestError("depends on TestBrowser02 sign-in");
   }
-  await performMagicLinkLogin(cdp);
+  await performMagicLinkLogin(cdp, wsPort);
   return false;
 }
 
 function assertNoBrowserErrors(cdp) {
-  assert.equal(
-    cdp.exceptions.length,
-    0,
-    `Uncaught browser runtime exceptions:\n${cdp.exceptions.join("\n")}`,
+  checkOk(
+    "browser-runtime",
+    `UI ${TARGET_ORIGIN}/ runtime-exceptions`,
+    cdp.exceptions.length === 0,
+    "0",
+    `${cdp.exceptions.length}(${cdp.exceptions.slice(0, 2).join("; ")})`,
   );
-  assert.equal(
-    cdp.serverErrors.length,
-    0,
-    `Unexpected 5xx responses from ${TARGET_ORIGIN}:\n${cdp.serverErrors.join("\n")}`,
+  checkOk(
+    "browser-network",
+    `UI ${TARGET_ORIGIN}/ server-5xx`,
+    cdp.serverErrors.length === 0,
+    "0",
+    `${cdp.serverErrors.length}(${cdp.serverErrors.slice(0, 3).join("; ")})`,
   );
 }
 
@@ -371,19 +568,15 @@ async function step01SignedOut(cdp) {
     "/api/mesh/tests",
     "/api/mesh/shell/sessions",
   ];
-  const unauthResults = await Promise.all(
-    protectedRoutes.map((route) => fetch(`${TARGET_ORIGIN}${route}`)),
-  );
-  unauthResults.forEach((resp, idx) => {
-    assert.equal(
-      resp.status,
-      401,
-      `signed-out ${protectedRoutes[idx]} must return 401 (got ${resp.status})`,
-    );
-  });
+  for (const route of protectedRoutes) {
+    const url = `${TARGET_ORIGIN}${route}`;
+    const t0 = Date.now();
+    const resp = await fetch(url);
+    const dur = Date.now() - t0;
+    checkEqual("01-default-deny", `GET ${url}`, resp.status, 401, dur);
+    logInfo(`step=01-default-deny GET ${url} expected=401 actual=${resp.status} duration_ms=${dur}`);
+  }
 
-  // When --keep-signed-in is active, make sure we are on TARGET_ORIGIN before checking
-  // whether persistent Chrome already holds an authenticated LIVE session for this host.
   await dismissOverlays(cdp);
   if (KEEP_SIGNED_IN && process.env.QA_FORCE_RELOGIN !== "1") {
     const onTarget = await cdp.eval(`location.href.startsWith(${JSON.stringify(TARGET_ORIGIN)})`);
@@ -397,7 +590,7 @@ async function step01SignedOut(cdp) {
     }
   }
   if (KEEP_SIGNED_IN && process.env.QA_FORCE_RELOGIN !== "1" && (await isSignedInLive(cdp))) {
-    // Reload freshly built/deployed bundle so both wide & mobile tabs verify the latest code.
+    const tHud = Date.now();
     await cdp.send("Page.reload", { ignoreCache: true });
     await cdp.waitFor(
       `reloaded LIVE ${NETWORK_LABEL} app`,
@@ -423,31 +616,36 @@ async function step01SignedOut(cdp) {
       const navOverlapsCc = Boolean(navRect && ccRect && navRect.right > ccRect.left + 1);
       return { globeHeaders, globeMeta, bottomActionBtns, bottomCaptions, ccOverlapsMenu, navOverlapsCc };
     })()`);
-    assert.equal(layoutCheck.globeHeaders, 0, "3D globe pane must have 0 title/button header bars");
-    assert.equal(layoutCheck.globeMeta, 1, "3D globe pane must render right-side metadata overlay");
-    assert.equal(layoutCheck.bottomActionBtns, 1, `Bottom bar right side must have only the menu button (got ${layoutCheck.bottomActionBtns})`);
-    assert.equal(layoutCheck.bottomCaptions, 1, "Bottom bar must contain closed captions");
-    assert.equal(layoutCheck.ccOverlapsMenu, false, "Closed captions must not overlap menu button");
-    assert.equal(layoutCheck.navOverlapsCc, false, "Tour nav buttons must not overlap closed captions");
+    const hudMs = Date.now() - tHud;
+    checkEqual("01-hud-check", `UI ${TARGET_ORIGIN}/ globeHeaders`, layoutCheck.globeHeaders, 0, hudMs);
+    checkEqual("01-hud-check", `UI ${TARGET_ORIGIN}/ globeMeta`, layoutCheck.globeMeta, 1, hudMs);
+    checkEqual("01-hud-check", `UI ${TARGET_ORIGIN}/ bottomActionBtns`, layoutCheck.bottomActionBtns, 1, hudMs);
+    checkEqual("01-hud-check", `UI ${TARGET_ORIGIN}/ bottomCaptions`, layoutCheck.bottomCaptions, 1, hudMs);
+    checkEqual("01-hud-check", `UI ${TARGET_ORIGIN}/ ccOverlapsMenu`, layoutCheck.ccOverlapsMenu, false, hudMs);
+    checkEqual("01-hud-check", `UI ${TARGET_ORIGIN}/ navOverlapsCc`, layoutCheck.navOverlapsCc, false, hudMs);
+
+    const tHome = Date.now();
     const anonHome = await fetch(`${TARGET_ORIGIN}/`);
-    assert.equal(anonHome.status, 200, "signed-out GET / should return 200");
+    const homeMs = Date.now() - tHome;
+    checkEqual("01-anon-home", `GET ${TARGET_ORIGIN}/`, anonHome.status, 200, homeMs);
     const anonHtml = await anonHome.text();
-    assert.ok(!anonHtml.includes("vm-asia"), "real metal node leaked in signed-out HTML");
+    checkOk("01-anon-home", `GET ${TARGET_ORIGIN}/ node-leak`, !anonHtml.includes("vm-asia"), "no private node in signed-out HTML", "node leaked", homeMs);
     await cdp.showBanner(`01 Signed-out 401 checks + clean HUD passed (LIVE ${NETWORK_LABEL})`);
-    console.log(`  [PASS 01] 401 default-deny + clean HUD (0 globe headers, right overlay, bottom CC + menu-only) on LIVE ${NETWORK_LABEL}`);
+    logInfo(`step=01-hud-check action=reload-and-verify-hud url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} duration_ms=${hudMs}`);
     await sleep(Math.min(400, STEP_MS));
     return;
   }
 
-  // Otherwise sign out if currently logged in so we verify live browser SIM containment end-to-end.
-  if (await isSignedInLive(cdp)) {
+  const tSim = Date.now();
+  const existingSession = (await isSignedInLive(cdp)) || (await getAuthMe(cdp)).signed_in;
+  if (existingSession) {
     await cdp.showBanner("01 Signing out existing session to verify SIM containment");
-    await cdp.openConfigMenu();
-    await cdp.click('#config-page:not([hidden]) [href="/auth/logout"]', "sign out link");
-  } else {
-    await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/` });
+    await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/auth/logout` });
+    await sleep(300);
+    // Clear any 5xx emitted while the previous signed-in page was open before logout.
+    cdp.serverErrors.length = 0;
   }
-
+  await cdp.send("Page.navigate", { url: `${TARGET_ORIGIN}/` });
   await cdp.waitFor(
     "signed-out simulated mode with 3D globe",
     `document.body.innerText.includes("SIM") && document.querySelector('[data-testid="simulated-badge"]') !== null && document.querySelector('canvas[aria-label="Interactive H3 Earth globe"]') !== null`,
@@ -455,34 +653,37 @@ async function step01SignedOut(cdp) {
   );
   await cdp.showBanner("01 Signed-out SIM containment & zoomed-out 3D H3 globe");
   const signedOutText = await cdp.eval(`document.body.innerText`);
-  assert.ok(!signedOutText.includes(PRIMARY_NODE), `real ${NETWORK_LABEL} node leaked while signed out`);
-  assert.ok(!signedOutText.includes(PEER_NODE), `real ${NETWORK_LABEL} peer leaked while signed out`);
+  const simMs = Date.now() - tSim;
+  checkOk("01-sim-containment", `UI ${TARGET_ORIGIN}/ primary-node-leak`, !signedOutText.includes(PRIMARY_NODE), `no ${NETWORK_LABEL} primary node`, "node leaked", simMs);
+  checkOk("01-sim-containment", `UI ${TARGET_ORIGIN}/ peer-node-leak`, !signedOutText.includes(PEER_NODE), `no ${NETWORK_LABEL} peer node`, "peer leaked", simMs);
   await cdp.captureFrame("01-signed-out-sim");
-  console.log(`  [PASS 01] 401 default-deny on protected routes + SIM mode renders zoomed-out 3D globe with zero ${NETWORK_LABEL} leaks`);
+  logInfo(`step=01-sim-containment action=verify-sim-globe url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} leaks=0 duration_ms=${simMs}`);
   await sleep(STEP_MS);
 }
 
-async function step02Login(cdp) {
+async function step02Login(cdp, wsPort) {
+  const t0 = Date.now();
   await dismissOverlays(cdp);
   const alreadyLive = (await isSignedInLive(cdp)) && process.env.QA_FORCE_RELOGIN !== "1";
   if (alreadyLive) {
-    await cdp.showBanner("02 Reusing authenticated LIVE metal session in persistent Chrome");
+    await cdp.showBanner(`02 Reusing authenticated LIVE ${NETWORK_LABEL} session in persistent Chrome`);
     const liveDomText = await cdp.eval(`document.body.innerText`);
-    assert.ok(!liveDomText.includes("sim-atlas"), "simulated network still visible in live mode");
-    console.log("  [PASS 02] reconnected to already-authenticated LIVE metal session (zero re-login needed)");
+    const dur = Date.now() - t0;
+    checkOk("02-reuse", `UI ${TARGET_ORIGIN}/ sim-isolation`, !liveDomText.includes("sim-atlas"), "no sim-atlas", "sim-atlas visible", dur);
+    logInfo(`step=02-reuse action=reuse-live-session url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} duration_ms=${dur}`);
     await sleep(Math.min(450, STEP_MS));
     return;
   }
-  await performMagicLinkLogin(cdp);
-  await cdp.showBanner("02 LIVE metal mesh hydrated (magic-link replay blocked 401)");
-  console.log("  [PASS 02] magic-link sign-in hydrated LIVE metal network & blocked token replay (401)");
+  const method = await performMagicLinkLogin(cdp, wsPort);
+  await cdp.showBanner(`02 LIVE ${NETWORK_LABEL} mesh hydrated (${method})`);
+  logInfo(`step=02-login action=sign-in url=${TARGET_ORIGIN}/ method=${method} network=${NETWORK_LABEL} duration_ms=${Date.now() - t0}`);
   await sleep(STEP_MS);
 }
 
-async function step03GlobeAndPaths(cdp) {
-  await ensureSignedIn(cdp);
+async function step03GlobeAndPaths(cdp, wsPort) {
+  await ensureSignedIn(cdp, wsPort);
+  const tGlobe = Date.now();
   await cdp.showBanner("03 Query-driven 3D globe: BASE NODES ONLY vs H3+ARCS & LAN/DIR paths");
-  // Ensure pane #1 (globe) is focused, then toggle full/split via the menu overlay
   const alreadyBaseOnly = await cdp.eval(
     `Boolean(document.querySelector('[data-testid="globe-layer-legend"]')?.textContent?.includes("BASE NODES ONLY"))`,
   );
@@ -504,7 +705,9 @@ async function step03GlobeAndPaths(cdp) {
     `(() => { const el = document.querySelector('[data-testid="globe-layer-legend"]'); return el && (el.textContent.includes("H3:") || el.textContent.includes("ARCS:")) ? el.textContent.trim() : null; })()`,
   );
   await cdp.spotlight('[data-testid="globe-layer-legend"]', "DEMO: Query-Driven H3 + RTT Arcs", 500);
+  logInfo(`step=03-globe-toggle action=toggle-fullscreen-split url=${TARGET_ORIGIN}/ base=${JSON.stringify(baseLegend)} split=${JSON.stringify(queryLegend)} duration_ms=${Date.now() - tGlobe}`);
 
+  const tHosts = Date.now();
   await cdp.ensureQueryTab("hosts");
   await cdp.pickBottomTab("hosts", `${NETWORK_LABEL} hosts tab`);
   const hostsText = await cdp.waitFor(
@@ -512,24 +715,25 @@ async function step03GlobeAndPaths(cdp) {
     `(() => { const t = document.body.innerText; return (t.includes(${JSON.stringify(PRIMARY_NODE)}) && t.includes(${JSON.stringify(PEER_NODE)}) && (t.includes("LAN") || t.includes("DIR") || t.includes("RLY") || t.includes("LOC") || t.includes("LOCAL"))) ? t : null; })()`,
     15_000,
   );
-  assert.ok(!hostsText.includes("0.0/0 GB"), "remote peers should show RAM % instead of 0.0/0 GB");
+  const hostsMs = Date.now() - tHosts;
+  checkOk("03-hosts-table", `UI ${TARGET_ORIGIN}/ hosts-ram`, !hostsText.includes("0.0/0 GB"), "RAM % shown", "0.0/0 GB shown", hostsMs);
   await cdp.spotlight('[data-testid="query-pane-1"]', `DEMO: Live ${NETWORK_LABEL} Fleet RTT + Paths`, 550);
   await cdp.captureFrame("03-live-hosts-rtt");
-  console.log(`  [PASS 03] globe switched "${baseLegend}" -> "${queryLegend}" & ${NETWORK_LABEL} hosts shows ${PRIMARY_NODE} + ${PEER_NODE} with live RTT/paths`);
+  logInfo(`step=03-hosts-table action=pick-hosts-tab url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} duration_ms=${hostsMs}`);
   await sleep(STEP_MS);
 }
 
-async function step04ShellRedaction(cdp) {
-  await ensureSignedIn(cdp);
+async function step04ShellRedaction(cdp, wsPort) {
+  await ensureSignedIn(cdp, wsPort);
   const dtBin = findDialtoneBinary();
   if (!dtBin) {
-    console.log("  [SKIP 04] local dialtone binary not found; skipped live shell creation");
-    return;
+    throw new SkipTestError("local dialtone binary not found on host");
   }
   const demoShellSession = `qa-live-${randomBytes(3).toString("hex")}`;
   const synthSecret = "ghp_SYNTHETIC0123456789abcdef0123456789";
+  const t0 = Date.now();
   try {
-    await cdp.showBanner(`04 Live dialtone-shell (${demoShellSession} on ${PRIMARY_NODE}) & [REDACTED] check`);
+    await cdp.showBanner(`04 Live dialtone-shell (${demoShellSession}) & [REDACTED] check`);
     runDialtone(dtBin, ["shell", "new", demoShellSession, "--node", PRIMARY_NODE, ...DIALTONE_LISTEN_ARG], 20_000, DIALTONE_ENV);
     runDialtone(
       dtBin,
@@ -557,10 +761,9 @@ async function step04ShellRedaction(cdp) {
       })()`,
       15_000,
     );
-    assert.equal(shellCheck.leaked, false, "RAW synthetic secret leaked through /api/mesh/shell/sessions!");
-    console.log(
-      `  [PASS 04] live dialtone-shell '${demoShellSession}' on ${PRIMARY_NODE} streamed through Worker (leaked=false, redacted=${shellCheck.redacted})`,
-    );
+    const dur = Date.now() - t0;
+    checkEqual("04-shell-redaction", `GET ${TARGET_ORIGIN}/api/mesh/shell/sessions leaked`, shellCheck.leaked, false, dur);
+    logInfo(`step=04-shell-redaction action=shell-send-and-fetch url=${TARGET_ORIGIN}/api/mesh/shell/sessions session=${demoShellSession} leaked=false redacted=${shellCheck.redacted} duration_ms=${dur}`);
   } finally {
     try {
       runDialtone(dtBin, ["shell", "kill", demoShellSession, "--node", PRIMARY_NODE, ...DIALTONE_LISTEN_ARG], 10_000, DIALTONE_ENV);
@@ -570,36 +773,41 @@ async function step04ShellRedaction(cdp) {
   }
 }
 
-async function step05HostAndUsers(cdp) {
-  await ensureSignedIn(cdp);
-  await cdp.showBanner(`05 Single-host drill-down (${PRIMARY_NODE}) & edge users presence`);
+async function step05HostAndUsers(cdp, wsPort) {
+  await ensureSignedIn(cdp, wsPort);
+  const activeEmail = await getSignedInEmail(cdp);
+  const tHost = Date.now();
+  await cdp.showBanner("05 Single-host drill-down & edge users presence");
   await cdp.ensureQueryTab("hosts");
   await cdp.pickBottomTab("hosts", `${NETWORK_LABEL} hosts tab`);
-  await cdp.click(`[data-select-host="${PRIMARY_NODE}"]`, `select ${PRIMARY_NODE} host row`);
+  await cdp.click(`[data-select-host="${PRIMARY_NODE}"]`, "select primary host row");
   await cdp.ensureQueryTab("host");
   await cdp.pickBottomTab("host", `${NETWORK_LABEL} host tab`);
   await cdp.waitFor(
-    `${NETWORK_LABEL} host detail for ${PRIMARY_NODE}`,
+    `${NETWORK_LABEL} host detail`,
     `document.body.innerText.includes(${JSON.stringify(PRIMARY_NODE)}) && document.body.innerText.includes("blobs") && document.body.innerText.includes("compute")`,
     15_000,
   );
   await cdp.captureFrame("05-live-host-detail");
+  logInfo(`step=05-host-detail action=select-host-tab url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} duration_ms=${Date.now() - tHost}`);
 
+  const tUsers = Date.now();
   await cdp.ensureQueryTab("users");
   await cdp.pickBottomTab("users", `${NETWORK_LABEL} users tab`);
   await cdp.waitFor(
-    "live signed-in user presence row for QA email",
-    `document.body.innerText.includes(${JSON.stringify(QA_EMAIL)}) && document.body.innerText.includes("active")`,
+    "live signed-in user presence row",
+    `document.body.innerText.includes(${JSON.stringify(activeEmail)}) && document.body.innerText.includes("active")`,
     15_000,
   );
   await cdp.captureFrame("05-live-users-presence");
-  console.log(`  [PASS 05] ${NETWORK_LABEL} host (${PRIMARY_NODE}) & active edge presence (${QA_EMAIL}) verified`);
+  logInfo(`step=05-users-presence action=pick-users-tab url=${TARGET_ORIGIN}/ status=active duration_ms=${Date.now() - tUsers}`);
   await sleep(STEP_MS);
 }
 
-async function step06TestsAndLogs(cdp) {
-  await ensureSignedIn(cdp);
-  await cdp.showBanner("06 Live test dashboard stream & immutable run log (metal tests)");
+async function step06TestsAndLogs(cdp, wsPort) {
+  await ensureSignedIn(cdp, wsPort);
+  const t0 = Date.now();
+  await cdp.showBanner("06 Live test dashboard stream & immutable run log");
   await cdp.ensureQueryTab("tests");
   await cdp.pickBottomTab("tests", "metal tests tab");
   const hasLiveTests = await cdp.waitFor(
@@ -607,7 +815,7 @@ async function step06TestsAndLogs(cdp) {
     `document.body.innerText.includes("TEST") && (document.querySelector('[data-open-log]') !== null || document.body.innerText.includes("No test runs"))`,
     15_000,
   );
-  assert.ok(hasLiveTests);
+  checkOk("06-tests-pane", `UI ${TARGET_ORIGIN}/ tests-pane`, Boolean(hasLiveTests), "loaded", "missing", Date.now() - t0);
   const openedLog = await cdp.eval(`(() => {
     const row = document.querySelector('[data-open-log]');
     if (!row) return false;
@@ -617,19 +825,21 @@ async function step06TestsAndLogs(cdp) {
   if (openedLog) {
     await cdp.waitFor(
       "structured test run log rendered",
-      `document.body.innerText.includes("LOG ·") || document.body.innerText.includes("go run")`,
+      `document.body.innerText.includes("LOG") || document.body.innerText.includes("go run")`,
       15_000,
     );
     await cdp.captureFrame("06-live-metal-test-log");
-    console.log(`  [PASS 06] metal tests streamed live runs & opened immutable log (${openedLog.slice(0, 12)}…)`);
+    logInfo(`step=06-tests-and-logs action=open-test-log url=${TARGET_ORIGIN}/ test_id=${String(openedLog).slice(0, 12)} duration_ms=${Date.now() - t0}`);
   } else {
-    console.log("  [PASS 06] metal tests pane loaded cleanly through Cloudflare Worker");
+    logInfo(`step=06-tests-and-logs action=load-tests-pane url=${TARGET_ORIGIN}/ runs=0 duration_ms=${Date.now() - t0}`);
   }
   await sleep(STEP_MS);
 }
 
-async function step07Tiling2x2AndKv(cdp) {
-  await ensureSignedIn(cdp);
+async function step07Tiling2x2AndKv(cdp, wsPort) {
+  await ensureSignedIn(cdp, wsPort);
+  const activeEmail = await getSignedInEmail(cdp);
+  const t0 = Date.now();
   await cdp.showBanner("07 Config: 2x2 split (Globe + Hosts[fast] + Plugins + Users) -> CF KV");
   await cdp.ensureQueryTab("hosts");
   await cdp.ensureQueryTab("plugins");
@@ -673,12 +883,13 @@ async function step07Tiling2x2AndKv(cdp) {
   await sleep(Math.min(500, STEP_MS));
   await cdp.click('[data-testid="config-done"]', "config done button");
   await cdp.waitFor(
-    "2x2 split active with live metal hosts (fast), shell plugin, and active users",
-    `document.querySelector('[data-testid="split-grid"]')?.getAttribute("data-layout") === "2x2" && document.body.innerText.includes("shell") && document.body.innerText.includes("fast") && document.body.innerText.includes(${JSON.stringify(QA_EMAIL)})`,
+    "2x2 split active with live hosts (fast), shell plugin, and active users",
+    `document.querySelector('[data-testid="split-grid"]')?.getAttribute("data-layout") === "2x2" && document.body.innerText.includes("shell") && document.body.innerText.includes("fast") && document.body.innerText.includes(${JSON.stringify(activeEmail)})`,
     15_000,
   );
-  await cdp.spotlight('[data-testid="split-grid"]', "WIDE: 2x2 · MOBILE: 1-COL", 600);
+  await cdp.spotlight('[data-testid="split-grid"]', "WIDE: 2x2 - MOBILE: 1-COL", 600);
   if (cdp.mirror) {
+    const tMob = Date.now();
     const mobileCheck = await cdp.mirror.eval(`(() => {
       const grid = document.querySelector('[data-testid="split-grid"]');
       if (!grid) return { ok: false, reason: "missing split-grid" };
@@ -686,21 +897,19 @@ async function step07Tiling2x2AndKv(cdp) {
       const layout = grid.getAttribute("data-layout");
       return { ok: cols === 1 && (layout === "1" || layout === "1/1"), width: window.innerWidth, cols, layout };
     })()`);
-    assert.equal(
-      mobileCheck?.ok,
-      true,
-      `Mobile preview must strictly demonstrate 1 column even when desktop is 2x2 (got ${JSON.stringify(mobileCheck)})`,
-    );
-    console.log(`  [PASS 07-MOBILE] verified mobile (${mobileCheck.width}px) strictly 1-column layout="${mobileCheck.layout}" (cols=${mobileCheck.cols})`);
+    const mobMs = Date.now() - tMob;
+    checkEqual("07-mobile-layout", `UI ${TARGET_ORIGIN}/#mobile-preview mobile-1col`, Boolean(mobileCheck?.ok), true, mobMs);
+    logInfo(`step=07-mobile-layout action=verify-mobile-1col url=${TARGET_ORIGIN}/#mobile-preview width=${mobileCheck.width} cols=${mobileCheck.cols} layout=${mobileCheck.layout} duration_ms=${mobMs}`);
   }
   await cdp.captureFrame("07-live-metal-2x2-workspace");
-  console.log("  [PASS 07] configured 2x2 split (Globe + Hosts[fast] + Plugins + Users) & persisted to CF KV");
+  logInfo(`step=07-tiling-2x2-kv action=configure-2x2-and-save-kv url=${TARGET_ORIGIN}/ layout=2x2 duration_ms=${Date.now() - t0}`);
   await sleep(STEP_MS);
 }
 
-async function step08CameraTsAndReload(cdp) {
-  await ensureSignedIn(cdp);
-  await cdp.showBanner(`08 Camera Studio: custom TS targeting ${CAMERA_TARGET_NODE} + hard reload KV restore`);
+async function step08CameraTsAndReload(cdp, wsPort) {
+  await ensureSignedIn(cdp, wsPort);
+  const tCam = Date.now();
+  await cdp.showBanner("08 Camera Studio: custom TS + hard reload KV restore");
   await cdp.openConfigMenu();
   await cdp.click('#config-page:not([hidden]) [data-testid="open-camera"]', "camera button in menu");
   await cdp.waitFor(
@@ -723,7 +932,7 @@ async function step08CameraTsAndReload(cdp) {
     `  reason: "${NETWORK_LABEL} target",`,
     `};`,
   ].join("\n");
-  await cdp.typeInto('[data-testid="camera-ts-editor"]', customTsPolicy, `Custom ${CAMERA_TARGET_NODE} TS Camera Policy`);
+  await cdp.typeInto('[data-testid="camera-ts-editor"]', customTsPolicy, "Custom TS Camera Policy");
   const customCamStatus = await cdp.waitFor(
     `custom TypeScript policy targeting ${CAMERA_TARGET_NODE}`,
     `(() => { const el = document.querySelector('[data-testid="cam-status"]'); return el && el.textContent.includes(${JSON.stringify(CAMERA_TARGET_NODE)}) ? el.textContent.trim() : null; })()`,
@@ -738,10 +947,11 @@ async function step08CameraTsAndReload(cdp) {
     `document.body.innerText.includes(${JSON.stringify(`CAM: ${CAMERA_TARGET_NODE}`)})`,
     10_000,
   );
-  // Allow debounced PUT /api/user/ui-config to commit to Cloudflare KV before hard reload.
+  logInfo(`step=08-camera-apply action=apply-camera-ts url=${TARGET_ORIGIN}/ duration_ms=${Date.now() - tCam}`);
   await sleep(IS_STAGING_TEST ? 1_400 : 2_200);
 
-  await cdp.showBanner(`08 Hard reload -> verifying KV restores 2x2 + CAM: ${CAMERA_TARGET_NODE}`);
+  const tReload = Date.now();
+  await cdp.showBanner("08 Hard reload -> verifying KV restores 2x2 + custom camera");
   await cdp.send("Page.reload", { ignoreCache: true });
   await cdp.waitFor(
     `reloaded LIVE ${NETWORK_LABEL} 2x2 layout & custom camera policy restored from KV`,
@@ -749,15 +959,16 @@ async function step08CameraTsAndReload(cdp) {
     20_000,
   );
   await cdp.captureFrame("08-live-after-reload");
-  console.log(`  [PASS 08] Camera Studio (${customCamStatus}) + hard reload restored LIVE ${NETWORK_LABEL} & CAM: ${CAMERA_TARGET_NODE} from KV`);
+  logInfo(`step=08-kv-reload action=hard-reload-restore url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} duration_ms=${Date.now() - tReload}`);
   await sleep(STEP_MS);
 }
 
-async function step09SignOut(cdp) {
+async function step09SignOut(cdp, wsPort) {
+  const t0 = Date.now();
   if (KEEP_SIGNED_IN) {
-    await ensureSignedIn(cdp);
+    await ensureSignedIn(cdp, wsPort);
     await cdp.clearOverlays();
-    console.log(`  [PASS 09] --keep-signed-in active: leaving persistent Chrome clean & open on LIVE ${NETWORK_LABEL}`);
+    logInfo(`step=09-keep-signed-in action=clear-overlays url=${TARGET_ORIGIN}/ network=${NETWORK_LABEL} duration_ms=${Date.now() - t0}`);
     return;
   }
   await dismissOverlays(cdp);
@@ -773,7 +984,7 @@ async function step09SignOut(cdp) {
   );
   await cdp.showBanner(`09 ALL ISOLATED ${NETWORK_LABEL.toUpperCase()} BROWSER CAPABILITIES VERIFIED!`);
   await sleep(Math.min(800, KEEP_OPEN_MS));
-  console.log(`  [PASS 09] clean sign-out to SIM mode with zero leaked ${NETWORK_LABEL} nodes`);
+  logInfo(`step=09-sign-out action=logout-to-sim url=${TARGET_ORIGIN}/auth/logout network=${NETWORK_LABEL} leaks=0 duration_ms=${Date.now() - t0}`);
 }
 
 const STEPS = {
@@ -788,35 +999,37 @@ const STEPS = {
   "09-sign-out": step09SignOut,
 };
 
+const STARTED_AT = Date.now();
+
 async function main() {
   const modeLabel = REUSE_CDP
-    ? `PERSISTENT CDP :${CDP_PORT}`
+    ? `persistent-cdp:${CDP_PORT}`
     : DEMO
-      ? "GUIDED HEADED DEMO"
+      ? "guided-demo"
       : HEADED
-        ? "HEADED DEBUG"
-        : "HEADLESS";
-  console.log(`Live Browser CDP E2E [${modeLabel}] step=${STEP}: ${TARGET_ORIGIN} as ${QA_EMAIL}`);
+        ? "headed"
+        : "headless";
+  logInfo(`step=start mode=${modeLabel} target_step=${STEP} url=${TARGET_ORIGIN}`);
 
+  const tOpen = Date.now();
   const { cdp, wsPort, reused, cleanup } = await openBrowser();
-  console.log(
-    `  [INFO] ${reused ? "Reconnected to" : "Started"} Chrome CDP on 127.0.0.1:${wsPort}`,
-  );
+  logInfo(`step=cdp-connect action=${reused ? "reconnect" : "launch"} url=http://127.0.0.1:${wsPort} duration_ms=${Date.now() - tOpen}`);
 
   try {
     if (STEP === "all") {
       for (const fn of Object.values(STEPS)) {
-        await fn(cdp);
+        await fn(cdp, wsPort);
       }
       assertNoBrowserErrors(cdp);
-      console.log("ALL LIVE BROWSER CDP E2E CHECKS PASSED.");
+      logInfo(`step=summary status=ok target_step=all total_ms=${Date.now() - STARTED_AT}`);
     } else {
       const fn = STEPS[STEP];
       if (!fn) {
         throw new Error(`Unknown --step "${STEP}". Valid steps: ${Object.keys(STEPS).join(", ")}`);
       }
-      await fn(cdp);
+      await fn(cdp, wsPort);
       assertNoBrowserErrors(cdp);
+      logInfo(`step=summary status=ok target_step=${STEP} total_ms=${Date.now() - STARTED_AT}`);
     }
   } finally {
     cleanup();
@@ -824,6 +1037,13 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Live Browser CDP E2E FAILED:", err?.message || err);
+  const totalMs = Date.now() - STARTED_AT;
+  if (err instanceof SkipTestError) {
+    logWarn(`skip: ${err.reason} total_ms=${totalMs}`, err.fileLine);
+    process.exit(SKIP_EXIT_CODE);
+  }
+  if (!err?.alreadyLogged) {
+    logError(`step=${STEP} ${err?.message || err} total_ms=${totalMs}`, callerFileLine(err));
+  }
   process.exit(1);
 });

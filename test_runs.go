@@ -494,37 +494,27 @@ func detectLogLevel(line string) string {
 		return "ERROR"
 	case strings.Contains(trimmed, "--- SKIP:") ||
 		strings.HasPrefix(trimmed, "(!)") ||
+		strings.HasPrefix(lower, "skip:") ||
 		strings.Contains(lower, "warn:") ||
 		strings.Contains(lower, "warning:"):
-		return "WARN "
-	case strings.Contains(trimmed, "--- PASS:") ||
-		trimmed == "PASS" ||
-		strings.HasPrefix(trimmed, "✔") ||
-		strings.HasPrefix(trimmed, "ok \t") ||
-		strings.HasPrefix(trimmed, "ok  "):
-		return "PASS "
+		return "WARN"
+	case strings.HasPrefix(lower, "debug:"):
+		return "DEBUG"
 	default:
-		return "INFO "
+		return "INFO"
 	}
 }
 
 func formatLogTimestamp(eventTime string) string {
 	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(eventTime)); err == nil {
-		return t.UTC().Format("2006-01-02T15:04:05.000Z")
+		return t.In(time.Local).Format(timLogTimestampLayout)
 	}
-	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	return time.Now().In(time.Local).Format(timLogTimestampLayout)
 }
 
 func extractLineSource(root, line, fallback string) string {
 	if match := inlineSourceLocRe.FindStringSubmatch(line); len(match) == 3 {
-		file := strings.ReplaceAll(match[1], "\\", "/")
-		rootSlash := strings.TrimSuffix(strings.ReplaceAll(root, "\\", "/"), "/")
-		rootNoDrive := rootSlash
-		if len(rootNoDrive) >= 2 && rootNoDrive[1] == ':' {
-			rootNoDrive = strings.TrimPrefix(rootNoDrive[2:], "/")
-		}
-		file = strings.TrimPrefix(file, rootSlash+"/")
-		file = strings.TrimPrefix(file, rootNoDrive+"/")
+		file := normalizeLogSourcePath(root, match[1])
 		return file + ":" + match[2]
 	}
 	if fallback != "" {
@@ -533,32 +523,106 @@ func extractLineSource(root, line, fallback string) string {
 	return "test:0"
 }
 
-// formatStructuredLogOutput enriches real `go test -json` output lines with
-// UTC timestamp, log level ([INFO ]/[PASS ]/[WARN ]/[ERROR]), and file:line.
-// Synthetic test fixtures without Event.Time keep raw lines unchanged.
+func parseElapsedSecondsToMs(secText string) int64 {
+	var sec float64
+	if _, err := fmt.Sscanf(secText, "%f", &sec); err == nil && sec >= 0 {
+		return int64(sec*1000 + 0.5)
+	}
+	return 0
+}
+
+// formatStructuredLogOutput normalizes `go test -json` output into Tim's format:
+// `<RFC3339 local timestamp with ms and offset> <LEVEL> <file:line> <message>`.
+// Already-formatted lines from testlog or QA node scripts pass through unchanged
+// (with redaction and mojibake cleanup). Synthetic fixtures without Event.Time
+// keep raw lines unchanged.
 func formatStructuredLogOutput(root, eventTime, defaultSource, rawOutput string) string {
 	if strings.TrimSpace(eventTime) == "" {
 		return rawOutput
 	}
 	ts := formatLogTimestamp(eventTime)
-	hasTrailingNewline := strings.HasSuffix(rawOutput, "\n")
 	trimmed := strings.TrimSuffix(rawOutput, "\n")
 	lines := strings.Split(trimmed, "\n")
 	var out strings.Builder
-	for i, line := range lines {
-		clean := strings.TrimRight(line, "\r")
-		if strings.TrimSpace(clean) == "" {
-			if hasTrailingNewline || i < len(lines)-1 {
-				out.WriteByte('\n')
-			}
+	for _, line := range lines {
+		clean := sanitizeTestLogText(strings.TrimRight(line, "\r"))
+		if clean == "" {
 			continue
 		}
-		level := detectLogLevel(clean)
-		source := extractLineSource(root, clean, defaultSource)
-		fmt.Fprintf(&out, "%s [%s] %s | %s", ts, level, source, clean)
-		if hasTrailingNewline || i < len(lines)-1 {
-			out.WriteByte('\n')
+
+		// Pass through lines already formatted in Tim's format, either directly
+		// (e.g. from node QA scripts) or emitted via Go's t.Log (prefixed with "file.go:NN: ").
+		candidate := clean
+		if m := goTestLogPrefixRe.FindStringSubmatch(clean); len(m) == 3 {
+			if timLogLineRe.MatchString(strings.TrimSpace(m[2])) {
+				candidate = strings.TrimSpace(m[2])
+			}
 		}
+		if m := timLogLineRe.FindStringSubmatch(candidate); len(m) == 5 {
+			lineTs := m[1]
+			if strings.HasSuffix(lineTs, "Z") {
+				lineTs = formatLogTimestamp(lineTs)
+			}
+			lineLvl := normalizeLogLevel(m[2])
+			parts := strings.SplitN(m[3], ":", 2)
+			lineSrc := m[3]
+			if len(parts) == 2 {
+				lineSrc = normalizeLogSourcePath(root, parts[0]) + ":" + parts[1]
+			}
+			lineMsg := redactTestLogText(strings.TrimSpace(m[4]))
+			if lineMsg == "" {
+				continue
+			}
+			fmt.Fprintf(&out, "%s %s %s %s\n", lineTs, lineLvl, lineSrc, lineMsg)
+			continue
+		}
+
+		// Rewrite Go test runner lifecycle banners cleanly with total_ms.
+		if m := testGoBannerRunRe.FindStringSubmatch(clean); len(m) == 2 {
+			src := defaultSource
+			if src == "" {
+				src = "test:0"
+			}
+			fmt.Fprintf(&out, "%s INFO %s start %s\n", ts, src, m[1])
+			continue
+		}
+		if m := testGoBannerResultRe.FindStringSubmatch(clean); len(m) == 4 {
+			src := defaultSource
+			if src == "" {
+				src = "test:0"
+			}
+			status := strings.ToLower(m[1])
+			lvl := "INFO"
+			switch status {
+			case "fail":
+				lvl = "ERROR"
+			case "skip":
+				lvl = "WARN"
+			}
+			ms := parseElapsedSecondsToMs(m[3])
+			fmt.Fprintf(&out, "%s %s %s %s %s total_ms=%d\n", ts, lvl, src, status, m[2], ms)
+			continue
+		}
+
+		// Raw Go t.Log / t.Error / t.Skip line: extract its file:line and strip the redundant prefix.
+		source := ""
+		msg := clean
+		if m := goTestLogPrefixRe.FindStringSubmatch(clean); len(m) == 3 {
+			source = normalizeLogSourcePath(root, strings.SplitN(m[1], ":", 2)[0]) + ":" + strings.SplitN(m[1], ":", 2)[1]
+			msg = strings.TrimSpace(m[2])
+			if msg == "" {
+				continue
+			}
+		} else {
+			source = extractLineSource(root, clean, defaultSource)
+		}
+
+		level := detectLogLevel(clean)
+		msg = redactTestLogText(msg)
+		if msg == "" {
+			continue
+		}
+		fmt.Fprintf(&out, "%s %s %s %s\n", ts, level, source, msg)
 	}
 	return out.String()
 }

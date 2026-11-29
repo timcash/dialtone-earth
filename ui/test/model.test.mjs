@@ -68,21 +68,45 @@ test("groupTestsBySection splits tests into ordered functional sections", () => 
 });
 
 test("parseStructuredLogLine extracts timestamp, log level, and file:line source", () => {
+  const infoLine = parseStructuredLogLine(
+    "2026-11-28T18:33:51.519-08:00 INFO serve.go:111 starting serve",
+  );
+  assert.equal(infoLine.structured, true);
+  assert.equal(infoLine.timestamp, "2026-11-28T18:33:51.519-08:00");
+  assert.equal(infoLine.level, "INFO");
+  assert.equal(infoLine.source, "serve.go:111");
+  assert.equal(infoLine.message, "starting serve");
+
   const errLine = parseStructuredLogLine(
-    "2026-11-23T18:30:01.245Z [ERROR] registry/tests/metal-ui-e2e.test.mjs:290 | AssertionError: boom",
+    "2026-11-28T18:33:51.620-08:00 ERROR registry/scripts/qa-prod-smoke.mjs:148 step=owner-test-code expected=200 actual=401 duration_ms=91",
   );
   assert.equal(errLine.structured, true);
-  assert.equal(errLine.timestamp, "2026-11-23T18:30:01.245Z");
+  assert.equal(errLine.timestamp, "2026-11-28T18:33:51.620-08:00");
   assert.equal(errLine.level, "ERROR");
-  assert.equal(errLine.source, "registry/tests/metal-ui-e2e.test.mjs:290");
-  assert.equal(errLine.message, "AssertionError: boom");
+  assert.equal(errLine.source, "registry/scripts/qa-prod-smoke.mjs:148");
+  assert.equal(errLine.message, "step=owner-test-code expected=200 actual=401 duration_ms=91");
 
-  const passLine = parseStructuredLogLine(
+  const warnLine = parseStructuredLogLine(
+    "2026-11-28T18:33:51.700-08:00 WARN registry/scripts/qa-live-browser.mjs:276 skip: depends on TestBrowser02 sign-in total_ms=12",
+  );
+  assert.equal(warnLine.structured, true);
+  assert.equal(warnLine.level, "WARN");
+  assert.equal(warnLine.source, "registry/scripts/qa-live-browser.mjs:276");
+
+  const debugLine = parseStructuredLogLine(
+    "2026-11-28T18:33:51.705-08:00 DEBUG registry_test.go:110 probing endpoint",
+  );
+  assert.equal(debugLine.structured, true);
+  assert.equal(debugLine.level, "DEBUG");
+  assert.equal(debugLine.source, "registry_test.go:110");
+
+  // Archived legacy logs still parse cleanly.
+  const legacyLine = parseStructuredLogLine(
     "2026-11-23T18:30:01.250Z [PASS ] cli_test.go:25 | --- PASS: TestExample (0.01s)",
   );
-  assert.equal(passLine.structured, true);
-  assert.equal(passLine.level, "PASS");
-  assert.equal(passLine.source, "cli_test.go:25");
+  assert.equal(legacyLine.structured, true);
+  assert.equal(legacyLine.level, "INFO");
+  assert.equal(legacyLine.source, "cli_test.go:25");
 });
 
 test("synced browser tests classify into Synced Live Browser (CDP) section first", () => {

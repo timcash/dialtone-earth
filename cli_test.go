@@ -9,19 +9,24 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func runBrowserStep(t *testing.T, step string) {
 	t.Helper()
+	tl := newTestLogger(t)
 	if os.Getenv("DIALTONE_LIVE_CLOUDFLARE_E2E") != "1" {
-		t.Skip("run `dialtone-earth test --browser` (or set DIALTONE_LIVE_CLOUDFLARE_E2E=1) to execute synced Chrome CDP tests")
+		tl.Skip("run `dialtone-earth test --browser` (or set DIALTONE_LIVE_CLOUDFLARE_E2E=1) to execute synced Chrome CDP tests")
 	}
 	runToolInDir(t, "registry", "node", "scripts/qa-live-browser.mjs", "--step", step)
 }
@@ -67,11 +72,12 @@ func TestDialtoneEarthLiveMetalDaemonE2E(t *testing.T) {
 }
 
 func TestDialtoneEarthMetalLiveBrowserE2E(t *testing.T) {
+	tl := newTestLogger(t)
 	if os.Getenv("DIALTONE_LIVE_CLOUDFLARE_E2E") != "1" {
-		t.Skip("set DIALTONE_LIVE_CLOUDFLARE_E2E=1 (and optional QA_HEADED=1) to run live Chrome CDP login + metal UI E2E")
+		tl.Skip("set DIALTONE_LIVE_CLOUDFLARE_E2E=1 (and optional QA_HEADED=1) to run live Chrome CDP login + metal UI E2E")
 	}
 	if os.Getenv("DIALTONE_CDP_REUSE") == "1" {
-		t.Skip("covered step-by-step by TestBrowser01..09 in --browser mode")
+		tl.Skip("covered step-by-step by TestBrowser01..09 in --browser mode")
 	}
 	runToolInDir(t, "registry", "node", "scripts/qa-live-browser.mjs")
 }
@@ -129,8 +135,9 @@ func TestDialtoneEarthDiagnosticsWorker(t *testing.T) {
 }
 
 func TestProductionLiveSmoke(t *testing.T) {
+	tl := newTestLogger(t)
 	if os.Getenv("DIALTONE_VERIFY_PROD") != "1" {
-		t.Skip("runs automatically after `deploy --live` (or set DIALTONE_VERIFY_PROD=1 to test live production)")
+		tl.Skip("runs automatically after `deploy --live` (or set DIALTONE_VERIFY_PROD=1 to test live production)")
 	}
 	runToolInDir(t, "registry", "node", "scripts/qa-prod-smoke.mjs")
 }
@@ -166,7 +173,10 @@ func TestStructuredTestLogsIncludeTimestampLevelAndSource(t *testing.T) {
 	state := newTestState([]string{"TestSampleFailure"})
 	stream := strings.Join([]string{
 		`{"Time":"2026-11-23T18:30:01.100Z","Action":"run","Test":"TestSampleFailure"}`,
-		`{"Time":"2026-11-23T18:30:01.120Z","Action":"output","Test":"TestSampleFailure","Output":"starting metal channel check\n"}`,
+		`{"Time":"2026-11-23T18:30:01.110Z","Action":"output","Test":"TestSampleFailure","Output":"=== RUN   TestSampleFailure\n"}`,
+		`{"Time":"2026-11-23T18:30:01.120Z","Action":"output","Test":"TestSampleFailure","Output":"starting metal channel check \u00e2\u20ac\u201d ready \u00c2\u00b7 ok\n\n"}`,
+		`{"Time":"2026-11-23T18:30:01.180Z","Action":"output","Test":"TestSampleFailure","Output":"    testlog.go:199: 2026-11-28T18:33:51.519-08:00 INFO registry_test.go:126 step=prod-deny GET https://dialtone.earth/api/code expected=401 actual=401 duration_ms=42\n"}`,
+		`{"Time":"2026-11-23T18:30:01.210Z","Action":"output","Test":"TestSampleFailure","Output":"2026-11-28T18:33:51.610-08:00 ERROR registry/scripts/qa-prod-smoke.mjs:148 step=owner-test-code GET https://test.dialtone.earth/code expected=200 actual=401 duration_ms=91\n"}`,
 		`{"Time":"2026-11-23T18:30:01.245Z","Action":"output","Test":"TestSampleFailure","Output":"    registry/tests/metal-ui-e2e.test.mjs:290: AssertionError: expected vm-us-metal\n"}`,
 		`{"Time":"2026-11-23T18:30:01.250Z","Action":"output","Test":"TestSampleFailure","Output":"--- FAIL: TestSampleFailure (0.15s)\n"}`,
 		`{"Time":"2026-11-23T18:30:01.251Z","Action":"fail","Test":"TestSampleFailure","Elapsed":0.15}`,
@@ -183,13 +193,71 @@ func TestStructuredTestLogsIncludeTimestampLevelAndSource(t *testing.T) {
 		t.Fatalf("entry.Source = %q, want sample_test.go:3", entry.Source)
 	}
 	log := readFileString(t, filepath.Join(root, "logs", entry.TestID+".log"))
+	strictLineRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2} (DEBUG|INFO|WARN|ERROR) [A-Za-z0-9_./-]+:\d+ .+$`)
+	lines := strings.Split(strings.TrimSuffix(log, "\n"), "\n")
+	if len(lines) < 6 {
+		t.Fatalf("expected >= 6 structured log lines, got %d:\n%s", len(lines), log)
+	}
+	for i, line := range lines {
+		if !strictLineRe.MatchString(line) {
+			t.Errorf("line %d does not match Tim's log format: %q", i+1, line)
+		}
+		for _, forbidden := range []string{"[INFO ", "[ERROR]", "[WARN ", "[PASS ", " | ", "\u00c2\u00b7", "\u00e2\u20ac\u201d"} {
+			if strings.Contains(line, forbidden) {
+				t.Errorf("line %d contains legacy formatting or mojibake %q: %q", i+1, forbidden, line)
+			}
+		}
+	}
 	for _, want := range []string{
-		"2026-11-23T18:30:01.120Z [INFO ] sample_test.go:3 | starting metal channel check",
-		"2026-11-23T18:30:01.245Z [ERROR] registry/tests/metal-ui-e2e.test.mjs:290 |",
-		"2026-11-23T18:30:01.250Z [ERROR] sample_test.go:3 | --- FAIL: TestSampleFailure (0.15s)",
+		" INFO sample_test.go:3 start TestSampleFailure",
+		" INFO sample_test.go:3 starting metal channel check -- ready - ok",
+		"2026-11-28T18:33:51.519-08:00 INFO registry_test.go:126 step=prod-deny GET https://dialtone.earth/api/code expected=401 actual=401 duration_ms=42",
+		"2026-11-28T18:33:51.610-08:00 ERROR registry/scripts/qa-prod-smoke.mjs:148 step=owner-test-code GET https://test.dialtone.earth/code expected=200 actual=401 duration_ms=91",
+		" ERROR registry/tests/metal-ui-e2e.test.mjs:290 ",
+		" ERROR sample_test.go:3 fail TestSampleFailure total_ms=150",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("structured log missing %q:\n%s", want, log)
+		}
+	}
+}
+
+func TestStructuredTestLogsRedactPrivateData(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "secret_test.go"), "package main\n\nfunc TestSecretLeakGuard() {}\n")
+	state := newTestState([]string{"TestSecretLeakGuard"})
+	stream := strings.Join([]string{
+		`{"Time":"2026-11-28T18:30:01.100Z","Action":"run","Test":"TestSecretLeakGuard"}`,
+		`{"Time":"2026-11-28T18:30:01.120Z","Action":"output","Test":"TestSecretLeakGuard","Output":"Authorization: Bearer super_secret_live_token_987654\n"}`,
+		`{"Time":"2026-11-28T18:30:01.130Z","Action":"output","Test":"TestSecretLeakGuard","Output":"Cookie: dialtone_session=sess_secret_cookie_value_123\n"}`,
+		`{"Time":"2026-11-28T18:30:01.140Z","Action":"output","Test":"TestSecretLeakGuard","Output":"dialtone_session=raw_cookie_without_header_456\n"}`,
+		`{"Time":"2026-11-28T18:30:01.150Z","Action":"output","Test":"TestSecretLeakGuard","Output":"magic link https://metal.dialtone.earth/auth/verify?token=magic_single_use_tok_789\n"}`,
+		`{"Time":"2026-11-28T18:30:01.160Z","Action":"output","Test":"TestSecretLeakGuard","Output":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecretTestKeyPayload1234567890 user@host\n"}`,
+		`{"Time":"2026-11-28T18:30:01.170Z","Action":"output","Test":"TestSecretLeakGuard","Output":"ghp_SecretToken1234567890abcdef12345678\n"}`,
+		`{"Time":"2026-11-28T18:30:01.180Z","Action":"output","Test":"TestSecretLeakGuard","Output":"non-owner coworker@example.com and test@dialtone.earth vs owner timcash@gmail.com\n"}`,
+		`{"Time":"2026-11-28T18:30:01.190Z","Action":"pass","Test":"TestSecretLeakGuard","Elapsed":0.09}`,
+	}, "\n")
+	if _, err := consumeGoTestEvents(root, &state, strings.NewReader(stream), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	log := readFileString(t, filepath.Join(root, "logs", state.Tests[0].TestID+".log"))
+	for _, secret := range []string{
+		"super_secret_live_token_987654",
+		"sess_secret_cookie_value_123",
+		"raw_cookie_without_header_456",
+		"magic_single_use_tok_789",
+		"AAAAC3NzaC1lZDI1NTE5AAAAISecretTestKeyPayload1234567890",
+		"ghp_SecretToken1234567890abcdef12345678",
+		"coworker@example.com",
+		"test@dialtone.earth",
+	} {
+		if strings.Contains(log, secret) {
+			t.Errorf("private value %q leaked into test log:\n%s", secret, log)
+		}
+	}
+	for _, want := range []string{"[REDACTED]", "[REDACTED_MAGIC_LINK]", "[REDACTED_EMAIL]", "timcash@gmail.com"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("expected marker %q in redacted test log:\n%s", want, log)
 		}
 	}
 }
@@ -524,31 +592,61 @@ func TestAuthStatusIgnoresAmbientCredentialClaims(t *testing.T) {
 
 func runAction(t *testing.T, action string, flags ...string) {
 	t.Helper()
-	if code := Run(append([]string{action}, flags...), os.Stdout, os.Stderr); code != 0 {
-		t.Fatalf("go run . %s exited %d", action, code)
+	src := callerFileLine(2)
+	tl := newTestLogger(t)
+	t0 := time.Now()
+	cmdText := strings.TrimSpace("go run . " + action + " " + strings.Join(flags, " "))
+	tl.emit("INFO", src, "step=action cmd=%q", cmdText)
+	code := Run(append([]string{action}, flags...), os.Stdout, os.Stderr)
+	dur := time.Since(t0).Milliseconds()
+	if code != 0 {
+		tl.emit("ERROR", src, "step=action cmd=%q expected=exit_0 actual=exit_%d duration_ms=%d total_ms=%d", cmdText, code, dur, dur)
+		t.FailNow()
 	}
+	tl.emit("INFO", src, "step=action cmd=%q status=ok duration_ms=%d total_ms=%d", cmdText, dur, dur)
 }
 
 func runTool(t *testing.T, name string, args ...string) {
 	t.Helper()
+	src := callerFileLine(2)
+	tl := newTestLogger(t)
 	root, err := projectRoot()
 	if err != nil {
-		t.Fatal(err)
+		tl.emit("ERROR", src, "step=exec resolve-root error=%v", err)
+		t.FailNow()
 	}
-	if err := runExternal(root, os.Stdout, os.Stderr, name, args...); err != nil {
-		t.Fatal(err)
-	}
+	runExternalForTest(t, tl, src, root, ".", name, args...)
 }
 
 func runToolInDir(t *testing.T, relDir, name string, args ...string) {
 	t.Helper()
+	src := callerFileLine(2)
+	tl := newTestLogger(t)
 	root, err := projectRoot()
 	if err != nil {
-		t.Fatal(err)
+		tl.emit("ERROR", src, "step=exec resolve-root error=%v", err)
+		t.FailNow()
 	}
-	if err := runExternal(filepath.Join(root, relDir), os.Stdout, os.Stderr, name, args...); err != nil {
-		t.Fatal(err)
+	runExternalForTest(t, tl, src, filepath.Join(root, relDir), relDir, name, args...)
+}
+
+func runExternalForTest(t *testing.T, tl *testStepLogger, src, dir, relDir, name string, args ...string) {
+	t.Helper()
+	t0 := time.Now()
+	cmdText := strings.TrimSpace(name + " " + strings.Join(args, " "))
+	tl.emit("INFO", src, "step=exec dir=%s cmd=%q", relDir, cmdText)
+	err := runExternal(dir, os.Stdout, os.Stderr, name, args...)
+	dur := time.Since(t0).Milliseconds()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == testSkipExitCode {
+			tl.emit("WARN", src, "step=exec dir=%s cmd=%q status=skip duration_ms=%d total_ms=%d", relDir, cmdText, dur, dur)
+			t.SkipNow()
+		}
+		tl.emit("ERROR", src, "step=exec dir=%s cmd=%q expected=exit_0 actual=%q duration_ms=%d total_ms=%d", relDir, cmdText, err.Error(), dur, dur)
+		t.FailNow()
 	}
+	tl.emit("INFO", src, "step=exec dir=%s cmd=%q status=ok duration_ms=%d total_ms=%d", relDir, cmdText, dur, dur)
 }
 
 // actionNames reads the Actions block of the help text, so help stays the one

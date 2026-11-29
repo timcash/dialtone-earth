@@ -29,6 +29,15 @@ const ENV_OR_KV_SECRET_RE =
 const KNOWN_TOKEN_PREFIX_RE =
   /\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g;
 
+const MAGIC_LINK_URL_RE =
+  /https?:\/\/[^\s"'`]+\/auth\/verify\?[^\s"'`]+/gi;
+
+const SESSION_COOKIE_KV_RE =
+  /\b(dialtone_session|cf_authorization|session_id)=([^;\s"'`]+)/gi;
+
+const EMAIL_ADDR_RE =
+  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+
 /**
  * Redacts private keys, passwords, bearer/API tokens, cookies, and URL credentials
  * from dialtone-shell command transcripts before display or sharing across network members.
@@ -59,6 +68,8 @@ export function redactSecrets(input: string): RedactionResult {
   replaceWithCount(AUTH_SCHEME_RE, (_m, scheme) => `${scheme} ${REDACTED}`);
   replaceWithCount(CLI_FLAG_SECRET_RE, (_m, flag) => `${flag}${REDACTED}`);
   replaceWithCount(ENV_OR_KV_SECRET_RE, (_m, keyPart) => `${keyPart}${REDACTED}`);
+  replaceWithCount(MAGIC_LINK_URL_RE, () => "[REDACTED_MAGIC_LINK]");
+  replaceWithCount(SESSION_COOKIE_KV_RE, (_m, name) => `${name}=${REDACTED}`);
   replaceWithCount(KNOWN_TOKEN_PREFIX_RE, () => REDACTED);
 
   return { text, redactedCount };
@@ -66,4 +77,11 @@ export function redactSecrets(input: string): RedactionResult {
 
 export function redactText(input: string): string {
   return redactSecrets(input).text;
+}
+
+export function redactLogText(input: string, ownerEmail = "timcash@gmail.com"): string {
+  const owner = (ownerEmail || "timcash@gmail.com").trim().toLowerCase();
+  return redactText(input).replace(EMAIL_ADDR_RE, (addr) =>
+    addr.toLowerCase() === owner ? addr : "[REDACTED_EMAIL]",
+  );
 }

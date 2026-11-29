@@ -11,17 +11,18 @@ const (
 )
 
 var (
-	diagPEMBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	diagSSHKeyRe   = regexp.MustCompile(`\b(ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{24,}(?:\s+[^\s]+)?`)
-	diagURLCredRe  = regexp.MustCompile(`(?i)(\b(?:https?|wss?|postgres(?:ql)?|mysql|redis|amqp|nats)://)([^/\s:@]+):([^/\s@]+)@`)
-	diagHeaderRe   = regexp.MustCompile(`(?i)((?:Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|Cookie|Set-Cookie|Cf-Access-Jwt-Assertion)\s*:\s*)([^\r\n"']+)`)
-	diagAuthRe     = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})`)
-	diagTicketRe   = regexp.MustCompile(`\biroh-blobs://ticket/[^\s"'` + "`" + `]+`)
-	diagInviteRe   = regexp.MustCompile(`\bdialtone-invite-v\d+:[^\s"'` + "`" + `]+`)
-	diagDtSecretRe = regexp.MustCompile(`\bdt-[A-Za-z0-9_-]{8,}\b`)
-	diagCLIFlagRe  = regexp.MustCompile(`(?i)((?:--?(?:password|passwd|pass|token|api[-_]?token|gateway[-_]?token|api[-_]?key|secret|private[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|session[-_]?key|signing[-_]?key|bearer|ticket|invite))\s*(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"'` + "`" + `]+)`)
-	diagKVSecretRe = regexp.MustCompile(`(?i)(\b[A-Z0-9_.-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|SIGNING_?KEY|CREDENTIAL|CF_AUTHORIZATION|DIALTONE_SESSION|RPC\.TOKEN|MESH\.KEY|COOKIE|SESSION_ID|TICKET|INVITE)[A-Z0-9_.-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'` + "`" + `,;]+)`)
-	diagKnownTokRe = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	diagPEMBlockRe  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	diagSSHKeyRe    = regexp.MustCompile(`\b(ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{24,}(?:\s+[^\s]+)?`)
+	diagURLCredRe   = regexp.MustCompile(`(?i)(\b(?:https?|wss?|postgres(?:ql)?|mysql|redis|amqp|nats)://)([^/\s:@]+):([^/\s@]+)@`)
+	diagHeaderRe    = regexp.MustCompile(`(?i)((?:Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|Cookie|Set-Cookie|Cf-Access-Jwt-Assertion)\s*:\s*)([^\r\n"']+)`)
+	diagAuthRe      = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})`)
+	diagTicketRe    = regexp.MustCompile(`\biroh-blobs://ticket/[^\s"'` + "`" + `]+`)
+	diagInviteRe    = regexp.MustCompile(`\bdialtone-invite-v\d+:[^\s"'` + "`" + `]+`)
+	diagDtSecretRe  = regexp.MustCompile(`\bdt-[A-Za-z0-9_-]{8,}\b`)
+	diagCLIFlagRe   = regexp.MustCompile(`(?i)((?:--?(?:password|passwd|pass|token|api[-_]?token|gateway[-_]?token|api[-_]?key|secret|private[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|session[-_]?key|signing[-_]?key|bearer|ticket|invite))\s*(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"'` + "`" + `]+)`)
+	diagKVSecretRe  = regexp.MustCompile(`(?i)(\b[A-Z0-9_.-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|SIGNING_?KEY|CREDENTIAL|CF_AUTHORIZATION|DIALTONE_SESSION|RPC\.TOKEN|MESH\.KEY|COOKIE|SESSION_ID|TICKET|INVITE)[A-Z0-9_.-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'` + "`" + `,;]+)`)
+	diagKnownTokRe  = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	diagMagicLinkRe = regexp.MustCompile(`(?i)https?://[^\s"'` + "`" + `]+/auth/verify\?[^\s"'` + "`" + `]+`)
 )
 
 // RedactDiagText scrubs credentials, tokens, cookies, tickets, invites, and
@@ -52,6 +53,7 @@ func RedactDiagText(input string) (string, int) {
 	apply(diagCLIFlagRe, func(m []string) string { return m[1] + diagRedactedPlaceholder })
 	apply(diagKVSecretRe, func(m []string) string { return m[1] + diagRedactedPlaceholder })
 	apply(diagKnownTokRe, func([]string) string { return diagRedactedPlaceholder })
+	apply(diagMagicLinkRe, func([]string) string { return "[REDACTED_MAGIC_LINK]" })
 
 	return text, count
 }

@@ -54,52 +54,55 @@ func ValidateDiagPublishTarget(rawURL string, publishLive bool) (string, error) 
 	return cleaned, nil
 }
 
-// formatDiagCheckLog renders a structured log compatible with /logs/?test-id=.
+// formatDiagCheckLog renders a structured log in Tim's format compatible with /logs/?test-id=.
 func formatDiagCheckLog(report *DiagLoopReport, check DiagCheckResult) (testRunRecord, string) {
-	level := "INFO "
+	level := "INFO"
 	switch check.Status {
-	case DiagStatusPass:
-		level = "PASS "
 	case DiagStatusFail:
 		level = "ERROR"
 	case DiagStatusSkipped:
-		level = "WARN "
-	case DiagStatusPending, DiagStatusInfo:
-		level = "INFO "
+		level = "WARN"
 	}
 	ts := formatLogTimestamp(check.StartedAt)
 	endTs := formatLogTimestamp(check.EndedAt)
+	src := "diag_publish.go:58"
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s [INFO ] diag:%s | loop=%s runner=%s category=%s title=%q\n",
-		ts, check.CheckID, report.LoopID, report.RunnerNode, check.Category, check.Title)
-	if len(check.DependsOn) > 0 {
-		fmt.Fprintf(&b, "%s [INFO ] diag:%s | depends_on=%s\n", ts, check.CheckID, strings.Join(check.DependsOn, ","))
+	writeLine := func(tStamp, lvl, msg string) {
+		clean := redactTestLogText(sanitizeTestLogText(msg))
+		if clean == "" {
+			return
+		}
+		fmt.Fprintf(&b, "%s %s %s %s\n", tStamp, lvl, src, clean)
 	}
-	fmt.Fprintf(&b, "%s [%s] diag:%s | status=%s duration_ms=%d summary=%s\n",
-		endTs, level, check.CheckID, check.Status, check.DurationMs, check.Summary)
+	writeLine(ts, "INFO", fmt.Sprintf("check=%s loop=%s runner=%s category=%s title=%q",
+		check.CheckID, report.LoopID, report.RunnerNode, check.Category, check.Title))
+	if len(check.DependsOn) > 0 {
+		writeLine(ts, "INFO", fmt.Sprintf("check=%s depends_on=%s", check.CheckID, strings.Join(check.DependsOn, ",")))
+	}
+	writeLine(endTs, level, fmt.Sprintf("check=%s status=%s duration_ms=%d total_ms=%d summary=%s",
+		check.CheckID, check.Status, check.DurationMs, check.DurationMs, check.Summary))
 	if check.SkipReason != "" {
-		fmt.Fprintf(&b, "%s [WARN ] diag:%s | skip_reason=%s\n", endTs, check.CheckID, check.SkipReason)
+		writeLine(endTs, "WARN", fmt.Sprintf("check=%s skip: %s", check.CheckID, check.SkipReason))
 	}
 	if check.Error != "" {
-		fmt.Fprintf(&b, "%s [ERROR] diag:%s | error=%s\n", endTs, check.CheckID, check.Error)
+		writeLine(endTs, "ERROR", fmt.Sprintf("check=%s error=%s", check.CheckID, check.Error))
 	}
 	if check.TaskID != "" {
-		fmt.Fprintf(&b, "%s [INFO ] diag:%s | task_id=%s task_action=%s\n", endTs, check.CheckID, check.TaskID, check.TaskAction)
+		writeLine(endTs, "INFO", fmt.Sprintf("check=%s task_id=%s task_action=%s", check.CheckID, check.TaskID, check.TaskAction))
 	}
 	if len(check.Details) > 0 {
 		if raw, err := json.Marshal(check.Details); err == nil {
-			redacted, _ := RedactDiagText(string(raw))
-			fmt.Fprintf(&b, "%s [INFO ] diag:%s | details=%s\n", endTs, check.CheckID, redacted)
+			writeLine(endTs, "INFO", fmt.Sprintf("check=%s details=%s", check.CheckID, string(raw)))
 		}
 	}
 	if strings.TrimSpace(check.Stdout) != "" {
 		for _, line := range strings.Split(strings.TrimRight(check.Stdout, "\n"), "\n") {
-			fmt.Fprintf(&b, "%s [INFO ] diag:%s | stdout: %s\n", endTs, check.CheckID, line)
+			writeLine(endTs, "INFO", fmt.Sprintf("check=%s stdout: %s", check.CheckID, line))
 		}
 	}
 	if strings.TrimSpace(check.Stderr) != "" {
 		for _, line := range strings.Split(strings.TrimRight(check.Stderr, "\n"), "\n") {
-			fmt.Fprintf(&b, "%s [WARN ] diag:%s | stderr: %s\n", endTs, check.CheckID, line)
+			writeLine(endTs, "WARN", fmt.Sprintf("check=%s stderr: %s", check.CheckID, line))
 		}
 	}
 

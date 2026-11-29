@@ -81,7 +81,7 @@ test("local dev server accepts POST /api/diagnostics/runs and serves /diagnostic
             elapsed: "0.055",
             timestamp: "2026-11-26T22:10:00Z",
           },
-          log: "2026-11-26T22:10:00.000Z [PASS ] diag | HTTP 200 OK\n",
+          log: "2026-11-26T22:10:00.000+00:00 INFO diag_publish.go:58 check=http.dialtone.home status=pass duration_ms=55 HTTP 200 OK\n",
         },
       },
     }),

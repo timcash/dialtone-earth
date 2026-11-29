@@ -152,32 +152,44 @@ export function groupTestsBySection(rows) {
   return ordered;
 }
 
-const STRUCTURED_LOG_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(ERROR|WARN |PASS |INFO )\]\s+([^\s|]+)\s+\|\s?(.*)$/;
+const TIM_LOG_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(?:[+-]\d{2}:\d{2}|Z))\s+(DEBUG|INFO|WARN|ERROR)\s+([^\s]+)\s+(.*)$/;
+const LEGACY_STRUCTURED_LOG_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(ERROR|WARN |PASS |INFO )\]\s+([^\s|]+)\s+\|\s?(.*)$/;
 
 /**
  * @param {string} line
- * @returns {{structured: boolean, timestamp: string, level: "ERROR"|"WARN"|"PASS"|"INFO", source: string, message: string}}
+ * @returns {{structured: boolean, timestamp: string, level: "DEBUG"|"INFO"|"WARN"|"ERROR", source: string, message: string}}
  */
 export function parseStructuredLogLine(line) {
-  const match = STRUCTURED_LOG_RE.exec(line);
-  if (!match) {
-    const isErr = /--- FAIL:|AssertionError|Error:|panic:|✖/.test(line);
-    const isPass = /--- PASS:|✔/.test(line);
+  const match = TIM_LOG_RE.exec(line);
+  if (match) {
     return {
-      structured: false,
-      timestamp: "",
-      level: isErr ? "ERROR" : isPass ? "PASS" : "INFO",
-      source: "",
-      message: line,
+      structured: true,
+      timestamp: match[1],
+      level: /** @type {"DEBUG"|"INFO"|"WARN"|"ERROR"} */ (match[2]),
+      source: match[3],
+      message: match[4],
     };
   }
-  const level = /** @type {"ERROR"|"WARN"|"PASS"|"INFO"} */ (match[2].trim());
+  const legacy = LEGACY_STRUCTURED_LOG_RE.exec(line);
+  if (legacy) {
+    const rawLevel = legacy[2].trim();
+    const level = /** @type {"DEBUG"|"INFO"|"WARN"|"ERROR"} */ (rawLevel === "PASS" ? "INFO" : rawLevel);
+    return {
+      structured: true,
+      timestamp: legacy[1],
+      level,
+      source: legacy[3],
+      message: legacy[4],
+    };
+  }
+  const isErr = /--- FAIL:|AssertionError|Error:|panic:|✖/.test(line);
+  const isWarn = /--- SKIP:|warn:|warning:/i.test(line);
   return {
-    structured: true,
-    timestamp: match[1],
-    level,
-    source: match[3],
-    message: match[4],
+    structured: false,
+    timestamp: "",
+    level: isErr ? "ERROR" : isWarn ? "WARN" : "INFO",
+    source: "",
+    message: line,
   };
 }
 
