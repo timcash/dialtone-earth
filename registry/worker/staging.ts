@@ -12,7 +12,7 @@ import type {
 export const STAGING_HOST = "test.dialtone.earth";
 
 const STAGING_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: https://cloudflareinsights.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 function constantTimeEqual(a: string, b: string): boolean {
   const enc = new TextEncoder();
@@ -87,6 +87,7 @@ export async function handleStagingRoute({
   request,
   env,
   securityHeaders,
+  deps,
   verifyJwt,
   fetchImpl,
   nowSec,
@@ -110,7 +111,14 @@ export async function handleStagingRoute({
     (request.method === "GET" || request.method === "HEAD") &&
     env.ASSETS
   ) {
-    const assetResp = await env.ASSETS.fetch(request);
+    const assetRequest =
+      url.pathname === "/favicon.ico"
+        ? new Request(new URL("/favicon.svg", request.url), {
+            method: request.method,
+            headers: request.headers,
+          })
+        : request;
+    const assetResp = await env.ASSETS.fetch(assetRequest);
     if (assetResp.status === 200 || !url.pathname.startsWith("/assets/")) {
       const outHeaders = stagingHeaders(securityHeaders, assetResp.headers.get("Content-Type"));
       return new Response(assetResp.body, { status: assetResp.status, headers: outHeaders });
@@ -229,7 +237,11 @@ export async function handleStagingRoute({
     url.pathname.startsWith("/api/diagnostics/") ||
     url.pathname.startsWith("/api/test-runs/")
   ) {
-    const diagResp = await handleDiagnosticsRoute(request, env, securityHeaders, nowSec);
+    const diagResp = await handleDiagnosticsRoute(request, env, securityHeaders, nowSec, {
+      fetchImpl,
+      sendEmail: deps.sendEmail,
+      nowMs: deps.nowSec ? () => deps.nowSec!() * 1000 : undefined,
+    });
     if (diagResp) {
       return diagResp;
     }

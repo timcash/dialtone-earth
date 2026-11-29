@@ -26,6 +26,8 @@ export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
+  /** Enable scheduled diagnostic alert emails + TEST KV incident tracking (test Worker only). */
+  ALERT_WORKER_ENABLED?: string;
   /** Cloudflare Access team domain, e.g. "https://myteam.cloudflareaccess.com" */
   ACCESS_TEAM_DOMAIN?: string;
   /** JSON map of exact hostname -> Cloudflare Access application audience ID */
@@ -65,7 +67,7 @@ export const SECURITY_HEADERS: Record<string, string> = {
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://cloudflareinsights.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
 };
 
 /** Read-only allowlist mapping gateway routes to real Dialtone v0.5.5 + template endpoints. */
@@ -95,6 +97,41 @@ export async function handleGatewayRequest(
   const verifyJwt = deps.verifyJwt ?? verifyCloudflareAccessJwt;
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
+
+  if (
+    (url.pathname === "/api/health" || url.pathname === "/healthz") &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    const healthNowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+    const payload = {
+      ok: true,
+      service: "dialtone-earth",
+      host,
+      timestamp: new Date(healthNowSec * 1000).toISOString(),
+    };
+    const headers = new Headers(SECURITY_HEADERS);
+    headers.set("Content-Type", "application/json; charset=utf-8");
+    headers.set("Cache-Control", "no-store");
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(payload), {
+      status: 200,
+      headers,
+    });
+  }
+
+  if (
+    url.pathname === "/favicon.ico" &&
+    (request.method === "GET" || request.method === "HEAD") &&
+    env.ASSETS
+  ) {
+    const svgReq = new Request(new URL("/favicon.svg", request.url), {
+      method: request.method,
+      headers: request.headers,
+    });
+    const svgResp = await env.ASSETS.fetch(svgReq);
+    if (svgResp.ok) {
+      return withSecurityHeaders(svgResp);
+    }
+  }
 
   if (
     url.pathname === "/login" ||

@@ -58,6 +58,17 @@ function testApiPlugin(): Plugin {
       server.middlewares.use((request, response, next) => {
         const parsedUrl = new URL(request.url || "/", "http://local");
         const pathname = parsedUrl.pathname;
+        if ((pathname === "/api/health" || pathname === "/healthz") && (request.method === "GET" || request.method === "HEAD")) {
+          if (request.method === "HEAD") {
+            response.statusCode = 200;
+            response.setHeader("Content-Type", "application/json; charset=utf-8");
+            response.setHeader("Cache-Control", "no-store");
+            response.end();
+            return;
+          }
+          sendJson(response, { ok: true, service: "dialtone-earth-ui", timestamp: new Date().toISOString() });
+          return;
+        }
         if (pathname === "/api/tests" && request.method === "GET") {
           readTests()
             .then((tests) => sendJson(response, { tests }))
@@ -1176,6 +1187,7 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5174,
     allowedHosts: true,
+    hmr: false,
   },
   build: {
     outDir: "dist",

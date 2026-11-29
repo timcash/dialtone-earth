@@ -183,7 +183,19 @@ let adaptivePollTimer: number | null = null;
 let querySchedulerTimer: number | null = null;
 let saveConfigTimer: number | null = null;
 let schedulerTickSeq = 0;
+let publicLiveControlDisabled = false;
 let lastEffectiveLayout: SplitLayout = currentEffectiveLayout();
+
+function isPublicLiveControlHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === "dialtone.earth" ||
+    normalized === "www.dialtone.earth" ||
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized.endsWith(".workers.dev")
+  );
+}
 
 void boot();
 
@@ -775,7 +787,13 @@ async function syncLiveEndpointForKind(
 }
 
 async function syncPublicLiveControl(initial = false): Promise<boolean> {
-  if (state.session.authenticated) return false;
+  if (
+    state.session.authenticated ||
+    publicLiveControlDisabled ||
+    !isPublicLiveControlHost(window.location.hostname)
+  ) {
+    return false;
+  }
   try {
     const headers: Record<string, string> = {};
     if (state.liveEtag) headers["If-None-Match"] = state.liveEtag;
@@ -784,6 +802,10 @@ async function syncPublicLiveControl(initial = false): Promise<boolean> {
       cache: "no-store",
       signal: AbortSignal.timeout(4_000),
     });
+    if (response.status === 404) {
+      publicLiveControlDisabled = true;
+      return false;
+    }
     if (response.status === 304) {
       state.notModifiedCount += 1;
       return false;
@@ -888,6 +910,13 @@ function clearAdaptivePollTimer(): void {
 
 function scheduleNextAdaptivePoll(): void {
   clearAdaptivePollTimer();
+  if (
+    !state.session.authenticated &&
+    (publicLiveControlDisabled || !isPublicLiveControlHost(window.location.hostname))
+  ) {
+    state.currentPollMs = null;
+    return;
+  }
   const nextMs = computeAdaptivePollMs({
     unchangedStreak: state.unchangedStreak,
     hidden: document.hidden,

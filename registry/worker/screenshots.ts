@@ -27,7 +27,7 @@ const R2_PREFIX = "screenshots/latest/";
 const SAFE_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(png|html|json)$/i;
 
 const SCREENSHOTS_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://cloudflareinsights.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 function isSafeFilename(name: string): boolean {
   return SAFE_FILE_RE.test(name) && !name.includes("..");

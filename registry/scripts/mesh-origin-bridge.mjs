@@ -78,6 +78,17 @@ export function createOriginBridgeHandler({
       return;
     }
 
+    if (url.pathname === "/api/health" || url.pathname === "/healthz") {
+      sendJson(200, {
+        ok: true,
+        service: "dialtone-earth-origin-bridge",
+        mesh_upstream: meshOrigin,
+        staging_upstream: testOrigin,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
     // Owner-verified staging proxy for https://test.dialtone.earth/ -> local Vite Test Dashboard (127.0.0.1:5174)
     if (isStagingProxy) {
       const ownerHeader = String(req.headers["x-dialtone-staging-owner"] || "").trim();
