@@ -7,6 +7,8 @@ on:
     paths:
       - "registry/**"
       - ".github/workflows/deploy-registry.yml"
+      - "install.sh"
+      - "install.ps1"
   workflow_dispatch:
 
 permissions:
@@ -43,6 +45,11 @@ jobs:
 
       - name: Test registry data
         run: pnpm test
+
+      - name: Sync installers into registry/public
+        # dialtone.earth/install.sh and /install.ps1 are served from registry/public;
+        # go run . deploy did this copy locally, so CI has to do it too.
+        run: mkdir -p public && cp ../install.sh ../install.ps1 public/
 
       - name: Build registry
         run: pnpm build
