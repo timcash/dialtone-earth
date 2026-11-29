@@ -1007,6 +1007,209 @@ test("authenticated /api/user/ui-config persists per-user window layout & camera
   assert.equal(bodyB.config, null);
 });
 
+test("METAL_ORIGIN VPC binding serves metal.dialtone.earth with Bearer token and reports live /api/session without MESH_ORIGINS_MAP", async () => {
+  const vpcCalls = [];
+  const publicCalls = [];
+  const kv = createMemoryKv();
+
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
+    ACCESS_AUD_MAP: JSON.stringify({
+      "metal.dialtone.earth": "aud-metal",
+      "atlas.dialtone.earth": "aud-atlas",
+    }),
+    // Even with a dead/stale map entry for metal (or none), METAL_ORIGIN takes precedence.
+    MESH_ORIGINS_MAP: JSON.stringify({
+      "metal.dialtone.earth": ["https://stale-quick-tunnel.example.test"],
+      "atlas.dialtone.earth": ["https://atlas-origin.example.test"],
+    }),
+    MESH_ORIGIN_TOKEN: "metal-vpc-bearer-token",
+    METAL_ORIGIN: {
+      async fetch(input, init) {
+        const headers = new Headers(init?.headers);
+        vpcCalls.push({
+          url: String(input),
+          auth: headers.get("Authorization"),
+        });
+        if (String(input).endsWith("/api/shell/sessions")) {
+          return new Response(JSON.stringify({ sessions: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        if (String(input).endsWith("/api/state")) {
+          return new Response(JSON.stringify({ node: "legion", events: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, via: "metal-vpc" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+      },
+    },
+  };
+
+  const deps = {
+    nowSec: () => 1_800_000_000,
+    verifyJwt: async () => ({ valid: true, subject: "owner@example.test" }),
+    fetchImpl: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      publicCalls.push({
+        url: String(input),
+        auth: headers.get("Authorization"),
+      });
+      return new Response(JSON.stringify({ ok: true, via: "public-map" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      });
+    },
+  };
+
+  // /api/session reports live even when MESH_ORIGINS_MAP is completely omitted
+  const envWithoutMap = { ...env, MESH_ORIGINS_MAP: undefined };
+  const sessionResp = await handleGatewayRequest(
+    new Request("https://metal.dialtone.earth/api/session", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    envWithoutMap,
+    deps,
+  );
+  assert.equal(sessionResp.status, 200);
+  const sessionBody = await sessionResp.json();
+  assert.equal(sessionBody.authenticated, true);
+  assert.equal(sessionBody.mode, "live");
+  assert.equal(sessionBody.network, "metal");
+  assert.equal(sessionBody.origin_count, 1);
+
+  // /api/mesh/state uses METAL_ORIGIN.fetch with default http://127.0.0.1:8795 and Bearer header
+  const stateResp = await handleGatewayRequest(
+    new Request("https://metal.dialtone.earth/api/mesh/state", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(stateResp.status, 200);
+  const stateBody = await stateResp.json();
+  assert.equal(stateBody.via, "metal-vpc");
+  assert.equal(publicCalls.length, 0);
+  assert.deepEqual(vpcCalls, [
+    {
+      url: "http://127.0.0.1:8795/api/mesh",
+      auth: "Bearer metal-vpc-bearer-token",
+    },
+  ]);
+
+  // Custom METAL_ORIGIN_URL is honored when configured
+  const customResp = await handleGatewayRequest(
+    new Request("https://metal.dialtone.earth/api/mesh/probe", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    { ...env, METAL_ORIGIN_URL: "http://127.0.0.1:18795" },
+    deps,
+  );
+  assert.equal(customResp.status, 200);
+  assert.equal(vpcCalls[1].url, "http://127.0.0.1:18795/api/probe");
+  assert.equal(vpcCalls[1].auth, "Bearer metal-vpc-bearer-token");
+
+  // /api/mesh/users also routes its upstream calls through METAL_ORIGIN.fetch
+  const usersResp = await handleGatewayRequest(
+    new Request("https://metal.dialtone.earth/api/mesh/users", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    envWithoutMap,
+    deps,
+  );
+  assert.equal(usersResp.status, 200);
+  assert.equal(publicCalls.length, 0);
+  assert.deepEqual(
+    vpcCalls.slice(2).map((c) => c.url),
+    [
+      "http://127.0.0.1:8795/api/shell/sessions",
+      "http://127.0.0.1:8795/api/state",
+    ],
+  );
+  assert.equal(vpcCalls[2].auth, "Bearer metal-vpc-bearer-token");
+  assert.equal(vpcCalls[3].auth, "Bearer metal-vpc-bearer-token");
+
+  // Non-metal host still uses MESH_ORIGINS_MAP + fetchImpl even when METAL_ORIGIN is bound
+  const atlasResp = await handleGatewayRequest(
+    new Request("https://atlas.dialtone.earth/api/mesh/state", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(atlasResp.status, 200);
+  const atlasBody = await atlasResp.json();
+  assert.equal(atlasBody.via, "public-map");
+  assert.deepEqual(publicCalls, [
+    {
+      url: "https://atlas-origin.example.test/api/mesh",
+      auth: "Bearer metal-vpc-bearer-token",
+    },
+  ]);
+});
+
+test("metal.dialtone.earth falls back to MESH_ORIGINS_MAP + fetch when METAL_ORIGIN binding is absent", async () => {
+  const contacted = [];
+  const env = {
+    ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
+    ACCESS_AUD_MAP: JSON.stringify({ "metal.dialtone.earth": "aud-metal" }),
+    MESH_ORIGINS_MAP: JSON.stringify({
+      "metal.dialtone.earth": ["https://fallback-metal.example.test"],
+    }),
+    MESH_ORIGIN_TOKEN: "fallback-bearer-token",
+  };
+  const deps = {
+    verifyJwt: async () => ({ valid: true, subject: "owner@example.test" }),
+    fetchImpl: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      contacted.push({
+        url: String(input),
+        auth: headers.get("Authorization"),
+      });
+      return new Response(JSON.stringify({ ok: true, via: "map-fallback" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      });
+    },
+  };
+
+  const sessionResp = await handleGatewayRequest(
+    new Request("https://metal.dialtone.earth/api/session", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(sessionResp.status, 200);
+  const sessionBody = await sessionResp.json();
+  assert.equal(sessionBody.authenticated, true);
+  assert.equal(sessionBody.mode, "live");
+  assert.equal(sessionBody.origin_count, 1);
+
+  const stateResp = await handleGatewayRequest(
+    new Request("https://metal.dialtone.earth/api/mesh/state", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid.jwt.token" },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(stateResp.status, 200);
+  const stateBody = await stateResp.json();
+  assert.equal(stateBody.via, "map-fallback");
+  assert.deepEqual(contacted, [
+    {
+      url: "https://fallback-metal.example.test/api/mesh",
+      auth: "Bearer fallback-bearer-token",
+    },
+  ]);
+});
+
 async function signJwt(privateKey, header, payload) {
   const enc = (obj) =>
     Buffer.from(JSON.stringify(obj))
