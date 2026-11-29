@@ -151,6 +151,18 @@ export async function handleGatewayRequest(
 
   if (host === "test.dialtone.earth") {
     const stagingNowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+    const stagingSelfFetch: typeof fetch = (input, init) => {
+      const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      try {
+        const parsed = new URL(targetUrl);
+        if (parsed.hostname.toLowerCase() === "test.dialtone.earth") {
+          return handleGatewayRequest(new Request(targetUrl, init), env, deps);
+        }
+      } catch {
+        // fall back to network fetch
+      }
+      return fetchImpl(input, init);
+    };
     const stagingResp = await handleStagingRoute({
       request,
       env,
@@ -158,6 +170,7 @@ export async function handleGatewayRequest(
       deps,
       verifyJwt,
       fetchImpl,
+      selfFetch: stagingSelfFetch,
       nowSec: stagingNowSec,
     });
     if (stagingResp) {

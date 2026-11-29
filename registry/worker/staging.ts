@@ -80,6 +80,7 @@ export interface StagingRouteArgs {
     fetchImpl: typeof fetch,
   ) => Promise<AccessVerificationResult>;
   fetchImpl: typeof fetch;
+  selfFetch?: typeof fetch;
   nowSec: number;
 }
 
@@ -90,6 +91,7 @@ export async function handleStagingRoute({
   deps,
   verifyJwt,
   fetchImpl,
+  selfFetch,
   nowSec,
 }: StagingRouteArgs): Promise<Response | null> {
   const url = new URL(request.url);
@@ -238,7 +240,7 @@ export async function handleStagingRoute({
     url.pathname.startsWith("/api/test-runs/")
   ) {
     const diagResp = await handleDiagnosticsRoute(request, env, securityHeaders, nowSec, {
-      fetchImpl,
+      fetchImpl: deps.fetchImpl ? fetchImpl : (selfFetch ?? fetchImpl),
       sendEmail: deps.sendEmail,
       nowMs: deps.nowSec ? () => deps.nowSec!() * 1000 : undefined,
     });
