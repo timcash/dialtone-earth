@@ -329,7 +329,7 @@ func runLiveSet(args []string, stdout, stderr io.Writer) error {
 	if err := json.Unmarshal(body, &envResp); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "live: updated %s (rev #%d — visible in browsers within ~1.5s)\n", strings.TrimRight(strings.TrimSpace(*baseURL), "/"), envResp.State.Revision)
+	logConsoleInfo(stdout, "live: updated %s rev #%d", strings.TrimRight(strings.TrimSpace(*baseURL), "/"), envResp.State.Revision)
 	printLiveStateSummary(stdout, endpoint, envResp.State)
 	return nil
 }
@@ -382,7 +382,7 @@ func runLiveReset(args []string, stdout, stderr io.Writer) error {
 	if err := json.Unmarshal(body, &envResp); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "live: reset %s back to stock defaults (rev #%d)\n", strings.TrimRight(strings.TrimSpace(*baseURL), "/"), envResp.State.Revision)
+	logConsoleInfo(stdout, "live: reset %s back to stock defaults rev #%d", strings.TrimRight(strings.TrimSpace(*baseURL), "/"), envResp.State.Revision)
 	return nil
 }
 
@@ -443,8 +443,8 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 			}, stdout, stderr)
 		}()
 	}
-	fmt.Fprintf(stdout, "live watch: watching registry/src & registry/worker (every %s) -> test -> deploy https://dialtone.earth/\n", *interval)
-	fmt.Fprintln(stdout, "live watch: save any file to trigger synced tests + auto-deploy on pass (Ctrl+C to stop)")
+	logConsoleInfo(stdout, "live watch: watching registry/src & registry/worker interval=%s target=https://dialtone.earth/", *interval)
+	logConsoleInfo(stdout, "live watch: save any file to trigger synced tests and auto-deploy on pass (Ctrl+C to stop)")
 	ticker := time.NewTicker(*interval)
 	defer ticker.Stop()
 	for range ticker.C {
@@ -465,11 +465,11 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 		}
 		last = cur
 		changedLabel := strings.Join(changed, ", ")
-		fmt.Fprintf(stdout, "\n[%s] live watch: edit detected in %s\n", time.Now().Format("15:04:05"), changedLabel)
+		logConsoleInfo(stdout, "live watch: edit detected files=%s", changedLabel)
 		writePipelineState(root, pipelineState{
 			Stage:   "edit",
 			Changed: changedLabel,
-			Message: "Edit detected in " + changedLabel + " — triggering synced test pipeline...",
+			Message: "Edit detected in " + changedLabel + " -- triggering synced test pipeline...",
 		})
 		if *runTests {
 			testArgs := []string{"test"}
@@ -495,19 +495,19 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 			}
 			testArgs = append(testArgs, "--trigger-file", changedLabel)
 			if code := Run(testArgs, stdout, stderr); code != 0 {
-				fmt.Fprintf(stderr, "live watch: tests failed (exit %d) — deploy blocked\n", code)
+				logConsoleError(stderr, "live watch: tests failed exit=%d deploy=blocked", code)
 				continue
 			}
 		} else if *deployOnPass {
 			if err := runDeployLive(stdout, stderr); err != nil {
-				fmt.Fprintf(stderr, "live watch deploy error: %v\n", err)
+				logConsoleError(stderr, "live watch: deploy error=%v", err)
 				continue
 			}
 		}
 		if *pushCode {
 			if tok, err := loadLiveControlToken(*tokenFile); err == nil {
 				if _, err := pushCodeBundle(root, *repo, "", "", *baseURL, tok, true, stdout); err != nil {
-					fmt.Fprintf(stderr, "live watch code push error: %v\n", err)
+					logConsoleError(stderr, "live watch: code push error=%v", err)
 				}
 			}
 		}
@@ -555,9 +555,9 @@ func runLiveInitToken(args []string, stdout, stderr io.Writer) error {
 		if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "live: generated new LIVE_CONTROL_TOKEN at %s\n", path)
+		logConsoleInfo(stdout, "live: generated new LIVE_CONTROL_TOKEN path=%s", filepath.ToSlash(path))
 	} else {
-		fmt.Fprintf(stdout, "live: reusing existing LIVE_CONTROL_TOKEN at %s\n", path)
+		logConsoleInfo(stdout, "live: reusing existing LIVE_CONTROL_TOKEN path=%s", filepath.ToSlash(path))
 	}
 
 	root, err := projectRoot()
@@ -569,12 +569,17 @@ func runLiveInitToken(args []string, stdout, stderr io.Writer) error {
 	cmd.Dir = regDir
 	cmd.Env = cloudflareWranglerEnv()
 	cmd.Stdin = strings.NewReader(token + "\n")
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("upload LIVE_CONTROL_TOKEN to Cloudflare Worker %q: %w", *workerName, err)
+	outW := newConsoleLineWriter(stdout, root, "INFO", callerFileLine(1))
+	errW := newConsoleLineWriter(stderr, root, "WARN", callerFileLine(1))
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	runErr := cmd.Run()
+	outW.Flush()
+	errW.Flush()
+	if runErr != nil {
+		return fmt.Errorf("upload LIVE_CONTROL_TOKEN to Cloudflare Worker %q: %w", *workerName, runErr)
 	}
-	fmt.Fprintf(stdout, "live: uploaded LIVE_CONTROL_TOKEN secret to Cloudflare Worker %s\n", *workerName)
+	logConsoleInfo(stdout, "live: uploaded LIVE_CONTROL_TOKEN secret worker=%s", *workerName)
 	return nil
 }
 
@@ -594,26 +599,36 @@ func runDeployLive(stdout, stderr io.Writer) error {
 			_ = copyFile(src, filepath.Join(regDir, "public", script))
 		}
 	}
-	fmt.Fprintln(stdout, "deploy --live: building registry frontend + Worker")
+	logConsoleInfo(stdout, "deploy --live: building registry frontend and Worker")
 	buildCmd := exec.Command("pnpm", "run", "build")
 	buildCmd.Dir = regDir
 	buildCmd.Env = cloudflareWranglerEnv()
-	buildCmd.Stdout = stdout
-	buildCmd.Stderr = stderr
-	if err := buildCmd.Run(); err != nil {
+	buildOut := newConsoleLineWriter(stdout, root, "INFO", callerFileLine(1))
+	buildErr := newConsoleLineWriter(stderr, root, "WARN", callerFileLine(1))
+	buildCmd.Stdout = buildOut
+	buildCmd.Stderr = buildErr
+	err = buildCmd.Run()
+	buildOut.Flush()
+	buildErr.Flush()
+	if err != nil {
 		return fmt.Errorf("pnpm run build in registry: %w", err)
 	}
 
-	fmt.Fprintln(stdout, "deploy --live: publishing to Cloudflare Workers (https://dialtone.earth/)")
+	logConsoleInfo(stdout, "deploy --live: publishing to Cloudflare Workers (https://dialtone.earth/)")
 	deployCmd := exec.Command("pnpm", "exec", "wrangler", "deploy")
 	deployCmd.Dir = regDir
 	deployCmd.Env = cloudflareWranglerEnv()
-	deployCmd.Stdout = stdout
-	deployCmd.Stderr = stderr
-	if err := deployCmd.Run(); err != nil {
+	deployOut := newConsoleLineWriter(stdout, root, "INFO", callerFileLine(1))
+	deployErr := newConsoleLineWriter(stderr, root, "WARN", callerFileLine(1))
+	deployCmd.Stdout = deployOut
+	deployCmd.Stderr = deployErr
+	err = deployCmd.Run()
+	deployOut.Flush()
+	deployErr.Flush()
+	if err != nil {
 		return fmt.Errorf("wrangler deploy: %w", err)
 	}
-	fmt.Fprintln(stdout, "deploy --live: published live to https://dialtone.earth/")
+	logConsoleInfo(stdout, "deploy --live: published live to https://dialtone.earth/")
 	return nil
 }
 
@@ -623,7 +638,7 @@ func runProductionSmokeVerification(root string, stdout, stderr io.Writer) error
 	if !fileExists(script) {
 		return fmt.Errorf("production smoke script not found at %s", script)
 	}
-	fmt.Fprintln(stdout, "prod-verify: running live production smoke suite against https://dialtone.earth/")
+	logConsoleInfo(stdout, "prod-verify: running live production smoke suite target=https://dialtone.earth/")
 	cmd := exec.Command("node", "scripts/qa-prod-smoke.mjs")
 	cmd.Dir = regDir
 	env := os.Environ()
@@ -634,12 +649,17 @@ func runProductionSmokeVerification(root string, stdout, stderr io.Writer) error
 		env = append(env, "DIALTONE_TEST_LIVE_TOKEN="+testTok)
 	}
 	cmd.Env = env
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("live production smoke verification failed: %w", err)
+	outW := newConsoleLineWriter(stdout, root, "INFO", callerFileLine(1))
+	errW := newConsoleLineWriter(stderr, root, "WARN", callerFileLine(1))
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	runErr := cmd.Run()
+	outW.Flush()
+	errW.Flush()
+	if runErr != nil {
+		return fmt.Errorf("live production smoke verification failed: %w", runErr)
 	}
-	fmt.Fprintln(stdout, "prod-verify: live production https://dialtone.earth/ verified (4/4 checks passed)")
+	logConsoleInfo(stdout, "prod-verify: live production https://dialtone.earth/ verified checks=4/4")
 	return nil
 }
 
@@ -670,17 +690,17 @@ func cloudflareWranglerEnv() []string {
 }
 
 func printLiveStateSummary(w io.Writer, endpoint string, st liveSiteState) {
-	fmt.Fprintf(w, "endpoint: %s (rev #%d)\n", endpoint, st.Revision)
+	logConsoleInfo(w, "live endpoint=%s (rev #%d)", endpoint, st.Revision)
 	if st.UpdatedAt != nil {
 		by := "unknown"
 		if st.UpdatedBy != nil {
 			by = *st.UpdatedBy
 		}
-		fmt.Fprintf(w, "updated:  %s by %s\n", *st.UpdatedAt, by)
+		logConsoleInfo(w, "live updated=%s by=%s", *st.UpdatedAt, by)
 	}
 	showStr := func(label string, v *string) {
 		if v != nil && *v != "" {
-			fmt.Fprintf(w, "%-9s %s\n", label+":", *v)
+			writeConsoleLogAt(w, time.Now(), "INFO", callerFileLine(2), "live %s=%s", label, *v)
 		}
 	}
 	showStr("title", st.Title)
@@ -696,13 +716,13 @@ func printLiveStateSummary(w io.Writer, endpoint string, st liveSiteState) {
 		if *st.TourPlaying {
 			mode = "play"
 		}
-		fmt.Fprintf(w, "%-9s %s\n", "tour:", mode)
+		logConsoleInfo(w, "live tour=%s", mode)
 	}
 	if st.Fullscreen != nil {
 		mode := "dock"
 		if *st.Fullscreen {
 			mode = "full"
 		}
-		fmt.Fprintf(w, "%-9s %s\n", "table:", mode)
+		logConsoleInfo(w, "live table=%s", mode)
 	}
 }

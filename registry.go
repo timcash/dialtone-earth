@@ -864,7 +864,7 @@ func promoteTestReleaseChannelToLatest(baseURL, tokenFile string, stdout io.Writ
 	}
 	raw, _, err := registryHTTPDo(http.MethodGet, base+"/api/releases/dialtone/channels", "", nil, nil)
 	if err != nil {
-		fmt.Fprintf(stdout, "promote: skipped dialtone auto-update channel check (%v)\n", err)
+		logConsoleWarn(stdout, "promote: skipped dialtone auto-update channel check error=%v", err)
 		return ""
 	}
 	var payload struct {
@@ -878,16 +878,16 @@ func promoteTestReleaseChannelToLatest(baseURL, tokenFile string, stdout io.Writ
 	testTag := strings.TrimSpace(payload.Channels["test"].Tag)
 	latestTag := strings.TrimSpace(payload.Channels["latest"].Tag)
 	if testTag == "" {
-		fmt.Fprintln(stdout, "promote: no staged dialtone release on channel 'test' (site promoted only)")
+		logConsoleInfo(stdout, "promote: no staged dialtone release on channel test (site promoted only)")
 		return ""
 	}
 	if testTag == latestTag {
-		fmt.Fprintf(stdout, "promote: dialtone auto-update channel 'latest' is already at %s\n", latestTag)
+		logConsoleInfo(stdout, "promote: dialtone auto-update channel latest already at %s", latestTag)
 		return latestTag
 	}
 	token, err := loadLiveControlToken(tokenFile)
 	if err != nil {
-		fmt.Fprintf(stdout, "promote: skipped dialtone channel promote (%v)\n", err)
+		logConsoleWarn(stdout, "promote: skipped dialtone channel promote error=%v", err)
 		return ""
 	}
 	body, _ := json.Marshal(map[string]string{
@@ -898,10 +898,10 @@ func promoteTestReleaseChannelToLatest(baseURL, tokenFile string, stdout io.Writ
 		"Content-Type": "application/json",
 	})
 	if err != nil {
-		fmt.Fprintf(stdout, "promote: warning: failed to promote dialtone test -> latest (%v)\n", err)
+		logConsoleWarn(stdout, "promote: failed to promote dialtone test -> latest error=%v", err)
 		return ""
 	}
-	fmt.Fprintf(stdout, "promote: dialtone auto-update channel 'test' (%s) -> 'latest' (auto-updating fleet nodes will upgrade)\n", testTag)
+	logConsoleInfo(stdout, "promote: dialtone auto-update channel test (%s) -> latest", testTag)
 	return testTag
 }
 

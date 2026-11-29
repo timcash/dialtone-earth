@@ -112,7 +112,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "dialtone-earth %s failed: %v\n", args[0], err)
+		logConsoleError(stderr, "dialtone-earth %s failed: %v", args[0], err)
 		return 1
 	}
 	return 0
@@ -138,7 +138,7 @@ func runInstall(stdout, stderr io.Writer) error {
 		{"UI packages", filepath.Join(root, "ui"), "npm", []string{uiInstall}},
 	}
 	for _, step := range steps {
-		fmt.Fprintf(stdout, "install: %s\n", step.label)
+		logConsoleInfo(stdout, "install: %s", step.label)
 		if err := runExternal(step.dir, stdout, stderr, step.name, step.args...); err != nil {
 			return err
 		}
@@ -161,7 +161,7 @@ func runLint(stdout, stderr io.Writer) error {
 		{"TypeScript check", root, "npm", []string{"--prefix", "ui", "run", "lint"}},
 	}
 	for _, step := range steps {
-		fmt.Fprintf(stdout, "lint: %s\n", step.label)
+		logConsoleInfo(stdout, "lint: %s", step.label)
 		if err := runExternal(step.dir, stdout, stderr, step.name, step.args...); err != nil {
 			return err
 		}
@@ -174,7 +174,7 @@ func runFormat(stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(stdout, "format: Go")
+	logConsoleInfo(stdout, "format: Go")
 	return runExternal(root, stdout, stderr, "go", "fmt", ".")
 }
 
@@ -196,7 +196,7 @@ func runBuild(stdout, stderr io.Writer) error {
 		{"web UI", "npm", []string{"--prefix", "ui", "run", "build"}},
 	}
 	for _, step := range steps {
-		fmt.Fprintf(stdout, "build: %s\n", step.label)
+		logConsoleInfo(stdout, "build: %s", step.label)
 		if err := runExternal(root, stdout, stderr, step.name, step.args...); err != nil {
 			return err
 		}
@@ -239,7 +239,7 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 	}
 	cdpScript := filepath.Join(root, "registry", "scripts", "cdp-session.mjs")
 	if *closeBrowser {
-		return runExternal(root, stdout, stderr, "node", cdpScript, "close", "--port", strconv.Itoa(*cdpPort))
+		return runExternalConsole(root, root, stdout, stderr, "node", cdpScript, "close", "--port", strconv.Itoa(*cdpPort))
 	}
 	if *prod {
 		deployedRec := readDeployedRecord(root)
@@ -263,8 +263,8 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 		// Rebuild registry/dist so any live edits from test.dialtone.earth are served by the isolated staging preview (127.0.0.1:5175).
 		regDir := filepath.Join(root, "registry")
 		if dirExists(regDir) {
-			fmt.Fprintln(stdout, "test --browser: rebuilding staging preview (registry/dist) for isolated test channel")
-			if err := runExternal(regDir, stdout, stderr, "pnpm", "run", "build"); err != nil {
+			logConsoleInfo(stdout, "test --browser: rebuilding staging preview (registry/dist) for isolated test channel")
+			if err := runExternalConsole(root, regDir, stdout, stderr, "pnpm", "run", "build"); err != nil {
 				return fmt.Errorf("staging preview build failed: %w", err)
 			}
 		}
@@ -314,7 +314,7 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 		})
 		if shouldCaptureShots {
 			if shotErr := runPostLoopScreenshots(root, *dashboardURL, *filter, *screenshotsPublishLive, *screenshotsPublishURL, false, stdout, stderr); shotErr != nil {
-				fmt.Fprintf(stderr, "screenshots post-loop warning: %v\n", shotErr)
+				logConsoleWarn(stderr, "screenshots post-loop warning: %v", shotErr)
 			}
 		}
 		return testErr
@@ -519,8 +519,10 @@ func ensurePersistentBrowserSessionForOrigin(root, cdpScript string, port int, d
 	}
 	command := exec.Command("node", args...)
 	command.Dir = root
-	command.Stderr = stderr
+	errW := newConsoleLineWriter(stderr, root, "WARN", callerFileLine(1))
+	command.Stderr = errW
 	out, err := command.Output()
+	errW.Flush()
 	if err != nil {
 		return fmt.Errorf("ensure persistent CDP browser on port %d: %w", port, err)
 	}
@@ -534,7 +536,7 @@ func ensurePersistentBrowserSessionForOrigin(root, cdpScript string, port int, d
 		if meta.Reused {
 			verb = "reconnected to"
 		}
-		fmt.Fprintf(stdout, "browser: %s Chrome CDP on 127.0.0.1:%d (%s)\n", verb, meta.Port, meta.AppURL)
+		logConsoleInfo(stdout, "browser: %s Chrome CDP on 127.0.0.1:%d (%s)", verb, meta.Port, meta.AppURL)
 	}
 	return nil
 }
@@ -556,7 +558,7 @@ func runClean(stdout io.Writer) error {
 			return err
 		}
 	}
-	fmt.Fprintln(stdout, "clean: kept archived run logs; dev or test will list the tests again")
+	logConsoleInfo(stdout, "clean: kept archived run logs; dev or test will list the tests again")
 	return nil
 }
 
@@ -643,7 +645,7 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 	if err := os.WriteFile(filepath.Join(target, "manifest.json"), append(raw, '\n'), 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "deploy: safe local bundle ready at %s\n", target)
+	logConsoleInfo(stdout, "deploy: safe local bundle ready at %s", filepath.ToSlash(target))
 	return nil
 }
 
@@ -663,7 +665,7 @@ func runDev(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if !dirExists(filepath.Join(root, "ui", "node_modules")) {
-		fmt.Fprintln(stdout, "dev: installing UI packages")
+		logConsoleInfo(stdout, "dev: installing UI packages")
 		if err := runExternal(root, stdout, stderr, "npm", "--prefix", "ui", "install"); err != nil {
 			return err
 		}
@@ -680,9 +682,19 @@ func runDev(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	url := fmt.Sprintf("http://%s:%d/", *host, *port)
-	fmt.Fprintf(stdout, "dev: %s\n", url)
-	fmt.Fprintf(stdout, "dev: %d tests available; use the Start tests button to run them\n", len(names))
+	logConsoleInfo(stdout, "dev: %s", url)
+	logConsoleInfo(stdout, "dev: %d tests available; use the Start tests button to run them", len(names))
 	return runExternal(root, stdout, stderr, "npm", "--prefix", "ui", "run", "dev", "--", "--host", *host, "--port", strconv.Itoa(*port))
+}
+
+func runExternalConsole(root, dir string, stdout, stderr io.Writer, name string, args ...string) error {
+	src := callerFileLine(2)
+	outW := newConsoleLineWriter(stdout, root, "INFO", src)
+	errW := newConsoleLineWriter(stderr, root, "WARN", src)
+	err := runExternal(dir, outW, errW, name, args...)
+	outW.Flush()
+	errW.Flush()
+	return err
 }
 
 func runExternal(dir string, stdout, stderr io.Writer, name string, args ...string) error {
@@ -728,7 +740,7 @@ func removeGeneratedPath(root, path string, stdout io.Writer) error {
 	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "clean: removed %s\n", path)
+	logConsoleInfo(stdout, "clean: removed %s", filepath.ToSlash(path))
 	return nil
 }
 

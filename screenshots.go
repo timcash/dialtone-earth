@@ -147,10 +147,23 @@ func runScreenshots(args []string, stdout, stderr io.Writer) error {
 
 	cmd := exec.Command("go", toolArgs...)
 	cmd.Dir = toolDir
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("screenshots capture tool: %w", err)
+	if *jsonOut {
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("screenshots capture tool: %w", err)
+		}
+	} else {
+		outW := newConsoleLineWriter(stdout, root, "INFO", callerFileLine(1))
+		errW := newConsoleLineWriter(stderr, root, "WARN", callerFileLine(1))
+		cmd.Stdout = outW
+		cmd.Stderr = errW
+		runErr := cmd.Run()
+		outW.Flush()
+		errW.Flush()
+		if runErr != nil {
+			return fmt.Errorf("screenshots capture tool: %w", runErr)
+		}
 	}
 
 	recordScreenshotsInPipeline(root, absOut, *publishLive, *publishURL)
@@ -225,7 +238,7 @@ func runPostLoopScreenshots(
 		if required {
 			return errors.New(msg)
 		}
-		fmt.Fprintln(stdout, msg)
+		logConsoleWarn(stdout, "%s", msg)
 		return nil
 	}
 	args := []string{
