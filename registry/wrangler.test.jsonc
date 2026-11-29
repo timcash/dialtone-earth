@@ -10,7 +10,11 @@
   "kv_namespaces": [
     { "binding": "DIALTONE_AUTH_TOKENS", "id": "0fcd16026cf4404990edf9610019d0c2" }
   ],
+  "r2_buckets": [
+    { "binding": "DIALTONE_REGISTRY", "bucket_name": "dialtone-earth-test-registry" }
+  ],
   "send_email": [ { "name": "SEND_EMAIL" } ],
+  "triggers": { "crons": ["*/10 * * * *"] },
   "vars": {
     "AGENT_LOGIN_KEYS": "{\"legion\":\"e6lpN9L6+OFtT1Yd4eDWZndA1R25Dj4nNoU5f2G8Rls=\",\"rosie\":\"761mOPk5JltLwm89InvgTdyM3k+KqQmK5srX+CFk8hA=\"}"
   },
