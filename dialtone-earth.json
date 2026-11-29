@@ -1,0 +1,10 @@
+{
+  "name": "dialtone-earth",
+  "runtime_language": "typescript",
+  "runtime_path": "registry",
+  "ui_path": "ui",
+  "cli_version": "0.1.0",
+  "runtime_version": "0.1.0",
+  "protocol_version": 1,
+  "code_route": "/code"
+}

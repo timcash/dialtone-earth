@@ -2,11 +2,11 @@
 
 # Dialtone Earth
 
-Self-hosted **Cloudflare Workers + R2 + KV** and **Iroh 1.5 P2P** control plane for code hosting, signed releases, fleet auto-updates, public plugins, and live 3D mesh telemetry — with **zero GitHub** and **zero Tailscale** dependencies.
+Self-hosted **Cloudflare Workers + R2 + KV** and **Iroh 1.5 P2P** control plane for code hosting, signed releases, fleet auto-updates, public plugins, and live 3D mesh telemetry, with **zero GitHub** and **zero Tailscale** dependencies.
 
 ---
 
-## 1. Install (Directly from Cloudflare R2 — Zero GitHub)
+## 1. Install (Directly from Cloudflare R2, Zero GitHub)
 
 Install the `dialtone-earth` CLI binary into `~/.local/bin` (macOS/Linux) or `%USERPROFILE%\.local\bin` (Windows) without touching shell profiles or system `PATH`:
 
@@ -28,7 +28,7 @@ Both installers pull binaries and `.sha256` checksums directly from **`https://d
 
 ## 2. How the Cloudflare Code, Release & Auto-Update System Works (No GitHub)
 
-Every function that used to depend on GitHub — private git storage, source archives, tagged binary releases, fleet auto-update feeds, and public plugin discovery — runs directly inside the **`dialtone-earth` Cloudflare Worker** backed by **Cloudflare R2** (`dialtone-earth-registry`) and **Cloudflare KV** (`DIALTONE_AUTH_TOKENS`).
+Every function that used to depend on GitHub (private git storage, source archives, tagged binary releases, fleet auto-update feeds, and public plugin discovery) runs directly inside the **`dialtone-earth` Cloudflare Worker** backed by **Cloudflare R2** (`dialtone-earth-registry`) and **Cloudflare KV** (`DIALTONE_AUTH_TOKENS`).
 
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
@@ -40,7 +40,7 @@ Every function that used to depend on GitHub — private git storage, source arc
 
 ### 2.1 Private Owner-Only Git Hosting on Cloudflare R2 (`/api/code/*`)
 
-All code endpoints — **both reads and writes** — require owner authentication (`timcash@gmail.com` magic-link session cookie or `Authorization: Bearer <LIVE_CONTROL_TOKEN>`). Anonymous users and non-owner accounts receive `401` / `403`.
+All code endpoints (**both reads and writes**) require owner authentication (`timcash@gmail.com` magic-link session cookie or `Authorization: Bearer <LIVE_CONTROL_TOKEN>`). Anonymous users and non-owner accounts receive `401` / `403`.
 
 - **Push (`dialtone-earth code push`)**: Packs `HEAD`, the active branch ref, and tags into a compact `git bundle` (propagating `.git/shallow` via `X-Dialtone-Shallow` when shallow), uploads it to R2 at `code/<repo>/bundles/<branch>.bundle`, records commit metadata in KV, and optionally uploads `main.tar.gz` and `main.zip`.
 - **Clone (`dialtone-earth code clone <repo> [dir]`)**: Downloads the owner-authenticated git bundle from R2, reconstructs `.git/shallow` if present, and checks out full commit history and tags with zero GitHub remotes.
@@ -92,16 +92,37 @@ Production **`https://dialtone.earth/`** never auto-deploys on file saves. All d
    - The Test UI is monochrome greyscale with white highlights; yellow and red are reserved for warnings and errors.
    - **Only the `deploy` button turns green**, and **only** when:
      1. There are new deployable changes (`current_hash != deployed_hash` over `registry/src/**`, `registry/worker/**`, `registry/index.html`, `registry/wrangler.jsonc`, `install.{sh,ps1}`, or a newer `dialtone` release staged on `channel/test`), **AND**
-     2. All tests — including all 9 `TestBrowser01`–`TestBrowser09` tests on the isolated `test` network — passed on the exact `current_hash` (`current_hash === tested_hash`, `0` failed).
+     2. All tests (including all 9 `TestBrowser01`-`TestBrowser09` tests on the isolated `test` network) passed on the exact `current_hash` (`current_hash === tested_hash`, `0` failed).
 5. **Automatic Live Production Verification (`5.PROD VERIFY`)**:
    - Clicking **`deploy`** runs `dialtone-earth deploy --live --require-pass`, which builds and deploys to Cloudflare Workers (`https://dialtone.earth/`), promotes any staged `dialtone` `channel/test` release to `latest`, and immediately runs the **full tracked 11-test live production suite** (`TestBrowser01`–`TestBrowser09` on live `https://metal.dialtone.earth/` + `TestProductionLiveSmoke` on live `https://dialtone.earth/` + `TestDialtoneEarthLiveOwnerAccessOnCloudflare`) visibly in `#1 db:tests`, `#2 browser:wide`, and `#3 browser:mobile`.
    - Only after live production verification passes is `logs/deployed.json` recorded (`verified_prod: true`), returning **`deploy`** to grey (`UP TO DATE`).
 
 ---
 
-## 4. CLI Reference (`dialtone-earth help`)
+## 4. Template Go CLI (`cli/` + `dialtone-earth.json`)
 
-Run from the repository root with `./dialtone-earth.sh <action>`, `.\dialtone-earth.ps1 <action>`, `go run . <action>`, or `bin/dialtone-earth <action>`:
+The Go CLI conforms to the `timcash/template3` layout with `dialtone-earth.json` at the repository root and the `cli/` Go module (`cli/cmd/dialtone-earth/` and `cli/internal/`). The TypeScript web runtime and 3D globe in `registry/` (and test dashboard in `ui/`) stay in TypeScript; the Go CLI builds, tests, and wraps their existing `npm` and `tsc` scripts and keeps the `/code` route active.
+
+Build or run the template CLI from `cli/` or via `./dialtone-earth.sh` / `.\dialtone-earth.ps1`:
+
+```sh
+cd cli && go build -o ../dist/dialtone-earth ./cmd/dialtone-earth
+./dialtone-earth.sh help                                # list template CLI commands and flags
+./dialtone-earth.sh auth                                # check Go/Node/npm/git toolchains and ready dist/ and logs/ (no gh or uv)
+./dialtone-earth.sh build                               # build registry/ and ui/ TypeScript runtime + Go CLI + /code bundle and .sha256 into dist/
+./dialtone-earth.sh test                                # run cli/ Go tests, registry/ and ui/ TypeScript tests, and root Go tests; write logs under logs/
+./dialtone-earth.sh dev --port 5174                     # start TypeScript runtime and /code route locally on 127.0.0.1 and stop cleanly
+./dialtone-earth.sh serve --port 5174                   # alias for dev
+./dialtone-earth.sh deploy                              # print dry-run deployment plan (changes nothing remote)
+./dialtone-earth.sh code                                # package repo source for /code into dist/code/ (index.html, manifest.json, source.tar.gz + .sha256)
+./dialtone-earth.sh code serve --port 8080              # serve repo source locally at http://127.0.0.1:8080/code
+./dialtone-earth.sh code list                           # list repo source files exposed at /code
+./dialtone-earth.sh version                             # print CLI, runtime, and protocol versions from dialtone-earth.json
+```
+
+### 4.1 Legacy Root CLI Reference (`go run . <action>`)
+
+The root Go module remains compatible with existing workflows and CI scripts:
 
 ```sh
 go run . help                                           # commands, flags, and workflow overview
@@ -150,7 +171,7 @@ go run . clean                                          # remove generated artif
 
 `registry/` powers **`https://dialtone.earth/`** (public simulated system tour + Cloudflare R2/KV code, release, and plugin registry), **`https://metal.dialtone.earth/`** (authenticated live Dialtone mesh gateway), and **`https://test.dialtone.earth/`** (owner-only staging control plane):
 
-- **Edge-to-Edge 3D H3 Globe + Right Telemetry Overlay**: Resolution-3 H3 telemetry clusters and Holten + FDEB edge-bundled atmospheric ping arcs with zero header bars above the globe—brand, `LIVE`/`SIM` badge, H3+RTT legend, cadence, and `CAM:` readout float cleanly in a translucent right-hand overlay inside the 3D globe canvas.
+- **Edge-to-Edge 3D H3 Globe + Right Telemetry Overlay**: Resolution-3 H3 telemetry clusters and Holten + FDEB edge-bundled atmospheric ping arcs with zero header bars above the globe; brand, `LIVE`/`SIM` badge, H3+RTT legend, cadence, and `CAM:` readout float cleanly in a translucent right-hand overlay inside the 3D globe canvas.
 - **Minimal Bottom Closed-Caption Bar**: Closed captions run along the bottom line with **only the `menu` button** on the right.
 - **Unified `menu` Overlay**: Selecting window layouts (`auto`, `1`, `1|1`, `1/1`, `1|2`, `2x2`), assigning panels/queries, toggling `full`/`split`, opening the CSP-safe TypeScript `camera` studio, controlling tour playback, and `sign in` / `sign out` all live inside `menu`.
 - **Single-Column Mobile Guarantee**: Viewports `< 900px` always render strictly 1 column (`1` or stacked `1/1`), never multi-column splits, even when `2x2` is persisted in Cloudflare KV for desktop.

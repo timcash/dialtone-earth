@@ -2,11 +2,11 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-BIN="$ROOT/bin/dialtone-earth"
+DIST_BIN="$ROOT/dist/dialtone-earth"
 
-if [ -x "$BIN" ]; then
-  exec "$BIN" "$@"
+if [ -x "$DIST_BIN" ]; then
+  exec "$DIST_BIN" "$@"
 fi
 
-cd "$ROOT"
-exec go run . "$@"
+cd "$ROOT/cli"
+exec go run ./cmd/dialtone-earth "$@"
