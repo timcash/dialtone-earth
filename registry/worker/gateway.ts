@@ -24,6 +24,8 @@ export interface AssetFetcher {
 
 export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv {
   ASSETS?: AssetFetcher;
+  /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
+  STAGING_ORIGIN?: { fetch: typeof fetch };
   /** Cloudflare Access team domain, e.g. "https://myteam.cloudflareaccess.com" */
   ACCESS_TEAM_DOMAIN?: string;
   /** JSON map of exact hostname -> Cloudflare Access application audience ID */

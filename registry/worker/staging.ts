@@ -266,7 +266,11 @@ export async function handleStagingRoute({
   for (const origin of origins) {
     try {
       const targetUrl = `${origin}/__staging${url.pathname}${url.search}`;
-      const upstream = await fetchImpl(targetUrl, {
+      // Prefer the private Workers VPC binding when the test Worker has one.
+      const originFetch: typeof fetch = env.STAGING_ORIGIN
+        ? (input, init) => env.STAGING_ORIGIN!.fetch(input, init)
+        : fetchImpl;
+      const upstream = await originFetch(targetUrl, {
         method: request.method,
         headers: upstreamHeaders,
         body: bodyBuf,
