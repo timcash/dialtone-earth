@@ -57,6 +57,8 @@ Flags for "live watch":
   --deploy-on-pass    Opt-in auto-deploy on pass (default: false — promote manually from test.dialtone.earth)
   --push              Also push git bundle + source archives to Cloudflare R2 on pass
   --filter <regexp>   Optional Go test filter regexp (empty runs all tests)
+  --screenshots       Capture annotated test UI screenshots after each loop (default: true, dry-run)
+  --screenshots-publish-live  Explicitly upload screenshots to Cloudflare R2 (default: false)
   --interval <dur>    File change poll interval (default: 1.2s)
 `
 
@@ -359,6 +361,11 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 	keepSignedIn := fs.Bool("keep-signed-in", true, "Keep persistent CDP Chrome signed into LIVE metal")
 	deployOnPass := fs.Bool("deploy-on-pass", false, "Opt-in auto-deploy to https://dialtone.earth/ on pass (default false: promote from test.dialtone.earth)")
 	filter := fs.String("filter", "", "Optional Go test filter regexp (empty runs all tests)")
+	screenshots := fs.Bool("screenshots", true, "Capture annotated test UI screenshots after each test loop (dry-run by default)")
+	screenshotsPublishLive := fs.Bool("screenshots-publish-live", false, "Explicitly upload screenshots to Cloudflare R2 after each loop (default: false)")
+	diagEnabled := fs.Bool("diag", false, "Also run periodic diagnostic DAG loops alongside live watch")
+	diagInterval := fs.Duration("diag-interval", 10*time.Minute, "Diagnostic loop interval when --diag is set")
+	diagPublishURL := fs.String("diag-publish-url", defaultDiagPublishURL, "Target URL for diagnostic loop publish when --diag is set")
 	pushCode := fs.Bool("push", false, "Also push git bundle to Cloudflare R2 on pass")
 	repo := fs.String("repo", defaultRepoSlug(), "Repository slug when --push is set")
 	baseURL := fs.String("url", defaultLiveSiteURL, "Registry base URL when --push is set")
@@ -391,6 +398,17 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 		return m
 	}
 	last := snapshotMap()
+	if *diagEnabled {
+		if _, err := ValidateDiagPublishTarget(*diagPublishURL, false); err != nil {
+			return err
+		}
+		go func() {
+			_ = runDiagWatch([]string{
+				"--interval", diagInterval.String(),
+				"--publish-url", *diagPublishURL,
+			}, stdout, stderr)
+		}()
+	}
 	fmt.Fprintf(stdout, "live watch: watching registry/src & registry/worker (every %s) -> test -> deploy https://dialtone.earth/\n", *interval)
 	fmt.Fprintln(stdout, "live watch: save any file to trigger synced tests + auto-deploy on pass (Ctrl+C to stop)")
 	ticker := time.NewTicker(*interval)
@@ -432,6 +450,14 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 			}
 			if *filter != "" {
 				testArgs = append(testArgs, "--filter", *filter)
+			}
+			if *screenshots {
+				testArgs = append(testArgs, "--screenshots")
+				if *screenshotsPublishLive {
+					testArgs = append(testArgs, "--screenshots-publish-live")
+				}
+			} else {
+				testArgs = append(testArgs, "--no-screenshots")
 			}
 			testArgs = append(testArgs, "--trigger-file", changedLabel)
 			if code := Run(testArgs, stdout, stderr); code != 0 {

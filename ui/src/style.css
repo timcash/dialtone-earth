@@ -9,6 +9,8 @@
   --deploy-ready: #2fd065;
   --warn: #f1c84b;
   --err: #ef4136;
+  --pending: #5bc0eb;
+  --info: #a5b4fc;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   color-scheme: dark;
 }
@@ -24,6 +26,8 @@
   --deploy-ready: #15803d;
   --warn: #9a6d00;
   --err: #c92a22;
+  --pending: #0369a1;
+  --info: #4338ca;
   color-scheme: light;
 }
 
@@ -971,4 +975,221 @@ code {
   color: var(--err);
   background: rgba(239, 65, 54, 0.1);
   font-size: 12px;
+}
+
+/* Diagnostics Loop Page (/diagnostics and /diagnostics/runs/:id) */
+.diag-page {
+  max-width: 1400px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.diag-header h1 {
+  font-size: 18px;
+  margin-top: 2px;
+}
+
+.diag-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.diag-card {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diag-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diag-section-head h2 {
+  font-size: 14px;
+  letter-spacing: 0.03em;
+}
+
+.diag-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+}
+
+.diag-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.diag-val {
+  font-size: 13px;
+}
+
+.diag-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--line);
+}
+
+.diag-badge.is-pass {
+  color: var(--deploy-ready);
+  border-color: var(--deploy-ready);
+}
+
+.diag-badge.is-fail {
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.diag-badge.is-skip {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.diag-badge.is-pending {
+  color: var(--pending);
+  border-color: var(--pending);
+  background: rgba(91, 192, 235, 0.12);
+}
+
+.diag-badge.is-info {
+  color: var(--info);
+  border-color: var(--info);
+  background: rgba(165, 180, 252, 0.12);
+}
+
+.diag-cat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.diag-cat-group {
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.diag-cat-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+}
+
+.diag-stages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diag-stage {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  padding: 10px;
+}
+
+.diag-stage-title {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+
+.diag-node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.diag-node {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.diag-node:hover {
+  border-color: var(--fg);
+}
+
+.diag-node.is-pass {
+  border-left: 3px solid var(--deploy-ready);
+}
+
+.diag-node.is-fail {
+  border-left: 3px solid var(--err);
+}
+
+.diag-node.is-skip {
+  border-left: 3px solid var(--warn);
+}
+
+.diag-node.is-pending {
+  border-left: 3px solid var(--pending);
+}
+
+.diag-node.is-info {
+  border-left: 3px solid var(--info);
+}
+
+.diag-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.diag-node-id {
+  font-size: 12px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diag-node-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.diag-node-note {
+  font-size: 11px;
+  color: var(--fg-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diag-wrap-cell {
+  white-space: normal !important;
+  max-width: 360px;
+  overflow-wrap: anywhere;
 }
