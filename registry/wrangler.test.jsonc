@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // test.dialtone.earth only. Separate Worker, separate KV, no prod data.
+  "name": "dialtone-earth-test",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-11-12",
+  "workers_dev": true,
+  "keep_vars": true,
+  "routes": [ { "pattern": "test.dialtone.earth", "custom_domain": true } ],
+  "kv_namespaces": [
+    { "binding": "DIALTONE_AUTH_TOKENS", "id": "0fcd16026cf4404990edf9610019d0c2" }
+  ],
+  "send_email": [ { "name": "SEND_EMAIL" } ],
+  "vars": {
+    "AGENT_LOGIN_KEYS": "{\"legion\":\"e6lpN9L6+OFtT1Yd4eDWZndA1R25Dj4nNoU5f2G8Rls=\",\"rosie\":\"761mOPk5JltLwm89InvgTdyM3k+KqQmK5srX+CFk8hA=\"}"
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
+  }
+}

@@ -107,8 +107,21 @@ test("POST /api/auth/agent-login issues dialtone_session cookie and GET /api/aut
     AGENT_LOGIN_KEYS: JSON.stringify({
       [node]: key.publicKeyB64,
     }),
+    // test.dialtone.earth is owner-only staging; the owner is the allowlisted agent subject.
+    OWNER_EMAIL: "owner@example.test",
   };
-  const deps = { nowSec: () => now };
+  // test.dialtone.earth is owner-only staging: once the owner gate passes, /api/* is
+  // proxied to the enrolled test-dashboard origin. Stub that origin here.
+  const proxied = [];
+  const fetchImpl = async (url, init = {}) => {
+    const owner = new Headers(init.headers).get("X-Dialtone-Staging-Owner");
+    proxied.push({ url: String(url), owner });
+    return new Response(JSON.stringify({ authenticated: true, subject: owner }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const deps = { nowSec: () => now, fetchImpl };
 
   // Unauthenticated /api/auth/me returns signed_in: false
   const unauthMe = await handleGatewayRequest(
@@ -182,7 +195,9 @@ test("POST /api/auth/agent-login issues dialtone_session cookie and GET /api/aut
   const sessBody = await sessResp.json();
   assert.equal(sessBody.authenticated, true);
   assert.equal(sessBody.subject, "owner@example.test");
-  assert.ok(sessBody.session_id.startsWith(`agent-${node}`));
+  assert.equal(proxied.length, 1);
+  assert.ok(proxied[0].url.endsWith("/__staging/api/session"), proxied[0].url);
+  assert.equal(proxied[0].owner, "owner@example.test");
 });
 
 test("POST /api/auth/agent-login rejects unknown node, wrong signature, different host, stale ts, and reused nonce with 401", async () => {
@@ -202,6 +217,8 @@ test("POST /api/auth/agent-login rejects unknown node, wrong signature, differen
     AGENT_LOGIN_KEYS: JSON.stringify({
       [node]: key.publicKeyB64,
     }),
+    // test.dialtone.earth is owner-only staging; the owner is the allowlisted agent subject.
+    OWNER_EMAIL: "owner@example.test",
   };
   const deps = { nowSec: () => now };
 
