@@ -50,13 +50,16 @@ var excludedCodeDirs = map[string]bool{
 	".git":         true,
 	"node_modules": true,
 	"dist":         true,
-	"logs":         true,
-	"bin":          true,
-	"deploy":       true,
 	".vite":        true,
 	".wrangler":    true,
 	".vscode":      true,
 	".idea":        true,
+}
+
+var excludedRootDirs = map[string]bool{
+	"logs":   true,
+	"bin":    true,
+	"deploy": true,
 }
 
 var excludedCodeExts = map[string]bool{
@@ -75,6 +78,9 @@ var excludedCodeExts = map[string]bool{
 func isExcludedCodeFile(rel string) bool {
 	slash := filepath.ToSlash(rel)
 	parts := strings.Split(slash, "/")
+	if len(parts) > 0 && excludedRootDirs[parts[0]] {
+		return true
+	}
 	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return true
@@ -112,7 +118,7 @@ func ListSourceFiles(root string) ([]string, error) {
 		}
 		slash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if excludedCodeDirs[d.Name()] {
+			if excludedCodeDirs[d.Name()] || (!strings.Contains(slash, "/") && excludedRootDirs[d.Name()]) {
 				return filepath.SkipDir
 			}
 			return nil

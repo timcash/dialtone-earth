@@ -20,7 +20,7 @@ bin/
 
 # Generated local deploy bundles & run state
 deploy/
-logs/
+/logs/
 
 # Node.js / Vite / Cloudflare Wrangler
 node_modules/
