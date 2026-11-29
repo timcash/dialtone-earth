@@ -175,6 +175,17 @@ func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
 	// 4. Live test.dialtone.earth: anonymous / , /code , /logs must redirect 302 -> /login;
 	//    anonymous /api/code and /api/tests must return 401; /login must load the spinning H3 globe.
 	stagingBase := "https://test.dialtone.earth"
+	// test.dialtone.earth runs on the dialtone-earth-test Worker, which has its own
+	// LIVE_CONTROL_TOKEN. Point DIALTONE_TEST_LIVE_TOKEN_FILE at that token file to
+	// verify the owner-only staging routes; without it the prod token is used.
+	stagingToken := token
+	if p := strings.TrimSpace(os.Getenv("DIALTONE_TEST_LIVE_TOKEN_FILE")); p != "" {
+		st, stErr := loadLiveControlToken(p)
+		if stErr != nil {
+			t.Fatalf("test Worker owner token: %v", stErr)
+		}
+		stagingToken = st
+	}
 	noRedirectClient := &http.Client{
 		Timeout: 15 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -226,7 +237,7 @@ func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
 	// 5. Owner-authenticated /code, /api/code, /logs, and /api/tests on https://test.dialtone.earth/
 	//    must serve the private R2 code portal, repo metadata, and live test logs.
 	reqCodePortal, _ := http.NewRequest(http.MethodGet, stagingBase+"/code", nil)
-	reqCodePortal.Header.Set("Authorization", "Bearer "+token)
+	reqCodePortal.Header.Set("Authorization", "Bearer "+stagingToken)
 	respCodePortal, err := noRedirectClient.Do(reqCodePortal)
 	if err != nil {
 		t.Fatalf("owner GET %s/code failed: %v", stagingBase, err)
@@ -241,7 +252,7 @@ func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
 	}
 
 	reqStagingCodeApi, _ := http.NewRequest(http.MethodGet, stagingBase+"/api/code", nil)
-	reqStagingCodeApi.Header.Set("Authorization", "Bearer "+token)
+	reqStagingCodeApi.Header.Set("Authorization", "Bearer "+stagingToken)
 	respStagingCodeApi, err := noRedirectClient.Do(reqStagingCodeApi)
 	if err != nil {
 		t.Fatalf("owner GET %s/api/code failed: %v", stagingBase, err)
@@ -253,7 +264,7 @@ func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
 	}
 
 	reqLogsPage, _ := http.NewRequest(http.MethodGet, stagingBase+"/logs", nil)
-	reqLogsPage.Header.Set("Authorization", "Bearer "+token)
+	reqLogsPage.Header.Set("Authorization", "Bearer "+stagingToken)
 	respLogsPage, err := noRedirectClient.Do(reqLogsPage)
 	if err != nil {
 		t.Fatalf("owner GET %s/logs failed: %v", stagingBase, err)
@@ -265,7 +276,7 @@ func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
 	}
 
 	reqStagingTests, _ := http.NewRequest(http.MethodGet, stagingBase+"/api/tests", nil)
-	reqStagingTests.Header.Set("Authorization", "Bearer "+token)
+	reqStagingTests.Header.Set("Authorization", "Bearer "+stagingToken)
 	respStagingTests, err := noRedirectClient.Do(reqStagingTests)
 	if err != nil {
 		t.Fatalf("owner GET %s/api/tests failed: %v", stagingBase, err)
