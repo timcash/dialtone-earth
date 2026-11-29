@@ -55,7 +55,9 @@ export interface SessionCheckResult {
 }
 
 export const SESSION_COOKIE_NAME = "dialtone_session";
+export const CLAIM_COOKIE_NAME = "dialtone_auth_claim";
 const MAGIC_TOKEN_TTL_SEC = 600; // 10 minutes
+const PENDING_LOGIN_TTL_SEC = 600; // 10 minutes
 const SESSION_TTL_SEC = 86_400; // 24 hours
 const RATE_LIMIT_WINDOW_SEC = 600;
 const RATE_LIMIT_MAX_SENDS = 5;
@@ -66,14 +68,32 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const AGENT_NODE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const AGENT_NONCE_RE = /^[a-zA-Z0-9._-]{8,128}$/;
 const SESSION_ID_RE = /^(?:[a-f0-9]{8,64}|agent-[a-zA-Z0-9._-]{1,64}(?:-[a-f0-9]{8,32})?)$/;
+const PENDING_ID_RE = /^[a-f0-9]{32,64}$/;
+const CLAIM_SECRET_RE = /^[a-f0-9]{32,128}$/;
+const PENDING_STATUS_PATH_RE = /^\/api\/auth\/pending\/([a-f0-9]{32,64})$/;
+const PENDING_CLAIM_PATH_RE = /^\/api\/auth\/pending\/([a-f0-9]{32,64})\/claim$/;
 
 interface MagicTokenPayload {
   typ: "magic";
   sub: string;
   host: string;
   jti: string;
+  pid?: string;
   iat: number;
   exp: number;
+}
+
+interface PendingLoginRecord {
+  status: "pending" | "approved" | "claimed";
+  claim_hash?: string;
+  sub?: string;
+  host: string;
+  next?: string;
+  jti?: string;
+  decoy?: boolean;
+  iat: number;
+  exp: number;
+  approved_at?: number;
 }
 
 interface SessionTokenPayload {
@@ -271,12 +291,14 @@ export async function handleAuthRoute(
     }
     const sent = url.searchParams.get("sent") === "1";
     const err = url.searchParams.get("error") ?? "";
+    const claimCookie = sent ? parseClaimCookie(request) : null;
     return htmlResponse(
       renderLoginPage({
         host,
         sent,
         errorCode: err,
         enabled: isMagicLinkEnabledForHost(env, host),
+        pendingId: claimCookie?.pendingId ?? "",
       }),
       200,
       securityHeaders,
@@ -294,16 +316,51 @@ export async function handleAuthRoute(
       env,
       securityHeaders,
       deps,
+      isSecure,
       nowSec,
     );
+  }
+
+  if (pathname.startsWith("/api/auth/pending/")) {
+    const claimMatch = PENDING_CLAIM_PATH_RE.exec(pathname);
+    if (claimMatch) {
+      if (request.method !== "POST") {
+        return methodNotAllowed(securityHeaders);
+      }
+      return handlePendingClaim(
+        request,
+        claimMatch[1],
+        host,
+        env,
+        securityHeaders,
+        isSecure,
+        nowSec,
+      );
+    }
+    const statusMatch = PENDING_STATUS_PATH_RE.exec(pathname);
+    if (statusMatch) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return methodNotAllowed(securityHeaders);
+      }
+      return handlePendingStatus(
+        statusMatch[1],
+        host,
+        env,
+        securityHeaders,
+        nowSec,
+      );
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      return jsonAuthResponse({ status: "expired" }, 200, securityHeaders);
+    }
+    return jsonAuthResponse({ error: "Invalid pending sign-in id" }, 400, securityHeaders);
   }
 
   if (pathname === "/auth/auto-verify.js") {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return methodNotAllowed(securityHeaders);
     }
-    const js = `document.addEventListener("DOMContentLoaded",function(){var f=document.querySelector('form[data-auto-submit="1"]');if(f)f.submit();});\n`;
-    return new Response(js, {
+    return new Response(renderAutoVerifyScript(), {
       status: 200,
       headers: {
         ...securityHeaders,
@@ -344,6 +401,7 @@ export async function handleAuthRoute(
     }
     const body = await readFormOrJson(request);
     const token = (body.token ?? "").trim();
+    const wantsCrosstab = body.crosstab === "1";
     const check = await validateMagicToken(token, env, host, nowSec, true);
     const wantsJson = prefersJson(request);
     if (!check.valid || !check.payload) {
@@ -355,6 +413,72 @@ export async function handleAuthRoute(
         );
       }
       return redirectResponse("/login?error=invalid", securityHeaders);
+    }
+
+    const pid = typeof check.payload.pid === "string" ? check.payload.pid.trim() : "";
+    if (
+      wantsCrosstab &&
+      pid &&
+      PENDING_ID_RE.test(pid) &&
+      env.DIALTONE_AUTH_TOKENS
+    ) {
+      const pendingKey = `pending:${pid}`;
+      const rawPending = await env.DIALTONE_AUTH_TOKENS.get(pendingKey);
+      const claimCookie = parseClaimCookie(request);
+      if (rawPending && claimCookie && claimCookie.pendingId === pid) {
+        let pendingRec: PendingLoginRecord | null = null;
+        try {
+          pendingRec = JSON.parse(rawPending) as PendingLoginRecord;
+        } catch {
+          pendingRec = null;
+        }
+        if (
+          pendingRec &&
+          !pendingRec.decoy &&
+          pendingRec.status === "pending" &&
+          pendingRec.host === host &&
+          pendingRec.exp > nowSec &&
+          pendingRec.sub?.toLowerCase() === check.payload.sub.toLowerCase() &&
+          typeof pendingRec.claim_hash === "string"
+        ) {
+          const gotHash = await sha256Hex(claimCookie.claimSecret);
+          if (constantTimeEqual(gotHash, pendingRec.claim_hash)) {
+            const approvedRec: PendingLoginRecord = {
+              ...pendingRec,
+              status: "approved",
+              approved_at: nowSec,
+            };
+            await env.DIALTONE_AUTH_TOKENS.put(
+              pendingKey,
+              JSON.stringify(approvedRec),
+              { expirationTtl: Math.max(60, pendingRec.exp - nowSec) },
+            );
+            const destination = pendingRec.next || "/";
+            if (wantsJson) {
+              return jsonAuthResponse(
+                {
+                  ok: true,
+                  mode: "approved",
+                  pending_id: pid,
+                  next: destination,
+                },
+                200,
+                securityHeaders,
+              );
+            }
+            return htmlResponse(
+              renderApprovedClosePage(host),
+              200,
+              securityHeaders,
+            );
+          }
+        }
+      }
+    }
+
+    // Fallback or direct verify: consume any associated pending record so the link remains single-use.
+    if (pid && PENDING_ID_RE.test(pid) && env.DIALTONE_AUTH_TOKENS) {
+      await env.DIALTONE_AUTH_TOKENS.delete(`pending:${pid}`);
     }
 
     const secret = (env.SESSION_SIGNING_KEY ?? "").trim();
@@ -369,9 +493,12 @@ export async function handleAuthRoute(
     if (wantsJson) {
       const resp = jsonAuthResponse(
         {
+          ok: true,
+          mode: "direct",
           authenticated: true,
           subject: check.payload.sub,
           hostname: host,
+          next: "/",
         },
         200,
         securityHeaders,
@@ -453,6 +580,7 @@ async function handleRequestMagicLink(
   env: MagicLinkEnv,
   securityHeaders: Record<string, string>,
   deps: MagicLinkDeps,
+  isSecure: boolean,
   nowSec: number,
 ): Promise<Response> {
   const wantsJson = prefersJson(request);
@@ -475,6 +603,16 @@ async function handleRequestMagicLink(
   const allowedEmails = allowlist[host] ?? [];
   const isAuthorized = secret.length >= 16 && allowedEmails.includes(email);
 
+  const pendingId = randomHex(16);
+  const claimSecret = randomHex(32);
+  const claimHash = await sha256Hex(claimSecret);
+  const claimCookie = buildClaimCookie(
+    `${pendingId}.${claimSecret}`,
+    PENDING_LOGIN_TTL_SEC,
+    isSecure,
+  );
+  let storedPending = false;
+
   if (isAuthorized) {
     const rateLimited = await checkAndIncrementRateLimit(
       env.DIALTONE_AUTH_TOKENS,
@@ -488,6 +626,7 @@ async function handleRequestMagicLink(
         sub: email,
         host,
         jti,
+        pid: pendingId,
         iat: nowSec,
         exp: nowSec + MAGIC_TOKEN_TTL_SEC,
       };
@@ -496,9 +635,25 @@ async function handleRequestMagicLink(
       if (env.DIALTONE_AUTH_TOKENS) {
         await env.DIALTONE_AUTH_TOKENS.put(
           `magic:${jti}`,
-          JSON.stringify({ sub: email, host }),
+          JSON.stringify({ sub: email, host, pid: pendingId }),
           { expirationTtl: MAGIC_TOKEN_TTL_SEC },
         );
+        const pendingRec: PendingLoginRecord = {
+          status: "pending",
+          claim_hash: claimHash,
+          sub: email,
+          host,
+          next: "/",
+          jti,
+          iat: nowSec,
+          exp: nowSec + PENDING_LOGIN_TTL_SEC,
+        };
+        await env.DIALTONE_AUTH_TOKENS.put(
+          `pending:${pendingId}`,
+          JSON.stringify(pendingRec),
+          { expirationTtl: PENDING_LOGIN_TTL_SEC },
+        );
+        storedPending = true;
       }
 
       const verifyUrl = `${url.origin}/auth/verify?token=${encodeURIComponent(token)}`;
@@ -541,18 +696,206 @@ async function handleRequestMagicLink(
     }
   }
 
+  // Store a non-approvable decoy pending record so unauthorized requests cannot
+  // be distinguished from authorized ones via GET /api/auth/pending/<id>.
+  if (!storedPending && env.DIALTONE_AUTH_TOKENS) {
+    const decoyRec: PendingLoginRecord = {
+      status: "pending",
+      claim_hash: claimHash,
+      decoy: true,
+      host,
+      iat: nowSec,
+      exp: nowSec + PENDING_LOGIN_TTL_SEC,
+    };
+    await env.DIALTONE_AUTH_TOKENS.put(
+      `pending:${pendingId}`,
+      JSON.stringify(decoyRec),
+      { expirationTtl: PENDING_LOGIN_TTL_SEC },
+    );
+  }
+
   // Always return a uniform response so account membership cannot be enumerated.
   if (wantsJson) {
-    return jsonAuthResponse(
+    const resp = jsonAuthResponse(
       {
         ok: true,
         message: "If that email is authorized, a sign-in link has been sent.",
+        pending_id: pendingId,
+        expires_in: PENDING_LOGIN_TTL_SEC,
       },
       200,
       securityHeaders,
     );
+    resp.headers.append("Set-Cookie", claimCookie);
+    return resp;
   }
-  return redirectResponse("/login?sent=1", securityHeaders);
+  return redirectResponse("/login?sent=1", securityHeaders, claimCookie);
+}
+
+async function handlePendingStatus(
+  pendingId: string,
+  host: string,
+  env: MagicLinkEnv,
+  securityHeaders: Record<string, string>,
+  nowSec: number,
+): Promise<Response> {
+  if (!PENDING_ID_RE.test(pendingId) || !env.DIALTONE_AUTH_TOKENS) {
+    return jsonAuthResponse({ status: "expired" }, 200, securityHeaders);
+  }
+  const raw = await env.DIALTONE_AUTH_TOKENS.get(`pending:${pendingId}`);
+  if (!raw) {
+    return jsonAuthResponse({ status: "expired" }, 200, securityHeaders);
+  }
+  let rec: PendingLoginRecord;
+  try {
+    rec = JSON.parse(raw) as PendingLoginRecord;
+  } catch {
+    return jsonAuthResponse({ status: "expired" }, 200, securityHeaders);
+  }
+  if (
+    rec.host !== host ||
+    typeof rec.exp !== "number" ||
+    rec.exp <= nowSec ||
+    rec.status === "claimed"
+  ) {
+    return jsonAuthResponse({ status: "expired" }, 200, securityHeaders);
+  }
+  if (rec.status === "approved" && !rec.decoy) {
+    return jsonAuthResponse({ status: "approved" }, 200, securityHeaders);
+  }
+  return jsonAuthResponse({ status: "pending" }, 200, securityHeaders);
+}
+
+async function handlePendingClaim(
+  request: Request,
+  pendingId: string,
+  host: string,
+  env: MagicLinkEnv,
+  securityHeaders: Record<string, string>,
+  isSecure: boolean,
+  nowSec: number,
+): Promise<Response> {
+  if (!PENDING_ID_RE.test(pendingId)) {
+    return jsonAuthResponse({ error: "Invalid pending sign-in id" }, 400, securityHeaders);
+  }
+  if (!env.DIALTONE_AUTH_TOKENS) {
+    return jsonAuthResponse({ error: "Pending store unavailable" }, 503, securityHeaders);
+  }
+  const pendingKey = `pending:${pendingId}`;
+  const raw = await env.DIALTONE_AUTH_TOKENS.get(pendingKey);
+  if (!raw) {
+    return jsonAuthResponse(
+      { error: "Pending sign-in expired", status: "expired" },
+      410,
+      securityHeaders,
+    );
+  }
+  let rec: PendingLoginRecord;
+  try {
+    rec = JSON.parse(raw) as PendingLoginRecord;
+  } catch {
+    return jsonAuthResponse(
+      { error: "Pending sign-in expired", status: "expired" },
+      410,
+      securityHeaders,
+    );
+  }
+  if (rec.host !== host || typeof rec.exp !== "number" || rec.exp <= nowSec) {
+    return jsonAuthResponse(
+      { error: "Pending sign-in expired", status: "expired" },
+      410,
+      securityHeaders,
+    );
+  }
+  if (rec.status === "claimed") {
+    return jsonAuthResponse(
+      { error: "Pending sign-in already claimed", status: "claimed" },
+      409,
+      securityHeaders,
+    );
+  }
+  if (rec.decoy || !rec.sub || !rec.claim_hash) {
+    return jsonAuthResponse(
+      { error: "Browser claim verification failed" },
+      403,
+      securityHeaders,
+    );
+  }
+
+  const claimCookie = parseClaimCookie(request);
+  if (!claimCookie || claimCookie.pendingId !== pendingId) {
+    return jsonAuthResponse(
+      { error: "Browser claim verification failed" },
+      403,
+      securityHeaders,
+    );
+  }
+  const gotHash = await sha256Hex(claimCookie.claimSecret);
+  if (!constantTimeEqual(gotHash, rec.claim_hash)) {
+    return jsonAuthResponse(
+      { error: "Browser claim verification failed" },
+      403,
+      securityHeaders,
+    );
+  }
+  if (rec.status !== "approved") {
+    return jsonAuthResponse(
+      { error: "Sign-in has not been approved yet", status: "pending" },
+      409,
+      securityHeaders,
+    );
+  }
+
+  const secret = (env.SESSION_SIGNING_KEY ?? "").trim();
+  const allowlist = parseAllowlistMap(env.MAGIC_LINK_ALLOWLIST);
+  const allowed = allowlist[host] ?? [];
+  const subject = rec.sub.toLowerCase();
+  if (secret.length < 16 || !allowed.includes(subject)) {
+    return jsonAuthResponse(
+      { error: "Account is no longer authorized" },
+      403,
+      securityHeaders,
+    );
+  }
+
+  // Mark claimed immediately (single-use) and strip sensitive fields from KV.
+  const claimedRec: PendingLoginRecord = {
+    status: "claimed",
+    host,
+    iat: rec.iat,
+    exp: rec.exp,
+  };
+  await env.DIALTONE_AUTH_TOKENS.put(
+    pendingKey,
+    JSON.stringify(claimedRec),
+    { expirationTtl: Math.max(60, rec.exp - nowSec) },
+  );
+
+  const { cookie } = await issueSessionCookie({
+    subject,
+    host,
+    secret,
+    isSecure,
+    nowSec,
+  });
+  const clearClaim = buildClaimCookie("", 0, isSecure);
+  const destination = rec.next || "/";
+
+  const resp = jsonAuthResponse(
+    {
+      ok: true,
+      authenticated: true,
+      signed_in: true,
+      subject,
+      hostname: host,
+      next: destination,
+    },
+    200,
+    securityHeaders,
+  );
+  resp.headers.append("Set-Cookie", cookie);
+  resp.headers.append("Set-Cookie", clearClaim);
+  return resp;
 }
 
 async function validateMagicToken(
@@ -706,11 +1049,12 @@ function renderLoginPage(opts: {
   sent: boolean;
   errorCode: string;
   enabled: boolean;
+  pendingId?: string;
 }): string {
   const isStaging = opts.host.toLowerCase() === "test.dialtone.earth";
   let statusBanner = "";
   if (opts.sent) {
-    statusBanner = `<p class="notice is-ok" role="status">Check your email for a sign-in link.</p>`;
+    statusBanner = `<p class="notice is-ok" role="status">Check your email for a sign-in link. This page will sign in automatically once you click it.</p>`;
   } else if (opts.errorCode === "invalid" || opts.errorCode === "expired") {
     statusBanner = `<p class="notice is-err" role="alert">That sign-in link has expired or was already used. Request a new one.</p>`;
   } else if (opts.errorCode === "email") {
@@ -718,6 +1062,11 @@ function renderLoginPage(opts: {
   } else if (!opts.enabled) {
     statusBanner = `<p class="notice" role="status">Sign-in is not enabled on this hostname.</p>`;
   }
+
+  const pendingAttr =
+    opts.sent && opts.pendingId && PENDING_ID_RE.test(opts.pendingId)
+      ? ` data-pending-id="${escapeHtml(opts.pendingId)}"`
+      : "";
 
   return renderAuthShell({
     title: `DIALTONE // EARTH — ${opts.host}`,
@@ -733,8 +1082,8 @@ function renderLoginPage(opts: {
         <span class="card-kicker">${isStaging ? "OWNER SIGN IN" : "SIGN IN"}</span>
         <span class="card-host">${escapeHtml(opts.host)}</span>
       </div>
-      ${statusBanner}
-      <form method="POST" action="/api/auth/request-link" class="auth-form">
+      <div id="auth-status-region" data-next="/"${pendingAttr}>${statusBanner}</div>
+      <form method="POST" action="/api/auth/request-link" class="auth-form" data-auth-request-form="1">
         <label class="sr-only" for="email">Email address</label>
         <input
           id="email"
@@ -748,6 +1097,25 @@ function renderLoginPage(opts: {
         />
         <button type="submit">Send sign-in link</button>
       </form>
+      <script src="/auth/auto-verify.js" defer></script>
+    `,
+  });
+}
+
+function renderApprovedClosePage(host: string): string {
+  return renderAuthShell({
+    title: `DIALTONE // EARTH — ${host}`,
+    host,
+    badge: "SIGNED IN",
+    caption: "Sign-in approved for your original tab.",
+    backHref: "/",
+    backLabel: "open app",
+    bodyHtml: `
+      <div class="card-head">
+        <span class="card-kicker">SIGNED IN</span>
+        <span class="card-host">${escapeHtml(host)}</span>
+      </div>
+      <p class="notice is-ok" role="status" data-auth-state="signed-in-other-tab">You're signed in. You can close this tab.</p>
     `,
   });
 }
@@ -778,14 +1146,11 @@ function renderVerifyPage(opts: {
     });
   }
 
-  const autoSubmit = isStaging;
   return renderAuthShell({
     title: `DIALTONE // EARTH — ${opts.host}`,
     host: opts.host,
     badge: isStaging ? "STAGING VERIFY" : "MESH VERIFY",
-    caption: autoSubmit
-      ? `Completing single-use magic-link session for ${opts.host}.`
-      : `Confirm single-use sign-in to ${opts.host}.`,
+    caption: `Completing single-use magic-link session for ${opts.host}.`,
     backHref: "/login",
     backLabel: "sign in",
     bodyHtml: `
@@ -794,12 +1159,275 @@ function renderVerifyPage(opts: {
         <span class="card-host">${escapeHtml(opts.host)}</span>
       </div>
       <p class="identity">${escapeHtml(opts.email ?? "")}</p>
-      <form method="POST" action="/api/auth/verify" class="auth-form"${autoSubmit ? ' data-auto-submit="1"' : ""}>
+      <div id="verify-status-region"></div>
+      <form method="POST" action="/api/auth/verify" class="auth-form" data-auto-submit="1">
         <input type="hidden" name="token" value="${escapeHtml(opts.token)}" />
-        <button type="submit">${autoSubmit ? `Signing in to ${escapeHtml(opts.host)}…` : `Continue to ${escapeHtml(opts.host)}`}</button>
-      </form>${autoSubmit ? '\n      <script src="/auth/auto-verify.js" defer></script>' : ""}
+        <button type="submit">Signing in to ${escapeHtml(opts.host)}…</button>
+      </form>
+      <script src="/auth/auto-verify.js" defer></script>
     `,
   });
+}
+
+function renderAutoVerifyScript(): string {
+  return `(function(){
+var CHANNEL_NAME="dialtone-auth-pending";
+var STORAGE_PREFIX="dialtone_auth_pending:";
+var FALLBACK_WAIT_MS=3000;
+function openChannel(){try{return typeof BroadcastChannel==="function"?new BroadcastChannel(CHANNEL_NAME):null;}catch(_){return null;}}
+function notifyTabs(ch,type,pid){
+  try{if(ch)ch.postMessage({type:type,pending_id:pid});}catch(_){}
+  try{var k=STORAGE_PREFIX+pid;localStorage.setItem(k,type+":"+Date.now());localStorage.removeItem(k);}catch(_){}
+}
+function setNotice(container,text,cls,state){
+  if(!container)return;
+  container.textContent="";
+  var p=document.createElement("p");
+  p.className=cls||"notice";
+  p.setAttribute("role",cls&&cls.indexOf("is-err")>=0?"alert":"status");
+  if(state)p.setAttribute("data-auth-state",state);
+  p.textContent=text;
+  container.appendChild(p);
+}
+function startPendingWatcher(pendingId,nextPath,statusEl,expiresInSec){
+  if(!pendingId)return;
+  var stopped=false,claiming=false,polls=0;
+  var deadline=Date.now()+Math.max(30,(expiresInSec||600))*1000;
+  var timer=null;
+  var ch=openChannel();
+  function cleanup(){
+    stopped=true;
+    if(timer){clearTimeout(timer);timer=null;}
+    if(ch){try{ch.close();}catch(_){}}
+    window.removeEventListener("storage",onStorage);
+  }
+  function attemptClaim(){
+    if(stopped||claiming)return;
+    claiming=true;
+    fetch("/api/auth/pending/"+encodeURIComponent(pendingId)+"/claim",{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"Accept":"application/json"}
+    }).then(function(res){
+      return res.json().catch(function(){return {};}).then(function(data){return {ok:res.ok,status:res.status,data:data};});
+    }).then(function(r){
+      if(r.ok&&r.data&&r.data.authenticated){
+        notifyTabs(ch,"claimed",pendingId);
+        cleanup();
+        setNotice(statusEl,"Signed in. Opening your session…","notice is-ok","signed-in");
+        window.location.replace((r.data&&r.data.next)||nextPath||"/");
+        return;
+      }
+      claiming=false;
+      if(r.status===409&&r.data&&r.data.status==="pending"){
+        schedulePoll();
+        return;
+      }
+      if(r.status===410||r.status===409){
+        cleanup();
+        setNotice(statusEl,"That sign-in link has expired or was already used. Request a new one.","notice is-err","expired");
+      }
+    }).catch(function(){
+      claiming=false;
+      schedulePoll();
+    });
+  }
+  function pollOnce(){
+    if(stopped||claiming)return;
+    if(Date.now()>=deadline){
+      cleanup();
+      setNotice(statusEl,"Sign-in link expired. Request a new link.","notice is-err","expired");
+      return;
+    }
+    polls+=1;
+    fetch("/api/auth/pending/"+encodeURIComponent(pendingId),{
+      method:"GET",
+      credentials:"same-origin",
+      cache:"no-store",
+      headers:{"Accept":"application/json"}
+    }).then(function(res){
+      return res.json().catch(function(){return {status:"pending"};});
+    }).then(function(data){
+      if(stopped)return;
+      if(data&&data.status==="approved"){
+        attemptClaim();
+      }else if(data&&data.status==="expired"){
+        cleanup();
+        setNotice(statusEl,"Sign-in link expired. Request a new link.","notice is-err","expired");
+      }else{
+        schedulePoll();
+      }
+    }).catch(function(){
+      schedulePoll();
+    });
+  }
+  function schedulePoll(){
+    if(stopped)return;
+    if(timer)clearTimeout(timer);
+    var delay=polls<10?1000:polls<25?1500:2500;
+    timer=setTimeout(pollOnce,delay);
+  }
+  function onStorage(ev){
+    if(stopped||!ev||ev.key!==STORAGE_PREFIX+pendingId||!ev.newValue)return;
+    if(ev.newValue.indexOf("approved:")===0)attemptClaim();
+  }
+  if(ch){
+    ch.onmessage=function(ev){
+      if(stopped||!ev||!ev.data)return;
+      if(ev.data.type==="approved"&&ev.data.pending_id===pendingId)attemptClaim();
+    };
+  }
+  window.addEventListener("storage",onStorage);
+  schedulePoll();
+  return cleanup;
+}
+function handleLoginPage(){
+  var statusEl=document.getElementById("auth-status-region");
+  var form=document.querySelector('form[data-auth-request-form="1"]');
+  var activeCleanup=null;
+  if(statusEl){
+    var existingPid=statusEl.getAttribute("data-pending-id")||"";
+    var nextPath=statusEl.getAttribute("data-next")||"/";
+    if(existingPid){
+      activeCleanup=startPendingWatcher(existingPid,nextPath,statusEl,600);
+    }
+  }
+  if(!form)return;
+  form.addEventListener("submit",function(ev){
+    if(typeof fetch!=="function")return;
+    ev.preventDefault();
+    var emailInput=form.querySelector('input[name="email"]');
+    var btn=form.querySelector('button[type="submit"]');
+    var email=emailInput?emailInput.value.trim():"";
+    if(!email)return;
+    if(btn)btn.disabled=true;
+    fetch(form.getAttribute("action")||"/api/auth/request-link",{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"Content-Type":"application/json","Accept":"application/json"},
+      body:JSON.stringify({email:email})
+    }).then(function(res){
+      return res.json().catch(function(){return {};}).then(function(data){return {ok:res.ok,data:data};});
+    }).then(function(r){
+      if(btn)btn.disabled=false;
+      if(!r.ok){
+        setNotice(statusEl,(r.data&&r.data.error)||"Enter a valid email address.","notice is-err","error");
+        return;
+      }
+      setNotice(statusEl,"Check your email for a sign-in link. This page will sign in automatically once you click it.","notice is-ok","waiting");
+      if(activeCleanup){activeCleanup();activeCleanup=null;}
+      if(r.data&&r.data.pending_id){
+        var nextPath=(statusEl&&statusEl.getAttribute("data-next"))||"/";
+        activeCleanup=startPendingWatcher(r.data.pending_id,nextPath,statusEl,r.data.expires_in||600);
+      }
+    }).catch(function(){
+      if(btn)btn.disabled=false;
+      form.submit();
+    });
+  });
+}
+function handleVerifyPage(){
+  var form=document.querySelector('form[data-auto-submit="1"]');
+  if(!form)return;
+  var tokenInput=form.querySelector('input[name="token"]');
+  var token=tokenInput?tokenInput.value.trim():"";
+  if(!token||typeof fetch!=="function"){form.submit();return;}
+  var statusEl=document.getElementById("verify-status-region");
+  var btn=form.querySelector('button[type="submit"]');
+  if(btn)btn.disabled=true;
+  function showCanClose(){
+    form.style.display="none";
+    setNotice(statusEl,"You're signed in. You can close this tab.","notice is-ok","signed-in-other-tab");
+    setTimeout(function(){try{window.close();}catch(_){}},150);
+  }
+  fetch(form.getAttribute("action")||"/api/auth/verify",{
+    method:"POST",
+    credentials:"same-origin",
+    headers:{"Content-Type":"application/json","Accept":"application/json"},
+    body:JSON.stringify({token:token,crosstab:"1"})
+  }).then(function(res){
+    return res.json().catch(function(){return {};}).then(function(data){return {ok:res.ok,data:data};});
+  }).then(function(r){
+    if(!r.ok){
+      form.style.display="none";
+      setNotice(statusEl,(r.data&&r.data.error)||"This sign-in link has expired or was already used.","notice is-err","expired");
+      return;
+    }
+    if(r.data&&r.data.mode==="approved"&&r.data.pending_id){
+      var pid=r.data.pending_id;
+      var nextPath=r.data.next||"/";
+      var done=false;
+      var ch=openChannel();
+      var fallbackTimer=null;
+      function finishAsOtherTab(){
+        if(done)return;
+        done=true;
+        if(fallbackTimer){clearTimeout(fallbackTimer);fallbackTimer=null;}
+        if(ch){try{ch.close();}catch(_){}}
+        window.removeEventListener("storage",onStorage);
+        showCanClose();
+      }
+      function onStorage(ev){
+        if(done||!ev||ev.key!==STORAGE_PREFIX+pid||!ev.newValue)return;
+        if(ev.newValue.indexOf("claimed:")===0)finishAsOtherTab();
+      }
+      if(ch){
+        ch.onmessage=function(ev){
+          if(done||!ev||!ev.data)return;
+          if(ev.data.type==="claimed"&&ev.data.pending_id===pid)finishAsOtherTab();
+        };
+      }
+      window.addEventListener("storage",onStorage);
+      setNotice(statusEl,"Signing in on your original tab…","notice is-ok","approving");
+      notifyTabs(ch,"approved",pid);
+      fallbackTimer=setTimeout(function(){
+        if(done)return;
+        fetch("/api/auth/pending/"+encodeURIComponent(pid),{
+          method:"GET",
+          credentials:"same-origin",
+          cache:"no-store",
+          headers:{"Accept":"application/json"}
+        }).then(function(res){
+          return res.json().catch(function(){return {};});
+        }).then(function(st){
+          if(done)return;
+          if(!st||st.status!=="approved"){
+            finishAsOtherTab();
+            return;
+          }
+          return fetch("/api/auth/pending/"+encodeURIComponent(pid)+"/claim",{
+            method:"POST",
+            credentials:"same-origin",
+            headers:{"Accept":"application/json"}
+          }).then(function(cr){
+            return cr.json().catch(function(){return {};}).then(function(cd){return {ok:cr.ok,data:cd};});
+          }).then(function(cr){
+            if(done)return;
+            if(cr.ok&&cr.data&&cr.data.authenticated){
+              done=true;
+              if(ch){try{ch.close();}catch(_){}}
+              window.removeEventListener("storage",onStorage);
+              window.location.replace((cr.data&&cr.data.next)||nextPath);
+            }else{
+              finishAsOtherTab();
+            }
+          });
+        }).catch(function(){
+          if(!done)finishAsOtherTab();
+        });
+      },FALLBACK_WAIT_MS);
+      return;
+    }
+    window.location.replace((r.data&&r.data.next)||"/");
+  }).catch(function(){
+    form.submit();
+  });
+}
+document.addEventListener("DOMContentLoaded",function(){
+  handleLoginPage();
+  handleVerifyPage();
+});
+})();\n`;
 }
 
 function renderAuthShell(opts: {
@@ -1206,6 +1834,60 @@ function buildSessionCookie(
     parts.push("Secure");
   }
   return parts.join("; ");
+}
+
+function buildClaimCookie(
+  value: string,
+  maxAgeSec: number,
+  isSecure: boolean,
+): string {
+  const parts = [
+    `${CLAIM_COOKIE_NAME}=${value}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecure) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+function parseClaimCookie(
+  request: Request,
+): { pendingId: string; claimSecret: string } | null {
+  const raw = extractCookie(request, CLAIM_COOKIE_NAME);
+  if (!raw) return null;
+  const dot = raw.indexOf(".");
+  if (dot <= 0) return null;
+  const pendingId = raw.slice(0, dot).trim();
+  const claimSecret = raw.slice(dot + 1).trim();
+  if (!PENDING_ID_RE.test(pendingId) || !CLAIM_SECRET_RE.test(claimSecret)) {
+    return null;
+  }
+  return { pendingId, claimSecret };
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(input),
+  );
+  return Array.from(new Uint8Array(buf), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const ab = new TextEncoder().encode(a);
+  const bb = new TextEncoder().encode(b);
+  if (ab.length !== bb.length || ab.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i += 1) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
 }
 
 function extractCookie(request: Request, name: string): string {
