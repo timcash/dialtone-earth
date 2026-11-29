@@ -1,11 +1,26 @@
-import type { KvNamespaceBinding } from "./auth.ts";
+import type { KvNamespaceBinding, SendEmailBinding, SendEmailPayload } from "./auth.ts";
 import type { R2BucketBinding } from "./registry.ts";
+import {
+  DEFAULT_ALERT_BASE_URL,
+  defaultAlertIncidentState,
+  evaluateAndNotifyDiagnosticAlert,
+  isAlertingEnabled,
+  readAlertIncidentState,
+  resetAlertIncidentState,
+  type AlertEvaluationOutcome,
+} from "./alerts.ts";
 import { redactLogText, redactText } from "./redact.ts";
 
 export interface DiagnosticsEnv {
   DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
   DIALTONE_REGISTRY?: R2BucketBinding;
+  SEND_EMAIL?: SendEmailBinding;
   OWNER_EMAIL?: string;
+  MAGIC_LINK_FROM?: string;
+  ALERT_WORKER_ENABLED?: string;
+  STAGING_ORIGIN?: { fetch: typeof fetch };
+  MESH_ORIGINS_MAP?: string;
+  MESH_ORIGIN_TOKEN?: string;
 }
 
 export interface DiagCheckResult {
@@ -55,6 +70,7 @@ export interface DiagLoopReport {
   git_branch?: string;
   git_commit?: string;
   checks: DiagCheckResult[];
+  alert?: AlertEvaluationOutcome;
 }
 
 export interface DiagHistoryEntry {
@@ -85,7 +101,7 @@ const SAFE_LOOP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$/;
 const SAFE_TEST_ID_RE = /^[a-f0-9]{32}$/;
 
 const DIAG_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://cloudflareinsights.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 function diagHeaders(
   securityHeaders: Record<string, string>,
@@ -573,16 +589,99 @@ function renderDiagnosticsHtml(
  *   POST /api/diagnostics/runs        -> publish loop report + logs to R2 + KV
  *   GET  /api/test-runs/<test-id>[/log] -> serve stored diagnostic check log from R2 if present
  */
+export interface DiagnosticsRouteDeps {
+  fetchImpl?: typeof fetch;
+  sendEmail?: (payload: SendEmailPayload) => Promise<unknown>;
+  nowMs?: () => number;
+}
+
 export async function handleDiagnosticsRoute(
   request: Request,
   env: DiagnosticsEnv,
   securityHeaders: Record<string, string>,
-  _nowSec: number,
+  nowSec: number,
+  deps: DiagnosticsRouteDeps = {},
 ): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
   const kv = env.DIALTONE_AUTH_TOKENS;
   const r2 = env.DIALTONE_REGISTRY;
+
+  if (path === "/api/diagnostics/alert-status" && request.method === "GET") {
+    const nowIso = new Date((deps.nowMs ? deps.nowMs() : nowSec * 1000)).toISOString();
+    const state = (await readAlertIncidentState(kv)) ?? defaultAlertIncidentState(nowIso);
+    return jsonResp(
+      {
+        ok: true,
+        alerting_enabled: isAlertingEnabled(env),
+        state,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (path === "/api/diagnostics/alert-test" && request.method === "POST") {
+    if (!kv) {
+      return jsonResp(
+        { error: "DIALTONE_AUTH_TOKENS KV binding is required for alert state" },
+        503,
+        securityHeaders,
+      );
+    }
+    let body: { force_fail?: boolean; reason?: string; reset?: boolean } = {};
+    try {
+      const raw = await request.text();
+      if (raw.trim()) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          body = parsed as typeof body;
+        }
+      }
+    } catch {
+      return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
+    }
+    const nowMsFn = deps.nowMs ?? (() => nowSec * 1000);
+    if (body.reset) {
+      const state = await resetAlertIncidentState(kv, nowMsFn);
+      return jsonResp({ ok: true, action: "reset", sent: false, state }, 200, securityHeaders);
+    }
+    const forceFail = Boolean(body.force_fail);
+    const reason =
+      typeof body.reason === "string" && body.reason.trim()
+        ? body.reason.trim().slice(0, 240)
+        : "Forced failure triggered via alert test mode";
+    const report = await runScheduledHttpDiagnostics(env, {
+      fetchImpl: deps.fetchImpl,
+      sendEmail: deps.sendEmail,
+      nowMs: nowMsFn,
+      evaluateAlerts: true,
+      baseUrl: `${url.protocol}//${url.host}`,
+      source: forceFail ? "alert-test-force-fail" : "alert-test",
+      forceFail: forceFail ? { checkId: "alert.forced_failure", reason } : undefined,
+    });
+    const alert = report.alert;
+    return jsonResp(
+      {
+        ok: alert?.action !== "error",
+        report_status: report.status,
+        loop_id: report.loop_id,
+        summary: report.summary,
+        log_url: alert?.log_url ?? `${url.protocol}//${url.host}/diagnostics/runs/${encodeURIComponent(report.loop_id)}`,
+        check_log_url: alert?.check_log_url ?? null,
+        action: alert?.action ?? "none",
+        sent: alert?.sent ?? false,
+        recipient: alert?.recipient ?? (env.OWNER_EMAIL || "timcash@gmail.com"),
+        incident_id: alert?.incident_id ?? null,
+        sent_at: alert?.sent_at ?? null,
+        message_id: alert?.message_id ?? null,
+        error: alert?.error ?? null,
+        state: alert?.state ?? null,
+      },
+      alert?.action === "error" ? 502 : 200,
+      securityHeaders,
+    );
+  }
 
   if (path === "/api/diagnostics/runs" && request.method === "POST") {
     if (!kv || !r2) {
@@ -710,7 +809,31 @@ function randomHex16(bytesLen: number): string {
 
 export interface ScheduledDiagOptions {
   fetchImpl?: typeof fetch;
+  sendEmail?: (payload: SendEmailPayload) => Promise<unknown>;
   nowMs?: () => number;
+  evaluateAlerts?: boolean;
+  baseUrl?: string;
+  source?: string;
+  forceFail?: { checkId?: string; reason?: string };
+}
+
+function parseStagingOriginBase(raw: string | undefined): string {
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const map = parsed as Record<string, unknown>;
+        const val = map["test.dialtone.earth"];
+        const first = Array.isArray(val) ? val[0] : val;
+        if (typeof first === "string" && first.trim()) {
+          return first.trim().replace(/\/+$/, "");
+        }
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  return "http://127.0.0.1:8790";
 }
 
 /**
@@ -765,7 +888,14 @@ export async function runScheduledHttpDiagnostics(
     url: string,
     validate: (resp: Response, body: string) => string | null,
     redirect: RequestRedirect = "follow",
+    extra?: {
+      category?: string;
+      headers?: Record<string, string>;
+      customFetch?: typeof fetch;
+    },
   ) => {
+    const category = extra?.category || "http";
+    const fetcher = extra?.customFetch ?? fetchImpl;
     const testId = randomHex16(16);
     const t0 = nowMs();
     for (const dep of dependsOn) {
@@ -775,7 +905,7 @@ export async function runScheduledHttpDiagnostics(
         recordCheck({
           check_id: checkId,
           test_id: testId,
-          category: "http",
+          category,
           title,
           depends_on: dependsOn,
           status: "skipped",
@@ -789,7 +919,11 @@ export async function runScheduledHttpDiagnostics(
       }
     }
     try {
-      const resp = await fetchImpl(url, { method: "GET", redirect });
+      const resp = await fetcher(url, {
+        method: "GET",
+        headers: extra?.headers,
+        redirect,
+      });
       const body = resp.status >= 300 && resp.status < 400 ? "" : await resp.text();
       const errMsg = validate(resp, body);
       const t1 = nowMs();
@@ -798,7 +932,7 @@ export async function runScheduledHttpDiagnostics(
         recordCheck({
           check_id: checkId,
           test_id: testId,
-          category: "http",
+          category,
           title,
           depends_on: dependsOn,
           status: "fail",
@@ -813,7 +947,7 @@ export async function runScheduledHttpDiagnostics(
         recordCheck({
           check_id: checkId,
           test_id: testId,
-          category: "http",
+          category,
           title,
           depends_on: dependsOn,
           status: "pass",
@@ -830,7 +964,7 @@ export async function runScheduledHttpDiagnostics(
       recordCheck({
         check_id: checkId,
         test_id: testId,
-        category: "http",
+        category,
         title,
         depends_on: dependsOn,
         status: "fail",
@@ -933,6 +1067,128 @@ export async function runScheduledHttpDiagnostics(
     "manual",
   );
 
+  await runHttpCheck(
+    "http.test.health",
+    "test.dialtone.earth public /api/health",
+    [],
+    "https://test.dialtone.earth/api/health",
+    (resp, body) => {
+      if (resp.status !== 200) return `HTTP ${resp.status} (want 200)`;
+      try {
+        const parsed = JSON.parse(body) as { ok?: boolean };
+        if (parsed.ok !== true) return "health payload ok != true";
+        return null;
+      } catch {
+        return "invalid health JSON";
+      }
+    },
+  );
+
+  if (env.STAGING_ORIGIN && (env.MESH_ORIGIN_TOKEN ?? "").trim()) {
+    const originBase = parseStagingOriginBase(env.MESH_ORIGINS_MAP);
+    const originToken = (env.MESH_ORIGIN_TOKEN ?? "").trim();
+    const ownerEmail = (env.OWNER_EMAIL ?? "").trim() || "timcash@gmail.com";
+    const vpcFetch: typeof fetch = (input, init) => env.STAGING_ORIGIN!.fetch(input, init);
+    const authHeaders = {
+      Authorization: `Bearer ${originToken}`,
+      Accept: "application/json",
+    };
+
+    await runHttpCheck(
+      "metal.origin.mesh",
+      "metal origin /api/mesh via VPC tunnel",
+      [],
+      `${originBase}/api/mesh`,
+      (resp, body) => {
+        if (resp.status !== 200) return `HTTP ${resp.status} (want 200)`;
+        try {
+          const parsed = JSON.parse(body) as { self_node?: string; nodes?: unknown[] };
+          if (!Array.isArray(parsed.nodes) || parsed.nodes.length === 0) {
+            return "metal origin returned 0 mesh nodes";
+          }
+          return null;
+        } catch {
+          return "invalid metal /api/mesh JSON";
+        }
+      },
+      "manual",
+      { category: "metal", headers: authHeaders, customFetch: vpcFetch },
+    );
+
+    await runHttpCheck(
+      "metal.origin.probe",
+      "metal origin /api/probe via VPC tunnel",
+      ["metal.origin.mesh"],
+      `${originBase}/api/probe`,
+      (resp, body) => {
+        if (resp.status !== 200) return `HTTP ${resp.status} (want 200)`;
+        try {
+          const parsed = JSON.parse(body) as {
+            probe?: {
+              passed_count?: number;
+              total_count?: number;
+              checks?: Array<{ code?: string; ok?: boolean }>;
+            };
+          };
+          const probe = parsed.probe;
+          if (!probe || !probe.total_count) return "missing probe checks";
+          const msh = probe.checks?.find((c) => c.code === "MSH");
+          const nbr = probe.checks?.find((c) => c.code === "NBR");
+          if (msh && !msh.ok) return "metal probe MSH check failed";
+          if (nbr && !nbr.ok) return "metal probe NBR check failed";
+          return null;
+        } catch {
+          return "invalid metal /api/probe JSON";
+        }
+      },
+      "manual",
+      { category: "metal", headers: authHeaders, customFetch: vpcFetch },
+    );
+
+    await runHttpCheck(
+      "test.origin.health",
+      "test dashboard origin /api/health via VPC tunnel",
+      [],
+      `${originBase}/__staging/api/health`,
+      (resp, body) => {
+        if (resp.status !== 200) return `HTTP ${resp.status} (want 200)`;
+        try {
+          const parsed = JSON.parse(body) as { ok?: boolean };
+          if (parsed.ok !== true) return "test origin health ok != true";
+          return null;
+        } catch {
+          return "invalid test origin health JSON";
+        }
+      },
+      "manual",
+      {
+        category: "http",
+        headers: { ...authHeaders, "X-Dialtone-Staging-Owner": ownerEmail },
+        customFetch: vpcFetch,
+      },
+    );
+  }
+
+  if (opts.forceFail) {
+    const t0 = nowMs();
+    const checkId = opts.forceFail.checkId || "alert.forced_failure";
+    const reason = redactText(opts.forceFail.reason || "Forced failure in alert test mode");
+    recordCheck({
+      check_id: checkId,
+      test_id: randomHex16(16),
+      category: "http",
+      title: "Forced diagnostic failure (alert test mode)",
+      depends_on: [],
+      status: "fail",
+      started_at: new Date(t0).toISOString(),
+      ended_at: new Date(nowMs()).toISOString(),
+      duration_ms: 1,
+      error: reason,
+      summary: reason,
+      details: { forced: true },
+    });
+  }
+
   const endedMs = nowMs();
   const passed = checks.filter((c) => c.status === "pass").length;
   const failed = checks.filter((c) => c.status === "fail").length;
@@ -943,7 +1199,7 @@ export async function runScheduledHttpDiagnostics(
   const report: DiagLoopReport = {
     schema_version: 1,
     loop_id: loopId,
-    source: "cron",
+    source: opts.source || "cron",
     runner_node: "cloudflare-worker",
     interval: "10m",
     started_at: startedIso,
@@ -956,5 +1212,13 @@ export async function runScheduledHttpDiagnostics(
   };
 
   await persistReportToEdge(env, report, logs);
+  const shouldAlert = opts.evaluateAlerts ?? isAlertingEnabled(env);
+  if (shouldAlert) {
+    report.alert = await evaluateAndNotifyDiagnosticAlert(env, report, {
+      sendEmail: opts.sendEmail,
+      nowMs,
+      baseUrl: opts.baseUrl || DEFAULT_ALERT_BASE_URL,
+    });
+  }
   return report;
 }

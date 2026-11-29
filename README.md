@@ -139,6 +139,8 @@ go run . plugins publish dialtone-shell --from-local    # publish local Dialtone
 go run . screenshots                                    # capture annotated test UI screenshots and build local gallery (dry-run)
 go run . diag run                                       # run one diagnostic DAG loop across dialtone.earth, metal, plugins, and dialtone
 go run . diag watch --interval 10m                      # repeat diagnostic DAG loops every 10 minutes
+go run . alert status                                   # inspect deduplicated diagnostic alert incident state on test.dialtone.earth
+go run . alert test --force-fail                        # trigger a forced failure alert email (deduped on repeat runs)
 go run . clean                                          # remove generated artifacts; retain archived run logs
 ```
 

@@ -58,6 +58,44 @@ function testApiPlugin(): Plugin {
       server.middlewares.use((request, response, next) => {
         const parsedUrl = new URL(request.url || "/", "http://local");
         const pathname = parsedUrl.pathname;
+        if (pathname === "/@vite/client" && request.method === "GET") {
+          // HMR is disabled because this dashboard is served over HTTP-only Workers VPC on test.dialtone.earth.
+          // Provide a minimal ES module shim so Vite CSS/module transforms work with zero failing WebSocket probes.
+          response.statusCode = 200;
+          response.setHeader("Content-Type", "application/javascript; charset=utf-8");
+          response.setHeader("Cache-Control", "no-store");
+          response.end(
+            `export function createHotContext() { return { data: {}, accept() {}, dispose() {}, prune() {}, invalidate() {}, on() {}, off() {}, send() {} }; }
+export function updateStyle(id, css) {
+  let el = document.querySelector('style[data-vite-dev-id="' + id + '"]');
+  if (!el) {
+    el = document.createElement("style");
+    el.setAttribute("data-vite-dev-id", id);
+    document.head.appendChild(el);
+  }
+  el.textContent = css;
+}
+export function removeStyle(id) {
+  const el = document.querySelector('style[data-vite-dev-id="' + id + '"]');
+  if (el) el.remove();
+}
+export function injectQuery(url) { return url; }
+export class ErrorOverlay {}
+`,
+          );
+          return;
+        }
+        if ((pathname === "/api/health" || pathname === "/healthz") && (request.method === "GET" || request.method === "HEAD")) {
+          if (request.method === "HEAD") {
+            response.statusCode = 200;
+            response.setHeader("Content-Type", "application/json; charset=utf-8");
+            response.setHeader("Cache-Control", "no-store");
+            response.end();
+            return;
+          }
+          sendJson(response, { ok: true, service: "dialtone-earth-ui", timestamp: new Date().toISOString() });
+          return;
+        }
         if (pathname === "/api/tests" && request.method === "GET") {
           readTests()
             .then((tests) => sendJson(response, { tests }))
@@ -1176,6 +1214,8 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5174,
     allowedHosts: true,
+    ws: false,
+    hmr: false,
   },
   build: {
     outDir: "dist",

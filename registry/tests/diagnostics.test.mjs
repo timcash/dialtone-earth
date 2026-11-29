@@ -280,6 +280,9 @@ test("scheduled HTTP-only diagnostics cron runs read-only GET checks and persist
     if (u === "https://test.dialtone.earth/") {
       return new Response(null, { status: 302, headers: { Location: "/login" } });
     }
+    if (u === "https://test.dialtone.earth/api/health") {
+      return new Response(JSON.stringify({ ok: true, service: "dialtone-earth" }), { status: 200 });
+    }
     return new Response("not found", { status: 404 });
   };
 
