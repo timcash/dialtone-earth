@@ -139,19 +139,19 @@ func runDiagWatch(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	fmt.Fprintf(stdout, "diag watch: starting loop every %s (publish=%s, live=%v)\n",
+	logConsoleInfo(stdout, "diag watch: starting loop interval=%s publish=%s live=%v",
 		cfg.interval, cfg.publishURL, cfg.publishLive)
 
 	for iter := 1; cfg.iterations == 0 || iter <= cfg.iterations; iter++ {
 		if ctx.Err() != nil {
 			break
 		}
-		fmt.Fprintf(stdout, "\n[diag watch] iteration %d starting at %s\n", iter, time.Now().UTC().Format(time.RFC3339))
+		logConsoleInfo(stdout, "diag watch: iteration=%d starting", iter)
 		report, loopErr := executeOneDiagLoop(ctx, cfg, stdout, stderr)
 		if loopErr != nil {
-			fmt.Fprintf(stderr, "[diag watch] iteration %d error: %v\n", iter, loopErr)
+			logConsoleError(stderr, "diag watch: iteration=%d error=%v", iter, loopErr)
 		} else if report.Summary.Failed > 0 {
-			fmt.Fprintf(stdout, "[diag watch] iteration %d completed with %d failing check(s)\n", iter, report.Summary.Failed)
+			logConsoleError(stdout, "diag watch: iteration=%d fail=%d total=%d", iter, report.Summary.Failed, report.Summary.Total)
 		}
 		if cfg.iterations > 0 && iter >= cfg.iterations {
 			break
@@ -160,7 +160,7 @@ func runDiagWatch(args []string, stdout, stderr io.Writer) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			fmt.Fprintln(stdout, "diag watch: stopped")
+			logConsoleInfo(stdout, "diag watch: stopped")
 			return nil
 		case <-timer.C:
 		}
@@ -192,7 +192,7 @@ func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io
 
 	if cfg.screenshots {
 		if shotErr := runPostLoopScreenshots(root, cfg.publishURL, "", false, cfg.publishURL, false, stdout, stderr); shotErr != nil {
-			fmt.Fprintf(stderr, "diag: screenshot capture warning: %v\n", shotErr)
+			logConsoleWarn(stderr, "diag: screenshot capture warning: %v", shotErr)
 		} else {
 			updatedPipe := readPipelineState(root)
 			if updatedPipe.ScreenshotsURL != "" {
@@ -226,7 +226,7 @@ func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io
 		store := &CLIDiagTaskStore{BinPath: cfg.taskBin}
 		if fileExists(store.bin()) {
 			if taskErr := SyncDiagTasks(ctx, store, report); taskErr != nil {
-				fmt.Fprintf(stderr, "diag: diagnostic task sync warning: %v\n", taskErr)
+				logConsoleWarn(stderr, "diag: diagnostic task sync warning: %v", taskErr)
 			}
 		}
 	}
@@ -249,7 +249,7 @@ func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io
 			PublishLive: cfg.publishLive,
 			Token:       token,
 		}); pubErr != nil {
-			fmt.Fprintf(stderr, "diag: publish warning (%s): %v\n", cfg.publishURL, pubErr)
+			logConsoleWarn(stderr, "diag: publish warning url=%s error=%v", cfg.publishURL, pubErr)
 		}
 	}
 
@@ -296,29 +296,36 @@ func diagGitInfo(root string) (string, string) {
 }
 
 func printDiagSummary(w io.Writer, report *DiagLoopReport, publishURL string) {
-	fmt.Fprintf(w, "=== DIAGNOSTIC LOOP %s (%s, %dms, runner=%s) ===\n",
-		report.LoopID, strings.ToUpper(report.Status), report.DurationMs, report.RunnerNode)
-	fmt.Fprintf(w, "PASS: %d | FAIL: %d | SKIPPED: %d | PENDING: %d | TOTAL: %d\n",
-		report.Summary.Passed, report.Summary.Failed, report.Summary.Skipped, report.Summary.Pending, report.Summary.Total)
+	if report == nil {
+		return
+	}
 	for _, c := range report.Checks {
-		tag := "PASS"
+		level := "INFO"
 		switch c.Status {
 		case DiagStatusFail:
-			tag = "FAIL"
+			level = "ERROR"
 		case DiagStatusSkipped:
-			tag = "SKIP"
-		case DiagStatusPending:
-			tag = "PEND"
-		case DiagStatusInfo:
-			tag = "INFO"
+			level = "WARN"
 		}
 		extra := ""
 		if c.TaskID != "" {
-			extra = fmt.Sprintf(" [task:%s %s]", c.TaskID, c.TaskAction)
+			extra = fmt.Sprintf(" task_id=%s task_action=%s", c.TaskID, c.TaskAction)
 		}
-		fmt.Fprintf(w, "  [%s] %-34s %4dms  test-id=%s  %s%s\n",
-			tag, c.CheckID, c.DurationMs, c.TestID, c.Summary, extra)
+		logPath := "logs/none.log"
+		if id := strings.TrimSpace(c.TestID); id != "" {
+			logPath = "logs/" + id + ".log"
+		}
+		writeConsoleLogAt(w, time.Now(), level, callerFileLine(1),
+			"diag check=%s status=%s duration_ms=%d test_id=%s log=%s summary=%s%s",
+			c.CheckID, c.Status, c.DurationMs, c.TestID, logPath, c.Summary, extra)
 	}
-	fmt.Fprintf(w, "local json: %s\n", filepath.ToSlash(filepath.Join("logs", "diag", "latest.json")))
-	fmt.Fprintf(w, "ui url:     %s/diagnostics\n", strings.TrimRight(publishURL, "/"))
+	summaryLevel := "INFO"
+	if report.Summary.Failed > 0 {
+		summaryLevel = "ERROR"
+	}
+	writeConsoleLogAt(w, time.Now(), summaryLevel, callerFileLine(1),
+		"diag summary loop=%s status=%s runner=%s pass=%d fail=%d skip=%d pending=%d total=%d elapsed_ms=%d local_json=%s ui_url=%s/diagnostics",
+		report.LoopID, report.Status, report.RunnerNode,
+		report.Summary.Passed, report.Summary.Failed, report.Summary.Skipped, report.Summary.Pending, report.Summary.Total,
+		report.DurationMs, filepath.ToSlash(filepath.Join("logs", "diag", "latest.json")), strings.TrimRight(publishURL, "/"))
 }

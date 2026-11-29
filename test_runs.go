@@ -540,6 +540,16 @@ func formatStructuredLogOutput(root, eventTime, defaultSource, rawOutput string)
 	if strings.TrimSpace(eventTime) == "" {
 		return rawOutput
 	}
+	return formatStructuredLogLines(root, eventTime, defaultSource, rawOutput)
+}
+
+// formatConsoleLogOutput formats `go test -json` output lines for runner console
+// stdout in Tim's structured log format, even for synthetic events without Event.Time.
+func formatConsoleLogOutput(root, eventTime, defaultSource, rawOutput string) string {
+	return formatStructuredLogLines(root, eventTime, defaultSource, rawOutput)
+}
+
+func formatStructuredLogLines(root, eventTime, defaultSource, rawOutput string) string {
 	ts := formatLogTimestamp(eventTime)
 	trimmed := strings.TrimSuffix(rawOutput, "\n")
 	lines := strings.Split(trimmed, "\n")
@@ -665,7 +675,7 @@ func runGoTests(root string, state *testState, pattern string, extraEnv []string
 	failures, consumeErr := consumeGoTestEvents(root, state, events, stdout)
 	waitErr := command.Wait()
 	if toolErrors.Len() > 0 {
-		fmt.Fprint(stdout, toolErrors.String())
+		writeConsoleLines(stdout, root, time.Now(), "ERROR", callerFileLine(1), toolErrors.String())
 	}
 	printTestSummary(stdout, state, time.Since(started))
 	if consumeErr != nil {
@@ -694,12 +704,20 @@ func printTestSummary(stdout io.Writer, state *testState, elapsed time.Duration)
 			skipped++
 		}
 	}
-	ts := time.Now().UTC().Format("15:04:05Z")
-	fmt.Fprintf(stdout, "\n[%s] === DIALTONE-EARTH TEST SUMMARY (%.2fs) ===\n", ts, elapsed.Seconds())
-	fmt.Fprintf(stdout, "[%s] PASS: %d | FAIL: %d | SKIP: %d | TOTAL: %d | STATE: %s\n",
-		ts, passed, failed, skipped, len(state.Tests), stateFile)
+	level := "INFO"
+	if failed > 0 {
+		level = "ERROR"
+	}
+	writeConsoleLogAt(stdout, time.Now(), level, callerFileLine(1),
+		"summary pass=%d fail=%d skip=%d total=%d elapsed_ms=%d state=%s",
+		passed, failed, skipped, len(state.Tests), elapsed.Milliseconds(), filepath.ToSlash(stateFile))
 	for _, f := range failedEntries {
-		fmt.Fprintf(stdout, "[%s] [ERROR] %s (%s) -> logs/%s.log\n", ts, f.Name, f.Source, f.TestID)
+		src := normalizeConsoleSource(f.Source)
+		logPath := "logs/none.log"
+		if id := strings.TrimSpace(f.TestID); id != "" {
+			logPath = "logs/" + id + ".log"
+		}
+		logConsoleError(stdout, "failed test=%s source=%s log=%s", f.Name, src, logPath)
 	}
 }
 
@@ -714,18 +732,26 @@ func consumeGoTestEvents(root string, state *testState, events io.Reader, stdout
 	for scanner.Scan() {
 		var event goTestEvent
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-			fmt.Fprintln(stdout, scanner.Text())
+			writeConsoleLines(stdout, root, time.Now(), "", callerFileLine(1), scanner.Text())
 			continue
 		}
 		owner := topLevelTest(event.Test)
 		switch event.Action {
 		case "output":
-			if _, err := io.WriteString(stdout, event.Output); err != nil {
-				return failures, err
-			}
+			defaultSource := ""
 			if run := active[owner]; run != nil {
+				defaultSource = run.record.Source
 				formatted := formatStructuredLogOutput(root, event.Time, run.record.Source, event.Output)
 				if _, err := io.WriteString(run.log, formatted); err != nil {
+					return failures, err
+				}
+			}
+			if defaultSource == "" {
+				defaultSource = callerFileLine(1)
+			}
+			consoleOut := formatConsoleLogOutput(root, event.Time, defaultSource, event.Output)
+			if consoleOut != "" {
+				if _, err := io.WriteString(stdout, consoleOut); err != nil {
 					return failures, err
 				}
 			}
@@ -738,7 +764,7 @@ func consumeGoTestEvents(root string, state *testState, events io.Reader, stdout
 				return failures, err
 			}
 			active[owner] = run
-			fmt.Fprintf(stdout, "=== TEST-ID %s %s\n", owner, run.record.TestID)
+			logConsoleInfo(stdout, "test-id test=%s id=%s log=%s", owner, run.record.TestID, run.record.Artifact)
 		case "pass", "fail", "skip":
 			run := active[owner]
 			if run == nil || event.Test == "" || event.Test != owner {

@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -25,6 +28,13 @@ var (
 	// timLogLineRe matches one event line in Tim's structured log format:
 	// <RFC3339 timestamp with ms and offset> <LEVEL> <file:line> <message>
 	timLogLineRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(?:[+-]\d{2}:\d{2}|Z)) (DEBUG|INFO|WARN|ERROR) ([A-Za-z0-9_./-]+:\d+) (.+)$`)
+
+	// strictTimLogLineRe enforces numeric UTC offset ([+-]HH:MM) and non-space file:line
+	// for every runner console line.
+	strictTimLogLineRe = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d (DEBUG|INFO|WARN|ERROR) [^ ]+:\d+ .+$`)
+
+	// consoleSourceLineRe checks that a source token has no whitespace and ends in :line.
+	consoleSourceLineRe = regexp.MustCompile(`^[^ ]+:\d+$`)
 
 	// goTestLogPrefixRe matches Go's testing.T.Log / T.Skip / T.Error indentation prefix.
 	goTestLogPrefixRe = regexp.MustCompile(`^\s*([A-Za-z0-9_.-]+\.go:\d+):\s*(.*)$`)
@@ -128,6 +138,7 @@ func normalizeLogSourcePath(root, file string) string {
 	if strings.HasPrefix(file, "/") || (len(file) >= 2 && file[1] == ':') {
 		file = filepath.Base(file)
 	}
+	file = strings.ReplaceAll(file, " ", "_")
 	return file
 }
 
@@ -246,4 +257,161 @@ func (l *testStepLogger) Done(detail string) {
 		return
 	}
 	l.emit("INFO", callerFileLine(2), "step=summary %s total_ms=%d", detail, totalMs)
+}
+
+func normalizeConsoleSource(source string) string {
+	src := strings.ReplaceAll(strings.TrimSpace(source), " ", "_")
+	if consoleSourceLineRe.MatchString(src) {
+		return src
+	}
+	if src == "" {
+		return "test:0"
+	}
+	return src + ":0"
+}
+
+// writeConsoleLogAt writes one sanitized, redacted line in Tim's structured log
+// format to w using the provided timestamp, level, and file:line source.
+func writeConsoleLogAt(w io.Writer, t time.Time, level, source, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	msg := format
+	if len(args) > 0 {
+		msg = fmt.Sprintf(format, args...)
+	}
+	line := formatTimLogLine(t, level, normalizeConsoleSource(source), msg)
+	if line == "" {
+		return
+	}
+	_, _ = io.WriteString(w, line+"\n")
+}
+
+func logConsoleDebug(w io.Writer, format string, args ...any) {
+	writeConsoleLogAt(w, time.Now(), "DEBUG", callerFileLine(2), format, args...)
+}
+
+func logConsoleInfo(w io.Writer, format string, args ...any) {
+	writeConsoleLogAt(w, time.Now(), "INFO", callerFileLine(2), format, args...)
+}
+
+func logConsoleWarn(w io.Writer, format string, args ...any) {
+	writeConsoleLogAt(w, time.Now(), "WARN", callerFileLine(2), format, args...)
+}
+
+func logConsoleError(w io.Writer, format string, args ...any) {
+	writeConsoleLogAt(w, time.Now(), "ERROR", callerFileLine(2), format, args...)
+}
+
+// writeConsoleLines emits multi-line text to w where every non-empty line is in
+// Tim's structured format. Lines already formatted in Tim's format (e.g. from a
+// child QA script) pass through with timestamp/source normalization and redaction.
+func writeConsoleLines(w io.Writer, root string, t time.Time, defaultLevel, defaultSource, raw string) {
+	if w == nil || raw == "" {
+		return
+	}
+	if root == "" {
+		root, _ = projectRoot()
+	}
+	fallbackSrc := normalizeConsoleSource(defaultSource)
+	trimmed := strings.TrimSuffix(raw, "\n")
+	for _, line := range strings.Split(trimmed, "\n") {
+		clean := sanitizeTestLogText(strings.TrimRight(line, "\r"))
+		if clean == "" {
+			continue
+		}
+		candidate := clean
+		if m := goTestLogPrefixRe.FindStringSubmatch(clean); len(m) == 3 {
+			if timLogLineRe.MatchString(strings.TrimSpace(m[2])) {
+				candidate = strings.TrimSpace(m[2])
+			}
+		}
+		if m := timLogLineRe.FindStringSubmatch(candidate); len(m) == 5 {
+			lineTs := m[1]
+			if strings.HasSuffix(lineTs, "Z") {
+				lineTs = formatLogTimestamp(lineTs)
+			}
+			lineLvl := normalizeLogLevel(m[2])
+			parts := strings.SplitN(m[3], ":", 2)
+			lineSrc := m[3]
+			if len(parts) == 2 {
+				lineSrc = normalizeLogSourcePath(root, parts[0]) + ":" + parts[1]
+			}
+			lineSrc = normalizeConsoleSource(lineSrc)
+			lineMsg := redactTestLogText(strings.TrimSpace(m[4]))
+			if lineMsg == "" {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "%s %s %s %s\n", lineTs, lineLvl, lineSrc, lineMsg)
+			continue
+		}
+
+		lvl := detectLogLevel(clean)
+		if defaultLevel != "" && lvl == "INFO" {
+			lvl = normalizeLogLevel(defaultLevel)
+		}
+		src := normalizeConsoleSource(extractLineSource(root, clean, fallbackSrc))
+		formatted := formatTimLogLine(t, lvl, src, clean)
+		if formatted != "" {
+			_, _ = io.WriteString(w, formatted+"\n")
+		}
+	}
+}
+
+// consoleLineWriter wraps an io.Writer for child process stdout/stderr so every
+// emitted line conforms to Tim's structured log format (passing through child
+// lines that already use Tim's format with redaction).
+type consoleLineWriter struct {
+	mu           sync.Mutex
+	dst          io.Writer
+	root         string
+	defaultLevel string
+	source       string
+	buf          bytes.Buffer
+}
+
+func newConsoleLineWriter(dst io.Writer, root, defaultLevel, source string) *consoleLineWriter {
+	if root == "" {
+		root, _ = projectRoot()
+	}
+	return &consoleLineWriter{
+		dst:          dst,
+		root:         root,
+		defaultLevel: defaultLevel,
+		source:       normalizeConsoleSource(source),
+	}
+}
+
+func (w *consoleLineWriter) Write(p []byte) (int, error) {
+	if w == nil || w.dst == nil {
+		return len(p), nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	for {
+		data := w.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := string(data[:idx])
+		w.buf.Next(idx + 1)
+		writeConsoleLines(w.dst, w.root, time.Now(), w.defaultLevel, w.source, line)
+	}
+	return len(p), nil
+}
+
+func (w *consoleLineWriter) Flush() {
+	if w == nil || w.dst == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf.Len() == 0 {
+		return
+	}
+	rem := w.buf.String()
+	w.buf.Reset()
+	writeConsoleLines(w.dst, w.root, time.Now(), w.defaultLevel, w.source, rem)
 }
