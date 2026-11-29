@@ -2,6 +2,7 @@ import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
 import { authorizeOwnerRequest, isPublicLiveHost } from "./live.ts";
 
 export interface R2ObjectBodyLike {
+  text?: () => Promise<string>;
   body: ReadableStream | Uint8Array | ArrayBuffer | string;
   size?: number;
   etag?: string;
