@@ -22,10 +22,17 @@ export interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
 }
 
+export const METAL_HOST = "metal.dialtone.earth";
+const DEFAULT_METAL_ORIGIN_URL = "http://127.0.0.1:8795";
+
 export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
+  /** Optional Workers VPC service binding that reaches the metal.dialtone.earth origin through a Cloudflare Tunnel (no public hostname). */
+  METAL_ORIGIN?: { fetch: typeof fetch };
+  /** Optional local origin URL used with the METAL_ORIGIN Workers VPC binding (defaults to http://127.0.0.1:8795). */
+  METAL_ORIGIN_URL?: string;
   /** Cloudflare Access team domain, e.g. "https://myteam.cloudflareaccess.com" */
   ACCESS_TEAM_DOMAIN?: string;
   /** JSON map of exact hostname -> Cloudflare Access application audience ID */
@@ -188,7 +195,13 @@ export async function handleGatewayRequest(
   const audMap = parseStringMap(env.ACCESS_AUD_MAP);
   const originsMap = parseOriginsMap(env.MESH_ORIGINS_MAP);
   const expectedAud = audMap[host] ?? "";
-  const origins = originsMap[host] ?? [];
+  const useMetalVpcOrigin = host === METAL_HOST && Boolean(env.METAL_ORIGIN);
+  const metalOriginUrl =
+    (env.METAL_ORIGIN_URL ?? "").trim() || DEFAULT_METAL_ORIGIN_URL;
+  const origins = useMetalVpcOrigin ? [metalOriginUrl] : (originsMap[host] ?? []);
+  const originFetchImpl: typeof fetch = useMetalVpcOrigin
+    ? (input, init) => env.METAL_ORIGIN!.fetch(input, init)
+    : fetchImpl;
   const teamDomain = (env.ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
   const assertion = extractAccessAssertion(request);
   const magicLinkEnabled = isMagicLinkEnabledForHost(env, host);
@@ -360,13 +373,13 @@ export async function handleGatewayRequest(
               origins,
               "/api/shell/sessions",
               env.MESH_ORIGIN_TOKEN,
-              fetchImpl,
+              originFetchImpl,
             ),
             fetchJsonFromOrigins(
               origins,
               "/api/state",
               env.MESH_ORIGIN_TOKEN,
-              fetchImpl,
+              originFetchImpl,
             ),
           ])
         : [null, null];
@@ -441,7 +454,7 @@ export async function handleGatewayRequest(
     targetOrigins,
     upstreamPath,
     env.MESH_ORIGIN_TOKEN,
-    fetchImpl,
+    originFetchImpl,
   );
 }
 
