@@ -20,7 +20,7 @@ import (
 const usage = `usage: dialtone-earth <action> [flags]
 
 Actions:
-  install   Download Go modules and install test dashboard UI packages
+  install   Download Go modules and install UI and registry packages
   lint      Check Go and TypeScript sources
   format    Format Go sources
   build     Build the Go CLI binary and test dashboard web UI
@@ -118,26 +118,40 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type installStep struct {
+	label string
+	dir   string
+	name  string
+	args  []string
+}
+
+func installSteps(root, goos string) []installStep {
+	uiInstall := "ci"
+	if goos == "windows" || !fileExists(filepath.Join(root, "ui", "package-lock.json")) {
+		// Keep the native Vite bindings available to an open dashboard.
+		uiInstall = "install"
+	}
+	steps := []installStep{
+		{"Go modules", root, "go", []string{"mod", "download"}},
+		{"UI packages", filepath.Join(root, "ui"), "npm", []string{uiInstall}},
+	}
+	registryDir := filepath.Join(root, "registry")
+	if fileExists(filepath.Join(registryDir, "package.json")) {
+		registryArgs := []string{"install"}
+		if fileExists(filepath.Join(registryDir, "pnpm-lock.yaml")) {
+			registryArgs = []string{"install", "--frozen-lockfile"}
+		}
+		steps = append(steps, installStep{"Registry packages", registryDir, "pnpm", registryArgs})
+	}
+	return steps
+}
+
 func runInstall(stdout, stderr io.Writer) error {
 	root, err := projectRoot()
 	if err != nil {
 		return err
 	}
-	uiInstall := "ci"
-	if runtime.GOOS == "windows" || !fileExists(filepath.Join(root, "ui", "package-lock.json")) {
-		// Keep the native Vite bindings available to an open dashboard.
-		uiInstall = "install"
-	}
-	steps := []struct {
-		label string
-		dir   string
-		name  string
-		args  []string
-	}{
-		{"Go modules", root, "go", []string{"mod", "download"}},
-		{"UI packages", filepath.Join(root, "ui"), "npm", []string{uiInstall}},
-	}
-	for _, step := range steps {
+	for _, step := range installSteps(root, runtime.GOOS) {
 		logConsoleInfo(stdout, "install: %s", step.label)
 		if err := runExternal(step.dir, stdout, stderr, step.name, step.args...); err != nil {
 			return err

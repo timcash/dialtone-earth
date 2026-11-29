@@ -404,6 +404,48 @@ func TestEachRunKeepsItsOwnLog(t *testing.T) {
 	}
 }
 
+func TestInstallStepsIncludeFrozenRegistryDependencies(t *testing.T) {
+	root := newFixtureRoot(t)
+	writeFixture(t, filepath.Join(root, "ui", "package-lock.json"), "{}\n")
+
+	withoutRegistry := installSteps(root, "linux")
+	if len(withoutRegistry) != 2 {
+		t.Fatalf("without registry: got %d steps (%+v), want 2", len(withoutRegistry), withoutRegistry)
+	}
+
+	writeFixture(t, filepath.Join(root, "registry", "package.json"), "{}\n")
+	withoutLock := installSteps(root, "linux")
+	if len(withoutLock) != 3 {
+		t.Fatalf("registry without lockfile: got %d steps (%+v), want 3", len(withoutLock), withoutLock)
+	}
+	if withoutLock[2].name != "pnpm" || strings.Join(withoutLock[2].args, " ") != "install" {
+		t.Fatalf("registry without lockfile step = %+v, want pnpm install", withoutLock[2])
+	}
+
+	writeFixture(t, filepath.Join(root, "registry", "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
+	linuxSteps := installSteps(root, "linux")
+	if len(linuxSteps) != 3 {
+		t.Fatalf("linux steps: got %d (%+v), want 3", len(linuxSteps), linuxSteps)
+	}
+	if linuxSteps[1].name != "npm" || strings.Join(linuxSteps[1].args, " ") != "ci" {
+		t.Fatalf("linux ui step = %+v, want npm ci", linuxSteps[1])
+	}
+	if linuxSteps[2].dir != filepath.Join(root, "registry") || linuxSteps[2].name != "pnpm" || strings.Join(linuxSteps[2].args, " ") != "install --frozen-lockfile" {
+		t.Fatalf("linux registry step = %+v, want pnpm install --frozen-lockfile in registry/", linuxSteps[2])
+	}
+
+	winSteps := installSteps(root, "windows")
+	if len(winSteps) != 3 {
+		t.Fatalf("windows steps: got %d (%+v), want 3", len(winSteps), winSteps)
+	}
+	if winSteps[1].name != "npm" || strings.Join(winSteps[1].args, " ") != "install" {
+		t.Fatalf("windows ui step = %+v, want npm install", winSteps[1])
+	}
+	if winSteps[2].dir != filepath.Join(root, "registry") || winSteps[2].name != "pnpm" || strings.Join(winSteps[2].args, " ") != "install --frozen-lockfile" {
+		t.Fatalf("windows registry step = %+v, want pnpm install --frozen-lockfile in registry/", winSteps[2])
+	}
+}
+
 func TestCleanRemovesGeneratedState(t *testing.T) {
 	root := newFixtureRoot(t)
 	archived := filepath.Join(root, "logs", "0123456789abcdef0123456789abcdef.log")
