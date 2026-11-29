@@ -1,157 +1,269 @@
-import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CdpClient, DEFAULT_CDP_PORT, findChromeBinary, probeCdp, sleep } from "./cdp-session.mjs";
+import {
+  callerFileLine,
+  checkEqual,
+  checkOk,
+  logError,
+  logInfo,
+  logWarn,
+} from "./qa-log.mjs";
 
 const PROD_ORIGIN = (process.env.PROD_ORIGIN || "https://dialtone.earth").replace(/\/+$/, "");
 const METAL_ORIGIN = (process.env.PROD_METAL_ORIGIN || "https://metal.dialtone.earth").replace(/\/+$/, "");
 const STAGING_ORIGIN = (process.env.PROD_STAGING_ORIGIN || "https://test.dialtone.earth").replace(/\/+$/, "");
 const CDP_PORT = Number(process.env.DIALTONE_CDP_PORT || DEFAULT_CDP_PORT);
-const OWNER_TOKEN = (process.env.DIALTONE_LIVE_TOKEN || "").trim();
+
+function readTokenFromFile(filePath) {
+  const p = (filePath || "").trim();
+  if (!p || !existsSync(p)) return "";
+  try {
+    return readFileSync(p, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function resolveProdOwnerToken() {
+  const envTok = (process.env.DIALTONE_LIVE_TOKEN || "").trim();
+  if (envTok) return envTok;
+  const fromEnvFile = readTokenFromFile(process.env.DIALTONE_LIVE_TOKEN_FILE);
+  if (fromEnvFile) return fromEnvFile;
+  return readTokenFromFile(join(homedir(), ".config-dialtone-earth", "live-control-token.txt"));
+}
+
+function resolveTestOwnerToken() {
+  const envTok = (process.env.DIALTONE_TEST_LIVE_TOKEN || "").trim();
+  if (envTok) return envTok;
+  const explicitFile = (process.env.DIALTONE_TEST_LIVE_TOKEN_FILE || "").trim();
+  if (explicitFile) {
+    const tok = readTokenFromFile(explicitFile);
+    if (!tok) {
+      throw new Error("DIALTONE_TEST_LIVE_TOKEN_FILE is set but empty or unreadable");
+    }
+    return tok;
+  }
+  return readTokenFromFile(join(homedir(), ".config-dialtone-earth", "test-live-control-token.txt"));
+}
+
+const OWNER_TOKEN = resolveProdOwnerToken();
+const TEST_OWNER_TOKEN = resolveTestOwnerToken();
+
+async function timedFetch(url, init = {}) {
+  const t0 = Date.now();
+  const resp = await fetch(url, init);
+  return { resp, durationMs: Date.now() - t0 };
+}
 
 async function checkHttpEndpoints() {
-  console.log(`[prod-verify] 1/4 Checking live HTTP, headers & installer endpoints on ${PROD_ORIGIN}`);
-  const home = await fetch(`${PROD_ORIGIN}/`, { redirect: "follow", signal: AbortSignal.timeout(15_000) });
-  assert.equal(home.status, 200, `GET ${PROD_ORIGIN}/ expected 200, got ${home.status}`);
-  const html = await home.text();
-  assert.ok(html.includes("id=\"app\""), "Production HTML missing #app root");
-  assert.ok(home.headers.get("strict-transport-security"), "Missing HSTS header on production");
-  assert.ok(home.headers.get("content-security-policy"), "Missing CSP header on production");
-  assert.equal(home.headers.get("x-frame-options"), "DENY", "Missing X-Frame-Options: DENY");
+  // 1/4 Live HTTP, security headers, /api/session, and zero-GitHub installers on dialtone.earth
+  {
+    const url = `${PROD_ORIGIN}/`;
+    const { resp: home, durationMs } = await timedFetch(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(15_000),
+    });
+    checkEqual("http-home", `GET ${url}`, home.status, 200, durationMs);
+    const html = await home.text();
+    checkOk("http-home", `GET ${url} html`, html.includes('id="app"'), 'contains id="app"', "missing id=\"app\"", durationMs);
+    checkOk("http-home", `GET ${url} HSTS`, Boolean(home.headers.get("strict-transport-security")), "present", "missing", durationMs);
+    checkOk("http-home", `GET ${url} CSP`, Boolean(home.headers.get("content-security-policy")), "present", "missing", durationMs);
+    checkEqual("http-home", `GET ${url} X-Frame-Options`, home.headers.get("x-frame-options"), "DENY", durationMs);
+    logInfo(`step=http-home GET ${url} expected=200 actual=${home.status} headers=hsts,csp,xfo duration_ms=${durationMs}`);
+  }
 
-  const sessResp = await fetch(`${PROD_ORIGIN}/api/session`, { signal: AbortSignal.timeout(10_000) });
-  assert.equal(sessResp.status, 200, "GET /api/session must return 200");
-  const sess = await sessResp.json();
-  assert.equal(sess.authenticated, false, "Anonymous /api/session must not be authenticated");
-  assert.equal(sess.mode, "simulated", "Anonymous /api/session must be in simulated mode");
+  {
+    const url = `${PROD_ORIGIN}/api/session`;
+    const { resp: sessResp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("http-session", `GET ${url}`, sessResp.status, 200, durationMs);
+    const sess = await sessResp.json();
+    checkEqual("http-session", `GET ${url} authenticated`, sess.authenticated, false, durationMs);
+    checkEqual("http-session", `GET ${url} mode`, sess.mode, "simulated", durationMs);
+    logInfo(`step=http-session GET ${url} expected=200 actual=${sessResp.status} mode=${sess.mode} duration_ms=${durationMs}`);
+  }
 
   for (const installer of ["/install.sh", "/install.ps1"]) {
-    const resp = await fetch(`${PROD_ORIGIN}${installer}`, { signal: AbortSignal.timeout(10_000) });
-    assert.equal(resp.status, 200, `GET ${installer} expected 200, got ${resp.status}`);
+    const url = `${PROD_ORIGIN}${installer}`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("http-installer", `GET ${url}`, resp.status, 200, durationMs);
     const body = await resp.text();
-    assert.ok(!body.includes("github.com"), `${installer} must not depend on github.com`);
+    checkOk("http-installer", `GET ${url} zero-github`, !body.includes("github.com"), "no github.com reference", "contains github.com", durationMs);
+    logInfo(`step=http-installer GET ${url} expected=200 actual=${resp.status} duration_ms=${durationMs}`);
   }
-  console.log("  [PASS] Production HTML, security headers, /api/session, and zero-GitHub installers OK");
 
-  console.log(`[prod-verify] 2/4 Checking Cloudflare R2 plugins & release channels on ${PROD_ORIGIN}`);
-  const pluginsResp = await fetch(`${PROD_ORIGIN}/api/plugins`, { signal: AbortSignal.timeout(10_000) });
-  assert.equal(pluginsResp.status, 200, `GET /api/plugins expected 200, got ${pluginsResp.status}`);
-  const pluginsJson = await pluginsResp.json();
-  assert.ok(
-    Array.isArray(pluginsJson.plugins) && pluginsJson.plugins.some((p) => p.name === "dialtone-shell"),
-    "Public plugin catalog missing dialtone-shell",
-  );
+  // 2/4 Cloudflare R2 plugins & release channels
+  {
+    const url = `${PROD_ORIGIN}/api/plugins`;
+    const { resp: pluginsResp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("r2-plugins", `GET ${url}`, pluginsResp.status, 200, durationMs);
+    const pluginsJson = await pluginsResp.json();
+    const hasShell = Array.isArray(pluginsJson.plugins) && pluginsJson.plugins.some((p) => p.name === "dialtone-shell");
+    checkOk("r2-plugins", `GET ${url} catalog`, hasShell, "contains dialtone-shell", "missing dialtone-shell", durationMs);
+    logInfo(`step=r2-plugins GET ${url} expected=200 actual=${pluginsResp.status} plugins=${pluginsJson.plugins.length} duration_ms=${durationMs}`);
+  }
 
-  const channelsResp = await fetch(`${PROD_ORIGIN}/api/releases/dialtone/channels`, {
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(channelsResp.status, 200, `GET /api/releases/dialtone/channels expected 200, got ${channelsResp.status}`);
-  const channelsJson = await channelsResp.json();
-  assert.equal(channelsJson.repo, "dialtone", "Unexpected channels repo payload");
+  {
+    const url = `${PROD_ORIGIN}/api/releases/dialtone/channels`;
+    const { resp: channelsResp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("r2-channels", `GET ${url}`, channelsResp.status, 200, durationMs);
+    const channelsJson = await channelsResp.json();
+    checkEqual("r2-channels", `GET ${url} repo`, channelsJson.repo, "dialtone", durationMs);
+    logInfo(`step=r2-channels GET ${url} expected=200 actual=${channelsResp.status} repo=${channelsJson.repo} duration_ms=${durationMs}`);
+  }
 
-  const releasesResp = await fetch(`${PROD_ORIGIN}/api/releases/dialtone-earth`, {
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(releasesResp.status, 200, `GET /api/releases/dialtone-earth expected 200, got ${releasesResp.status}`);
-  console.log("  [PASS] Public plugins catalog (dialtone-shell) and Cloudflare R2 release channels OK");
+  {
+    const url = `${PROD_ORIGIN}/api/releases/dialtone-earth`;
+    const { resp: releasesResp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("r2-releases", `GET ${url}`, releasesResp.status, 200, durationMs);
+    logInfo(`step=r2-releases GET ${url} expected=200 actual=${releasesResp.status} duration_ms=${durationMs}`);
+  }
 
-  console.log("[prod-verify] 3/4 Checking owner-only security containment across dialtone.earth, metal & test");
-  const anonCode = await fetch(`${PROD_ORIGIN}/api/code`, { signal: AbortSignal.timeout(10_000) });
-  assert.equal(anonCode.status, 401, `Anonymous GET /api/code must be 401 (got ${anonCode.status})`);
-
-  const anonBundle = await fetch(`${PROD_ORIGIN}/api/code/dialtone-earth/bundle`, {
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(anonBundle.status, 401, `Anonymous GET /api/code/dialtone-earth/bundle must be 401 (got ${anonBundle.status})`);
-
-  const anonLivePatch = await fetch(`${PROD_ORIGIN}/api/live`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ banner: "unauthorized-smoke" }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(anonLivePatch.status, 401, `Anonymous PATCH /api/live must be 401 (got ${anonLivePatch.status})`);
-
-  const anonMetal = await fetch(`${METAL_ORIGIN}/api/mesh/state`, { signal: AbortSignal.timeout(10_000) });
-  assert.equal(anonMetal.status, 401, `Anonymous GET ${METAL_ORIGIN}/api/mesh/state must be 401 (got ${anonMetal.status})`);
+  // 3/4 Owner-only security containment across dialtone.earth, metal & test
+  {
+    const url = `${PROD_ORIGIN}/api/code`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("security-anon", `GET ${url}`, resp.status, 401, durationMs);
+    logInfo(`step=security-anon GET ${url} expected=401 actual=${resp.status} duration_ms=${durationMs}`);
+  }
+  {
+    const url = `${PROD_ORIGIN}/api/code/dialtone-earth/bundle`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("security-anon", `GET ${url}`, resp.status, 401, durationMs);
+    logInfo(`step=security-anon GET ${url} expected=401 actual=${resp.status} duration_ms=${durationMs}`);
+  }
+  {
+    const url = `${PROD_ORIGIN}/api/live`;
+    const { resp, durationMs } = await timedFetch(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ banner: "unauthorized-smoke" }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    checkEqual("security-anon", `PATCH ${url}`, resp.status, 401, durationMs);
+    logInfo(`step=security-anon PATCH ${url} expected=401 actual=${resp.status} duration_ms=${durationMs}`);
+  }
+  {
+    const url = `${METAL_ORIGIN}/api/mesh/state`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("security-anon", `GET ${url}`, resp.status, 401, durationMs);
+    logInfo(`step=security-anon GET ${url} expected=401 actual=${resp.status} duration_ms=${durationMs}`);
+  }
 
   for (const path of ["/", "/code", "/logs"]) {
-    const anonStaging = await fetch(`${STAGING_ORIGIN}${path}`, {
+    const url = `${STAGING_ORIGIN}${path}`;
+    const { resp, durationMs } = await timedFetch(url, {
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
     });
-    assert.equal(
-      anonStaging.status,
-      302,
-      `Anonymous GET ${STAGING_ORIGIN}${path} must redirect 302 -> /login (got ${anonStaging.status})`,
-    );
-    assert.equal(
-      anonStaging.headers.get("location"),
-      "/login",
-      `Anonymous GET ${STAGING_ORIGIN}${path} must redirect to /login (got ${anonStaging.headers.get("location")})`,
-    );
-  }
-  for (const apiPath of ["/api/code", "/api/tests"]) {
-    const anonStagingApi = await fetch(`${STAGING_ORIGIN}${apiPath}`, {
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(
-      anonStagingApi.status,
-      401,
-      `Anonymous GET ${STAGING_ORIGIN}${apiPath} must return 401 (got ${anonStagingApi.status})`,
-    );
+    checkEqual("security-test-anon", `GET ${url}`, resp.status, 302, durationMs);
+    checkEqual("security-test-anon", `GET ${url} location`, resp.headers.get("location"), "/login", durationMs);
+    logInfo(`step=security-test-anon GET ${url} expected=302(/login) actual=${resp.status}(${resp.headers.get("location")}) duration_ms=${durationMs}`);
   }
 
-  const stagingLogin = await fetch(`${STAGING_ORIGIN}/login`, { signal: AbortSignal.timeout(10_000) });
-  assert.equal(stagingLogin.status, 200, `GET ${STAGING_ORIGIN}/login expected 200, got ${stagingLogin.status}`);
-  const stagingLoginHtml = await stagingLogin.text();
-  assert.ok(stagingLoginHtml.includes('id="auth-globe-stage"'), `${STAGING_ORIGIN}/login missing spinning H3 globe mount`);
-  const authGlobeJs = await fetch(`${STAGING_ORIGIN}/auth-globe.js`, { signal: AbortSignal.timeout(10_000) });
-  assert.equal(authGlobeJs.status, 200, `GET ${STAGING_ORIGIN}/auth-globe.js expected 200, got ${authGlobeJs.status}`);
+  for (const apiPath of ["/api/code", "/api/tests"]) {
+    const url = `${STAGING_ORIGIN}${apiPath}`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("security-test-anon", `GET ${url}`, resp.status, 401, durationMs);
+    logInfo(`step=security-test-anon GET ${url} expected=401 actual=${resp.status} duration_ms=${durationMs}`);
+  }
+
+  {
+    const url = `${STAGING_ORIGIN}/login`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("test-login", `GET ${url}`, resp.status, 200, durationMs);
+    const html = await resp.text();
+    checkOk("test-login", `GET ${url} auth-globe`, html.includes('id="auth-globe-stage"'), 'contains id="auth-globe-stage"', "missing auth-globe-stage", durationMs);
+    logInfo(`step=test-login GET ${url} expected=200 actual=${resp.status} duration_ms=${durationMs}`);
+  }
+  {
+    const url = `${STAGING_ORIGIN}/auth-globe.js`;
+    const { resp, durationMs } = await timedFetch(url, { signal: AbortSignal.timeout(10_000) });
+    checkEqual("test-login-asset", `GET ${url}`, resp.status, 200, durationMs);
+    logInfo(`step=test-login-asset GET ${url} expected=200 actual=${resp.status} duration_ms=${durationMs}`);
+  }
 
   if (OWNER_TOKEN) {
-    const ownerCode = await fetch(`${PROD_ORIGIN}/api/code`, {
+    const prodCodeUrl = `${PROD_ORIGIN}/api/code`;
+    const { resp: ownerCode, durationMs } = await timedFetch(prodCodeUrl, {
       headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
       signal: AbortSignal.timeout(10_000),
     });
-    assert.equal(ownerCode.status, 200, `Owner Bearer GET /api/code expected 200, got ${ownerCode.status}`);
+    checkEqual("owner-prod-code", `GET ${prodCodeUrl}`, ownerCode.status, 200, durationMs);
     const ownerJson = await ownerCode.json();
-    assert.ok(
-      Array.isArray(ownerJson.repos) && ownerJson.repos.some((r) => r.name === "dialtone-earth"),
-      "Owner /api/code missing dialtone-earth repo",
-    );
+    const hasRepo = Array.isArray(ownerJson.repos) && ownerJson.repos.some((r) => r.name === "dialtone-earth");
+    checkOk("owner-prod-code", `GET ${prodCodeUrl} repos`, hasRepo, "contains dialtone-earth", "missing dialtone-earth", durationMs);
+    logInfo(`step=owner-prod-code GET ${prodCodeUrl} expected=200 actual=${ownerCode.status} repos=${ownerJson.repos.length} duration_ms=${durationMs}`);
 
-    const ownerCodePortal = await fetch(`${STAGING_ORIGIN}/code`, {
-      headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(ownerCodePortal.status, 200, `Owner GET ${STAGING_ORIGIN}/code expected 200, got ${ownerCodePortal.status}`);
-    const codePortalHtml = await ownerCodePortal.text();
-    assert.ok(
-      codePortalHtml.includes("DIALTONE // CODE") && codePortalHtml.includes("dialtone-earth"),
-      `${STAGING_ORIGIN}/code missing private R2 code portal content`,
-    );
-
-    const ownerLogsPage = await fetch(`${STAGING_ORIGIN}/logs`, {
-      headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(ownerLogsPage.status, 200, `Owner GET ${STAGING_ORIGIN}/logs expected 200, got ${ownerLogsPage.status}`);
-
-    const ownerTestsApi = await fetch(`${STAGING_ORIGIN}/api/tests`, {
-      headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(ownerTestsApi.status, 200, `Owner GET ${STAGING_ORIGIN}/api/tests expected 200, got ${ownerTestsApi.status}`);
-    const testsJson = await ownerTestsApi.json();
-    assert.ok(Array.isArray(testsJson.tests) && testsJson.tests.length > 0, `${STAGING_ORIGIN}/api/tests missing tests list`);
+    // Verify Worker token isolation: prod token must be rejected (401) by dialtone-earth-test.
+    if (!TEST_OWNER_TOKEN || TEST_OWNER_TOKEN !== OWNER_TOKEN) {
+      for (const isoPath of ["/code", "/api/code"]) {
+        const isoUrl = `${STAGING_ORIGIN}${isoPath}`;
+        const { resp: isoResp, durationMs: isoMs } = await timedFetch(isoUrl, {
+          headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+          redirect: "manual",
+          signal: AbortSignal.timeout(10_000),
+        });
+        checkEqual("test-isolation", `GET ${isoUrl} auth=prod-worker`, isoResp.status, 401, isoMs);
+        logInfo(`step=test-isolation GET ${isoUrl} auth=prod-worker expected=401 actual=${isoResp.status} duration_ms=${isoMs}`);
+      }
+    }
+  } else {
+    logWarn("step=owner-prod skip: DIALTONE_LIVE_TOKEN not configured on this host");
   }
-  console.log("  [PASS] Owner-only security containment & live /code + /logs hosting verified across dialtone.earth, metal & test");
+
+  // Test-Worker owner checks use the separate DIALTONE_TEST_LIVE_TOKEN / DIALTONE_TEST_LIVE_TOKEN_FILE.
+  if (TEST_OWNER_TOKEN) {
+    const codeUrl = `${STAGING_ORIGIN}/code`;
+    const { resp: ownerCodePortal, durationMs: codeMs } = await timedFetch(codeUrl, {
+      headers: { Authorization: `Bearer ${TEST_OWNER_TOKEN}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    checkEqual("owner-test-code", `GET ${codeUrl}`, ownerCodePortal.status, 200, codeMs);
+    const codePortalHtml = await ownerCodePortal.text();
+    // Accept an empty isolated dialtone-earth-test R2 code portal.
+    checkOk(
+      "owner-test-code",
+      `GET ${codeUrl} portal`,
+      codePortalHtml.includes("DIALTONE // CODE"),
+      'contains "DIALTONE // CODE"',
+      "missing portal heading",
+      codeMs,
+    );
+    logInfo(`step=owner-test-code GET ${codeUrl} expected=200 actual=${ownerCodePortal.status} duration_ms=${codeMs}`);
+
+    const logsUrl = `${STAGING_ORIGIN}/logs`;
+    const { resp: ownerLogsPage, durationMs: logsMs } = await timedFetch(logsUrl, {
+      headers: { Authorization: `Bearer ${TEST_OWNER_TOKEN}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    checkEqual("owner-test-logs", `GET ${logsUrl}`, ownerLogsPage.status, 200, logsMs);
+    logInfo(`step=owner-test-logs GET ${logsUrl} expected=200 actual=${ownerLogsPage.status} duration_ms=${logsMs}`);
+
+    const testsUrl = `${STAGING_ORIGIN}/api/tests`;
+    const { resp: ownerTestsApi, durationMs: testsMs } = await timedFetch(testsUrl, {
+      headers: { Authorization: `Bearer ${TEST_OWNER_TOKEN}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    checkEqual("owner-test-api", `GET ${testsUrl}`, ownerTestsApi.status, 200, testsMs);
+    const testsJson = await ownerTestsApi.json();
+    checkOk(
+      "owner-test-api",
+      `GET ${testsUrl} payload`,
+      Array.isArray(testsJson.tests),
+      "tests array",
+      typeof testsJson.tests,
+      testsMs,
+    );
+    logInfo(`step=owner-test-api GET ${testsUrl} expected=200 actual=${ownerTestsApi.status} tests=${testsJson.tests.length} duration_ms=${testsMs}`);
+  } else {
+    logWarn("step=owner-test skip: DIALTONE_TEST_LIVE_TOKEN_FILE not set (authenticated test.dialtone.earth checks skipped; prod-worker 401 isolation verified)");
+  }
 }
 
 async function openTempBrowserTarget() {
@@ -170,6 +282,7 @@ async function openTempBrowserTarget() {
       });
       return {
         cdp,
+        mode: `cdp-tab:${CDP_PORT}`,
         async cleanup() {
           cdp.disconnect();
           try {
@@ -226,6 +339,7 @@ async function openTempBrowserTarget() {
   });
   return {
     cdp,
+    mode: `ephemeral-headless:${wsPort}`,
     async cleanup() {
       cdp.disconnect();
       try {
@@ -243,9 +357,11 @@ async function openTempBrowserTarget() {
 }
 
 async function checkLiveBrowserRender() {
-  console.log(`[prod-verify] 4/4 Verifying live production UI render (wide + 1-col mobile) on ${PROD_ORIGIN}`);
-  const { cdp, cleanup } = await openTempBrowserTarget();
+  const tOpen = Date.now();
+  const { cdp, mode, cleanup } = await openTempBrowserTarget();
+  logInfo(`step=browser-open action=open-target mode=${mode} duration_ms=${Date.now() - tOpen}`);
   try {
+    const tNav = Date.now();
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Network.enable");
@@ -255,6 +371,7 @@ async function checkLiveBrowserRender() {
       `document.querySelector('canvas[aria-label="Interactive H3 Earth globe"]') !== null && document.querySelector('[data-testid="open-config"]') !== null && document.body.innerText.includes("DIALTONE")`,
       20_000,
     );
+    const navMs = Date.now() - tNav;
 
     const desktopCheck = await cdp.eval(`(() => {
       const tabs = document.querySelectorAll('.earth-bar-tabs [data-pick-content]').length;
@@ -273,18 +390,20 @@ async function checkLiveBrowserRender() {
       const leaked = document.body.innerText.includes("legion") || document.body.innerText.includes("test-alpha");
       return { tabs, bottomActionBtns, tourNavBtns, bottomCaptions, globeHeaders, globeOverlay, ccOverlapsMenu, navOverlapsCc, menuBtn, hasSim, leaked };
     })()`);
-    assert.equal(desktopCheck.tabs, 0, `Expected 0 bottom-bar window-set tabs on production, got ${desktopCheck.tabs}`);
-    assert.equal(desktopCheck.bottomActionBtns, 1, `Expected only menu button on bottom bar right, got ${desktopCheck.bottomActionBtns}`);
-    assert.equal(desktopCheck.tourNavBtns, 2, `Expected ◀ ▶ tour buttons on bottom left in tour mode, got ${desktopCheck.tourNavBtns}`);
-    assert.equal(desktopCheck.bottomCaptions, 1, "Expected closed captions on bottom bar");
-    assert.equal(desktopCheck.ccOverlapsMenu, false, "Closed captions must not overlap menu button");
-    assert.equal(desktopCheck.navOverlapsCc, false, "Tour buttons must not overlap closed captions");
-    assert.equal(desktopCheck.globeHeaders, 0, "Expected 0 header bars on 3D globe pane");
-    assert.equal(desktopCheck.globeOverlay, 1, "Expected right-side metadata overlay inside 3D globe");
-    assert.equal(desktopCheck.hasSim, true, "Production signed-out landing should show SIM badge");
-    assert.equal(desktopCheck.leaked, false, "Production signed-out landing leaked private node names");
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ bottomTabs`, desktopCheck.tabs, 0, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ bottomActionBtns`, desktopCheck.bottomActionBtns, 1, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ tourNavBtns`, desktopCheck.tourNavBtns, 2, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ bottomCaptions`, desktopCheck.bottomCaptions, 1, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ ccOverlapsMenu`, desktopCheck.ccOverlapsMenu, false, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ navOverlapsCc`, desktopCheck.navOverlapsCc, false, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ globeHeaders`, desktopCheck.globeHeaders, 0, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ globeOverlay`, desktopCheck.globeOverlay, 1, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ hasSim`, desktopCheck.hasSim, true, navMs);
+    checkEqual("browser-desktop", `UI ${PROD_ORIGIN}/ privateNodeLeak`, desktopCheck.leaked, false, navMs);
+    logInfo(`step=browser-desktop action=render-wide url=${PROD_ORIGIN}/ menu=${JSON.stringify(desktopCheck.menuBtn)} bottomTabs=${desktopCheck.tabs} duration_ms=${navMs}`);
 
     // Verify mobile viewport strictly renders 1 column on live production
+    const tMob = Date.now();
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 390,
       height: 844,
@@ -300,37 +419,27 @@ async function checkLiveBrowserRender() {
       const layout = grid.getAttribute("data-layout");
       return { ok: cols === 1 && (layout === "1" || layout === "1/1"), width: window.innerWidth, cols, layout };
     })()`);
-    assert.equal(
-      mobileCheck.ok,
-      true,
-      `Live production mobile viewport must strictly render 1 column (got ${JSON.stringify(mobileCheck)})`,
-    );
-
-    assert.equal(
-      cdp.exceptions.length,
-      0,
-      `Uncaught runtime JS exceptions on live ${PROD_ORIGIN}:\n${cdp.exceptions.join("\n")}`,
-    );
-    assert.equal(
-      cdp.serverErrors.length,
-      0,
-      `Unexpected 5xx responses on live ${PROD_ORIGIN}:\n${cdp.serverErrors.join("\n")}`,
-    );
-    console.log(
-      `  [PASS] Live production UI verified (0 JS errors, 0 5xx, menu="${desktopCheck.menuBtn}", bottomTabs=${desktopCheck.tabs}, mobile=${mobileCheck.width}px cols=${mobileCheck.cols} layout="${mobileCheck.layout}")`,
-    );
+    const mobMs = Date.now() - tMob;
+    checkEqual("browser-mobile", `UI ${PROD_ORIGIN}/ mobile-1col`, mobileCheck.ok, true, mobMs);
+    checkEqual("browser-errors", `UI ${PROD_ORIGIN}/ runtime-exceptions`, cdp.exceptions.length, 0, mobMs);
+    checkEqual("browser-errors", `UI ${PROD_ORIGIN}/ server-5xx`, cdp.serverErrors.length, 0, mobMs);
+    logInfo(`step=browser-mobile action=render-mobile url=${PROD_ORIGIN}/ width=${mobileCheck.width} cols=${mobileCheck.cols} layout=${mobileCheck.layout} js_errors=0 server_5xx=0 duration_ms=${mobMs}`);
   } finally {
     await cleanup();
   }
 }
 
 async function main() {
+  const startedAt = Date.now();
+  logInfo(`step=start prod=${PROD_ORIGIN} metal=${METAL_ORIGIN} test=${STAGING_ORIGIN}`);
   await checkHttpEndpoints();
   await checkLiveBrowserRender();
-  console.log("ALL LIVE PRODUCTION SMOKE CHECKS PASSED.");
+  logInfo(`step=summary all production smoke checks passed total_ms=${Date.now() - startedAt}`);
 }
 
 main().catch((err) => {
-  console.error("LIVE PRODUCTION SMOKE CHECK FAILED:", err?.message || err);
+  if (!err?.alreadyLogged) {
+    logError(`step=error ${err?.message || err}`, callerFileLine(err));
+  }
   process.exit(1);
 });

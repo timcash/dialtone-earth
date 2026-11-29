@@ -452,6 +452,9 @@ func runTrackedProductionSuite(
 	if tok, err := loadLiveControlToken(""); err == nil && tok != "" {
 		extraEnv = append(extraEnv, "DIALTONE_LIVE_TOKEN="+tok)
 	}
+	if testTok, ok, err := loadTestLiveControlToken(); err == nil && ok && testTok != "" {
+		extraEnv = append(extraEnv, "DIALTONE_TEST_LIVE_TOKEN="+testTok)
+	}
 
 	testErr := runGoTests(root, &state, prodVerificationFilter, extraEnv, stdout)
 	passed, failed, total := countStateTotals(&state)

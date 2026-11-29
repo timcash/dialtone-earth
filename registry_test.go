@@ -84,38 +84,48 @@ func TestDialtoneEarthRegistryCLI(t *testing.T) {
 }
 
 func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
+	tl := newTestLogger(t)
 	if os.Getenv("DIALTONE_LIVE_CLOUDFLARE_E2E") != "1" {
-		t.Skip("set DIALTONE_LIVE_CLOUDFLARE_E2E=1 (or run `dialtone-earth test --browser`) to verify live owner-only security on https://dialtone.earth/")
+		tl.Skip("set DIALTONE_LIVE_CLOUDFLARE_E2E=1 (or run `dialtone-earth test --browser`) to verify live owner-only security on https://dialtone.earth/")
 	}
 	base := "https://dialtone.earth"
+	stagingBase := "https://test.dialtone.earth"
 	client := &http.Client{Timeout: 15 * time.Second}
+	noRedirectClient := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	// 1. Anonymous & forged credentials must be rejected (401) across private git repo and all write endpoints.
 	deniedChecks := []struct {
 		method string
 		path   string
 		auth   string
+		label  string
 		body   string
 	}{
-		{http.MethodGet, "/api/code", "", ""},
-		{http.MethodGet, "/api/code/dialtone-earth", "", ""},
-		{http.MethodGet, "/api/code/dialtone-earth/bundle", "", ""},
-		{http.MethodGet, "/api/code/dialtone-earth/archive/main.tar.gz", "", ""},
-		{http.MethodGet, "/api/code", "Bearer invalid-attacker-token", ""},
-		{http.MethodPut, "/api/code/dialtone-earth/push", "Bearer invalid-attacker-token", "hijack"},
-		{http.MethodPatch, "/api/live", "", `{"banner":"hijack"}`},
-		{http.MethodPatch, "/api/live", "Bearer invalid-attacker-token", `{"banner":"hijack"}`},
-		{http.MethodPost, "/api/releases/dialtone-earth/v9.9.9", "", `{"sha":"deadbeef1234"}`},
-		{http.MethodPut, "/api/plugins/unauthorized-probe", "", `{"version":"1.0.0"}`},
+		{http.MethodGet, "/api/code", "", "anon", ""},
+		{http.MethodGet, "/api/code/dialtone-earth", "", "anon", ""},
+		{http.MethodGet, "/api/code/dialtone-earth/bundle", "", "anon", ""},
+		{http.MethodGet, "/api/code/dialtone-earth/archive/main.tar.gz", "", "anon", ""},
+		{http.MethodGet, "/api/code", "Bearer invalid-attacker-token", "forged", ""},
+		{http.MethodPut, "/api/code/dialtone-earth/push", "Bearer invalid-attacker-token", "forged", "hijack"},
+		{http.MethodPatch, "/api/live", "", "anon", `{"banner":"hijack"}`},
+		{http.MethodPatch, "/api/live", "Bearer invalid-attacker-token", "forged", `{"banner":"hijack"}`},
+		{http.MethodPost, "/api/releases/dialtone-earth/v9.9.9", "", "anon", `{"sha":"deadbeef1234"}`},
+		{http.MethodPut, "/api/plugins/unauthorized-probe", "", "anon", `{"version":"1.0.0"}`},
 	}
 	for _, chk := range deniedChecks {
+		t0 := time.Now()
 		var bodyReader io.Reader
 		if chk.body != "" {
 			bodyReader = strings.NewReader(chk.body)
 		}
 		req, err := http.NewRequest(chk.method, base+chk.path, bodyReader)
 		if err != nil {
-			t.Fatal(err)
+			tl.Failf("step=prod-deny %s %s%s auth=%s error=%v duration_ms=%d", chk.method, base, chk.path, chk.label, err, time.Since(t0).Milliseconds())
 		}
 		if chk.auth != "" {
 			req.Header.Set("Authorization", chk.auth)
@@ -124,155 +134,216 @@ func TestDialtoneEarthLiveOwnerAccessOnCloudflare(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		resp, err := client.Do(req)
+		dur := time.Since(t0).Milliseconds()
 		if err != nil {
-			t.Fatalf("%s %s request failed: %v", chk.method, chk.path, err)
+			tl.Failf("step=prod-deny %s %s%s auth=%s expected=401 actual=error(%v) duration_ms=%d", chk.method, base, chk.path, chk.label, err, dur)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("LIVE SECURITY FAILURE: %s %s (auth=%q) returned HTTP %d, want 401", chk.method, chk.path, chk.auth, resp.StatusCode)
+			tl.Failf("step=prod-deny %s %s%s auth=%s expected=401 actual=%d duration_ms=%d", chk.method, base, chk.path, chk.label, resp.StatusCode, dur)
 		}
+		tl.Info("step=prod-deny %s %s%s auth=%s expected=401 actual=%d duration_ms=%d", chk.method, base, chk.path, chk.label, resp.StatusCode, dur)
 	}
 
-	// 2. Apex /login must be enabled for timcash@gmail.com magic-link login.
+	// 2. Apex /login must be enabled for owner magic-link login.
+	t0 := time.Now()
 	loginResp, err := client.Get(base + "/login")
+	dur := time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("GET /login failed: %v", err)
+		tl.Failf("step=prod-login GET %s/login expected=200 actual=error(%v) duration_ms=%d", base, err, dur)
 	}
 	loginHTML, _ := io.ReadAll(io.LimitReader(loginResp.Body, 1<<20))
 	_ = loginResp.Body.Close()
 	if loginResp.StatusCode != http.StatusOK || !strings.Contains(string(loginHTML), `name="email"`) {
-		t.Fatalf("GET /login unexpected status=%d (magic-link login form not enabled on dialtone.earth)", loginResp.StatusCode)
+		tl.Failf("step=prod-login GET %s/login expected=200+email-form actual=%d has_form=%t duration_ms=%d", base, loginResp.StatusCode, strings.Contains(string(loginHTML), `name="email"`), dur)
 	}
+	tl.Info("step=prod-login GET %s/login expected=200 actual=%d duration_ms=%d", base, loginResp.StatusCode, dur)
 
-	// 3. Owner token (timcash@gmail.com) CAN read the private git repo and bundle on https://dialtone.earth/.
+	// 3. Owner token CAN read the private git repo and head on https://dialtone.earth/.
 	token, err := loadLiveControlToken("")
 	if err != nil {
-		t.Fatalf("local owner token required for positive live verification: %v", err)
+		tl.Failf("step=prod-token load local owner token expected=present actual=error(%v)", err)
 	}
+	t0 = time.Now()
 	reqList, _ := http.NewRequest(http.MethodGet, base+"/api/code", nil)
 	reqList.Header.Set("Authorization", "Bearer "+token)
 	respList, err := client.Do(reqList)
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("owner GET /api/code failed: %v", err)
+		tl.Failf("step=prod-owner-code GET %s/api/code expected=200 actual=error(%v) duration_ms=%d", base, err, dur)
 	}
 	rawList, _ := io.ReadAll(io.LimitReader(respList.Body, 1<<20))
 	_ = respList.Body.Close()
 	if respList.StatusCode != http.StatusOK || !strings.Contains(string(rawList), `"dialtone-earth"`) {
-		t.Fatalf("owner GET /api/code failed: HTTP %d\n%s", respList.StatusCode, string(rawList))
+		tl.Failf("step=prod-owner-code GET %s/api/code expected=200+dialtone-earth actual=%d duration_ms=%d", base, respList.StatusCode, dur)
 	}
+	tl.Info("step=prod-owner-code GET %s/api/code expected=200 actual=%d duration_ms=%d", base, respList.StatusCode, dur)
 
+	t0 = time.Now()
 	reqHead, _ := http.NewRequest(http.MethodGet, base+"/api/code/dialtone-earth", nil)
 	reqHead.Header.Set("Authorization", "Bearer "+token)
 	respHead, err := client.Do(reqHead)
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("owner GET /api/code/dialtone-earth failed: %v", err)
+		tl.Failf("step=prod-owner-repo GET %s/api/code/dialtone-earth expected=200 actual=error(%v) duration_ms=%d", base, err, dur)
 	}
 	_ = respHead.Body.Close()
 	if respHead.StatusCode != http.StatusOK {
-		t.Fatalf("owner GET /api/code/dialtone-earth returned HTTP %d, want 200", respHead.StatusCode)
+		tl.Failf("step=prod-owner-repo GET %s/api/code/dialtone-earth expected=200 actual=%d duration_ms=%d", base, respHead.StatusCode, dur)
 	}
+	tl.Info("step=prod-owner-repo GET %s/api/code/dialtone-earth expected=200 actual=%d duration_ms=%d", base, respHead.StatusCode, dur)
 
 	// 4. Live test.dialtone.earth: anonymous / , /code , /logs must redirect 302 -> /login;
 	//    anonymous /api/code and /api/tests must return 401; /login must load the spinning H3 globe.
-	stagingBase := "https://test.dialtone.earth"
-	noRedirectClient := &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	for _, pagePath := range []string{"/", "/code", "/logs"} {
+		t0 = time.Now()
 		resp, err := noRedirectClient.Get(stagingBase + pagePath)
+		dur = time.Since(t0).Milliseconds()
 		if err != nil {
-			t.Fatalf("anon GET %s%s failed: %v", stagingBase, pagePath, err)
+			tl.Failf("step=test-anon-page GET %s%s expected=302(/login) actual=error(%v) duration_ms=%d", stagingBase, pagePath, err, dur)
 		}
 		_ = resp.Body.Close()
 		loc := resp.Header.Get("Location")
 		if resp.StatusCode != http.StatusFound || loc != "/login" {
-			t.Fatalf("LIVE STAGING SECURITY FAILURE: anon GET %s%s returned HTTP %d Location=%q, want 302 /login", stagingBase, pagePath, resp.StatusCode, loc)
+			tl.Failf("step=test-anon-page GET %s%s expected=302(/login) actual=%d(%s) duration_ms=%d", stagingBase, pagePath, resp.StatusCode, loc, dur)
 		}
+		tl.Info("step=test-anon-page GET %s%s expected=302(/login) actual=%d(%s) duration_ms=%d", stagingBase, pagePath, resp.StatusCode, loc, dur)
 	}
 	for _, apiPath := range []string{"/api/code", "/api/tests"} {
+		t0 = time.Now()
 		resp, err := noRedirectClient.Get(stagingBase + apiPath)
+		dur = time.Since(t0).Milliseconds()
 		if err != nil {
-			t.Fatalf("anon GET %s%s failed: %v", stagingBase, apiPath, err)
+			tl.Failf("step=test-anon-api GET %s%s expected=401 actual=error(%v) duration_ms=%d", stagingBase, apiPath, err, dur)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("LIVE STAGING SECURITY FAILURE: anon GET %s%s returned HTTP %d, want 401", stagingBase, apiPath, resp.StatusCode)
+			tl.Failf("step=test-anon-api GET %s%s expected=401 actual=%d duration_ms=%d", stagingBase, apiPath, resp.StatusCode, dur)
 		}
+		tl.Info("step=test-anon-api GET %s%s expected=401 actual=%d duration_ms=%d", stagingBase, apiPath, resp.StatusCode, dur)
 	}
 
+	t0 = time.Now()
 	stagingLoginResp, err := client.Get(stagingBase + "/login")
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("GET %s/login failed: %v", stagingBase, err)
+		tl.Failf("step=test-login GET %s/login expected=200 actual=error(%v) duration_ms=%d", stagingBase, err, dur)
 	}
 	stagingLoginHTML, _ := io.ReadAll(io.LimitReader(stagingLoginResp.Body, 1<<20))
 	_ = stagingLoginResp.Body.Close()
 	if stagingLoginResp.StatusCode != http.StatusOK ||
 		!strings.Contains(string(stagingLoginHTML), `id="auth-globe-stage"`) ||
 		!strings.Contains(string(stagingLoginHTML), `src="/auth-globe.js"`) {
-		t.Fatalf("GET %s/login missing spinning H3 globe markup (HTTP %d)", stagingBase, stagingLoginResp.StatusCode)
+		tl.Failf("step=test-login GET %s/login expected=200+auth-globe-stage actual=%d duration_ms=%d", stagingBase, stagingLoginResp.StatusCode, dur)
 	}
+	tl.Info("step=test-login GET %s/login expected=200 actual=%d duration_ms=%d", stagingBase, stagingLoginResp.StatusCode, dur)
+
+	t0 = time.Now()
 	globeResp, err := client.Get(stagingBase + "/auth-globe.js")
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("GET %s/auth-globe.js failed: %v", stagingBase, err)
+		tl.Failf("step=test-login-asset GET %s/auth-globe.js expected=200 actual=error(%v) duration_ms=%d", stagingBase, err, dur)
 	}
 	_ = globeResp.Body.Close()
 	if globeResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET %s/auth-globe.js returned HTTP %d, want 200", stagingBase, globeResp.StatusCode)
+		tl.Failf("step=test-login-asset GET %s/auth-globe.js expected=200 actual=%d duration_ms=%d", stagingBase, globeResp.StatusCode, dur)
+	}
+	tl.Info("step=test-login-asset GET %s/auth-globe.js expected=200 actual=%d duration_ms=%d", stagingBase, globeResp.StatusCode, dur)
+
+	// 4b. Worker token isolation: the prod LIVE_CONTROL_TOKEN must be rejected (401) by dialtone-earth-test.
+	stagingToken, hasStagingToken, testTokErr := loadTestLiveControlToken()
+	if testTokErr != nil {
+		tl.Failf("step=test-token-load load DIALTONE_TEST_LIVE_TOKEN_FILE expected=ok actual=error(%v)", testTokErr)
+	}
+	if !hasStagingToken || stagingToken != token {
+		for _, isoPath := range []string{"/code", "/api/code"} {
+			t0 = time.Now()
+			isoReq, _ := http.NewRequest(http.MethodGet, stagingBase+isoPath, nil)
+			isoReq.Header.Set("Authorization", "Bearer "+token)
+			isoResp, err := noRedirectClient.Do(isoReq)
+			dur = time.Since(t0).Milliseconds()
+			if err != nil {
+				tl.Failf("step=test-isolation GET %s%s auth=prod-worker expected=401 actual=error(%v) duration_ms=%d", stagingBase, isoPath, err, dur)
+			}
+			_ = isoResp.Body.Close()
+			if isoResp.StatusCode != http.StatusUnauthorized {
+				tl.Failf("step=test-isolation GET %s%s auth=prod-worker expected=401 actual=%d duration_ms=%d", stagingBase, isoPath, isoResp.StatusCode, dur)
+			}
+			tl.Info("step=test-isolation GET %s%s auth=prod-worker expected=401 actual=%d duration_ms=%d", stagingBase, isoPath, isoResp.StatusCode, dur)
+		}
 	}
 
 	// 5. Owner-authenticated /code, /api/code, /logs, and /api/tests on https://test.dialtone.earth/
-	//    must serve the private R2 code portal, repo metadata, and live test logs.
+	//    require the separate dialtone-earth-test Worker token (DIALTONE_TEST_LIVE_TOKEN_FILE).
+	if !hasStagingToken {
+		tl.Skip("DIALTONE_TEST_LIVE_TOKEN_FILE not set; prod owner checks and prod-worker 401 rejection on test.dialtone.earth passed, skipping test-Worker owner checks")
+	}
+
+	t0 = time.Now()
 	reqCodePortal, _ := http.NewRequest(http.MethodGet, stagingBase+"/code", nil)
-	reqCodePortal.Header.Set("Authorization", "Bearer "+token)
+	reqCodePortal.Header.Set("Authorization", "Bearer "+stagingToken)
 	respCodePortal, err := noRedirectClient.Do(reqCodePortal)
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("owner GET %s/code failed: %v", stagingBase, err)
+		tl.Failf("step=test-owner-code GET %s/code expected=200 actual=error(%v) duration_ms=%d", stagingBase, err, dur)
 	}
 	codePortalBody, _ := io.ReadAll(io.LimitReader(respCodePortal.Body, 1<<20))
 	_ = respCodePortal.Body.Close()
-	if respCodePortal.StatusCode != http.StatusOK ||
-		!strings.Contains(string(codePortalBody), "DIALTONE // CODE") ||
-		!strings.Contains(string(codePortalBody), "dialtone-earth") ||
-		!strings.Contains(string(codePortalBody), "/api/code/dialtone-earth/bundle") {
-		t.Fatalf("owner GET %s/code failed verification: HTTP %d", stagingBase, respCodePortal.StatusCode)
+	codePortalHTML := string(codePortalBody)
+	// dialtone-earth-test uses its own isolated R2 bucket/KV and may legitimately have zero pushed repos.
+	if respCodePortal.StatusCode != http.StatusOK || !strings.Contains(codePortalHTML, "DIALTONE // CODE") {
+		tl.Failf("step=test-owner-code GET %s/code expected=200+DIALTONE-CODE actual=%d has_header=%t duration_ms=%d", stagingBase, respCodePortal.StatusCode, strings.Contains(codePortalHTML, "DIALTONE // CODE"), dur)
 	}
+	tl.Info("step=test-owner-code GET %s/code expected=200 actual=%d duration_ms=%d", stagingBase, respCodePortal.StatusCode, dur)
 
+	t0 = time.Now()
 	reqStagingCodeApi, _ := http.NewRequest(http.MethodGet, stagingBase+"/api/code", nil)
-	reqStagingCodeApi.Header.Set("Authorization", "Bearer "+token)
+	reqStagingCodeApi.Header.Set("Authorization", "Bearer "+stagingToken)
 	respStagingCodeApi, err := noRedirectClient.Do(reqStagingCodeApi)
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("owner GET %s/api/code failed: %v", stagingBase, err)
+		tl.Failf("step=test-owner-code-api GET %s/api/code expected=200 actual=error(%v) duration_ms=%d", stagingBase, err, dur)
 	}
 	stagingCodeApiBody, _ := io.ReadAll(io.LimitReader(respStagingCodeApi.Body, 1<<20))
 	_ = respStagingCodeApi.Body.Close()
-	if respStagingCodeApi.StatusCode != http.StatusOK || !strings.Contains(string(stagingCodeApiBody), `"dialtone-earth"`) {
-		t.Fatalf("owner GET %s/api/code failed: HTTP %d\n%s", stagingBase, respStagingCodeApi.StatusCode, string(stagingCodeApiBody))
+	var stagingCodePayload struct {
+		Repos []json.RawMessage `json:"repos"`
 	}
+	if respStagingCodeApi.StatusCode != http.StatusOK ||
+		json.Unmarshal(stagingCodeApiBody, &stagingCodePayload) != nil ||
+		stagingCodePayload.Repos == nil {
+		tl.Failf("step=test-owner-code-api GET %s/api/code expected=200+repos-array actual=%d duration_ms=%d", stagingBase, respStagingCodeApi.StatusCode, dur)
+	}
+	tl.Info("step=test-owner-code-api GET %s/api/code expected=200 actual=%d repos=%d duration_ms=%d", stagingBase, respStagingCodeApi.StatusCode, len(stagingCodePayload.Repos), dur)
 
+	t0 = time.Now()
 	reqLogsPage, _ := http.NewRequest(http.MethodGet, stagingBase+"/logs", nil)
-	reqLogsPage.Header.Set("Authorization", "Bearer "+token)
+	reqLogsPage.Header.Set("Authorization", "Bearer "+stagingToken)
 	respLogsPage, err := noRedirectClient.Do(reqLogsPage)
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("owner GET %s/logs failed: %v", stagingBase, err)
+		tl.Failf("step=test-owner-logs GET %s/logs expected=200 actual=error(%v) duration_ms=%d", stagingBase, err, dur)
 	}
 	logsPageBody, _ := io.ReadAll(io.LimitReader(respLogsPage.Body, 1<<20))
 	_ = respLogsPage.Body.Close()
 	if respLogsPage.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(string(logsPageBody)), "<html") {
-		t.Fatalf("owner GET %s/logs failed: HTTP %d", stagingBase, respLogsPage.StatusCode)
+		tl.Failf("step=test-owner-logs GET %s/logs expected=200+html actual=%d duration_ms=%d", stagingBase, respLogsPage.StatusCode, dur)
 	}
+	tl.Info("step=test-owner-logs GET %s/logs expected=200 actual=%d duration_ms=%d", stagingBase, respLogsPage.StatusCode, dur)
 
+	t0 = time.Now()
 	reqStagingTests, _ := http.NewRequest(http.MethodGet, stagingBase+"/api/tests", nil)
-	reqStagingTests.Header.Set("Authorization", "Bearer "+token)
+	reqStagingTests.Header.Set("Authorization", "Bearer "+stagingToken)
 	respStagingTests, err := noRedirectClient.Do(reqStagingTests)
+	dur = time.Since(t0).Milliseconds()
 	if err != nil {
-		t.Fatalf("owner GET %s/api/tests failed: %v", stagingBase, err)
+		tl.Failf("step=test-owner-tests GET %s/api/tests expected=200 actual=error(%v) duration_ms=%d", stagingBase, err, dur)
 	}
 	stagingTestsBody, _ := io.ReadAll(io.LimitReader(respStagingTests.Body, 1<<20))
 	_ = respStagingTests.Body.Close()
 	if respStagingTests.StatusCode != http.StatusOK || !strings.Contains(string(stagingTestsBody), `"tests"`) {
-		t.Fatalf("owner GET %s/api/tests failed: HTTP %d", stagingBase, respStagingTests.StatusCode)
+		tl.Failf("step=test-owner-tests GET %s/api/tests expected=200+tests-json actual=%d duration_ms=%d", stagingBase, respStagingTests.StatusCode, dur)
 	}
+	tl.Info("step=test-owner-tests GET %s/api/tests expected=200 actual=%d duration_ms=%d", stagingBase, respStagingTests.StatusCode, dur)
+	tl.Done("live prod and test owner access verified")
 }

@@ -914,6 +914,11 @@ code {
   color: var(--warn);
 }
 
+.log-line-debug {
+  color: var(--muted);
+}
+
+.log-line-info,
 .log-line-pass {
   color: var(--fg);
 }

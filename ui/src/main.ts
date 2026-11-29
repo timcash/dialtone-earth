@@ -1249,17 +1249,17 @@ function runDetails(run: TestRun): string {
 }
 
 function renderFormattedLog(rawLog: string): string {
-  if (!rawLog) return "Waiting for output…";
+  if (!rawLog) return "Waiting for output...";
   return rawLog
     .split("\n")
+    .filter((line) => line.trim() !== "")
     .map((line) => {
-      if (!line) return "";
       const parsed = parseStructuredLogLine(line);
       const cls = `log-line log-line-${parsed.level.toLowerCase()}`;
       if (!parsed.structured) {
         return `<span class="${cls}">${escapeHtml(line)}</span>`;
       }
-      return `<span class="${cls}"><span class="log-ts">${escapeHtml(parsed.timestamp)}</span> <span class="log-lvl">[${escapeHtml(parsed.level)}]</span> <span class="log-src">${escapeHtml(parsed.source)}</span> <span class="log-sep">|</span> ${escapeHtml(parsed.message)}</span>`;
+      return `<span class="${cls}"><span class="log-ts">${escapeHtml(parsed.timestamp)}</span> <span class="log-lvl">${escapeHtml(parsed.level)}</span> <span class="log-src">${escapeHtml(parsed.source)}</span> ${escapeHtml(parsed.message)}</span>`;
     })
     .join("\n");
 }
@@ -1288,7 +1288,7 @@ async function refreshLogPage(testId: string): Promise<void> {
           <pre class="command" data-testid="test-run-command"><code>${escapeHtml(run.command)}</code></pre>
           <p><a class="c-cf" href="/api/test-runs/${encodeURIComponent(testId)}/log" target="_blank" rel="noreferrer">Raw log ↗</a></p>
         </header>
-        <h2>Output (timestamp · level · file:line)</h2>
+        <h2>Output (timestamp level file:line message)</h2>
         <pre class="log-output" data-testid="test-log-output" aria-label="Test run output">${renderFormattedLog(run.log)}</pre>
       </main>
     </div>`;

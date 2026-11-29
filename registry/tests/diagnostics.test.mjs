@@ -175,7 +175,7 @@ test("test.dialtone.earth /diagnostics is owner-only, persists runs/logs in R2+K
           elapsed: "0.120",
           timestamp: "2026-11-26T22:00:00Z",
         },
-        log: "2026-11-26T22:00:00.000Z [PASS ] diag | mesh.local.probe ok\n",
+        log: "2026-11-26T22:00:00.000+00:00 INFO diag_publish.go:58 check=mesh.local.probe status=pass duration_ms=120 mesh.local.probe ok\n",
       },
     },
   };
@@ -293,6 +293,68 @@ test("scheduled HTTP-only diagnostics cron runs read-only GET checks and persist
   assert.ok(r2.store.has(`diag/runs/${report.loop_id}.json`));
   assert.ok(kv.store.has("diag:latest"));
   assert.ok(kv.store.has("diag:history"));
+
+  const timLogRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2} (DEBUG|INFO|WARN|ERROR) [A-Za-z0-9_./-]+:\d+ .+$/;
+  for (const check of report.checks) {
+    const obj = await r2.get(`diag/logs/${check.test_id}.log`);
+    assert.ok(obj, `missing R2 log for ${check.check_id}`);
+    const logText = (await obj.text()).trim();
+    assert.match(logText, timLogRe, `cron log does not match Tim format: ${logText}`);
+  }
+});
+
+test("diagnostics log ingest redacts tokens, cookies, magic-link URLs, keys, and non-owner emails", async () => {
+  const kv = createMemoryKv();
+  const r2 = createMemoryR2();
+  const env = makeEnv(kv, r2);
+  const deps = {
+    nowSec: () => 1_795_600_000,
+    fetchImpl: async () => new Response("fallback", { status: 404 }),
+    verifyJwt: async () => ({ valid: false, reason: "invalid" }),
+  };
+  const ownerAuth = { Authorization: "Bearer owner-cli-bearer-secret-token-2026" };
+  const tid = "9".repeat(32);
+  const rawLog = [
+    "2026-11-28T18:33:51.519-08:00 INFO test.go:10 Authorization: Bearer live_secret_tok_987654321",
+    "2026-11-28T18:33:51.520-08:00 INFO test.go:11 dialtone_session=cookie_secret_abc123",
+    "2026-11-28T18:33:51.521-08:00 INFO test.go:12 https://metal.dialtone.earth/auth/verify?token=magic_tok_xyz",
+    "2026-11-28T18:33:51.522-08:00 INFO test.go:13 non-owner alice@example.com vs owner timcash@gmail.com",
+  ].join("\n") + "\n";
+
+  const resp = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/api/diagnostics/runs", {
+      method: "POST",
+      headers: { ...ownerAuth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        report: {
+          schema_version: 1,
+          loop_id: "20261128-183351Z-redact1",
+          source: "cli",
+          runner_node: "test-node",
+          started_at: "2026-11-28T18:33:51Z",
+          ended_at: "2026-11-28T18:33:52Z",
+          duration_ms: 1000,
+          status: "pass",
+          summary: { total: 1, passed: 1, failed: 0, skipped: 0 },
+          checks: [],
+        },
+        logs: {
+          [tid]: {
+            record: { "test-id": tid, name: "redact", title: "Redact", status: "pass", elapsed: "0.100", timestamp: "2026-11-28T18:33:51Z" },
+            log: rawLog,
+          },
+        },
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(resp.status, 200);
+  const stored = await (await r2.get(`diag/logs/${tid}.log`)).text();
+  for (const leaked of ["live_secret_tok_987654321", "cookie_secret_abc123", "magic_tok_xyz", "alice@example.com"]) {
+    assert.equal(stored.includes(leaked), false, `secret leaked in stored diagnostics log: ${leaked}`);
+  }
+  assert.equal(stored.includes("timcash@gmail.com"), true, "owner email should remain readable");
 });
 
 test("diagnostics page groups checks by category and displays pending-migration distinctly without counting as failure", async () => {

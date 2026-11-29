@@ -1,10 +1,11 @@
 import type { KvNamespaceBinding } from "./auth.ts";
 import type { R2BucketBinding } from "./registry.ts";
-import { redactText } from "./redact.ts";
+import { redactLogText, redactText } from "./redact.ts";
 
 export interface DiagnosticsEnv {
   DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
   DIALTONE_REGISTRY?: R2BucketBinding;
+  OWNER_EMAIL?: string;
 }
 
 export interface DiagCheckResult {
@@ -219,7 +220,7 @@ async function persistReportToEdge(
     if (logs && typeof logs === "object") {
       for (const [testId, entry] of Object.entries(logs)) {
         if (!SAFE_TEST_ID_RE.test(testId) || !entry) continue;
-        const safeLog = redactText(String(entry.log || ""));
+        const safeLog = redactLogText(String(entry.log || ""), env.OWNER_EMAIL);
         const safeRecord = {
           ...(entry.record || {}),
           "test-id": testId,
@@ -728,22 +729,32 @@ export async function runScheduledHttpDiagnostics(
   const checks: DiagCheckResult[] = [];
   const logs: Record<string, DiagLogUpload> = {};
 
+  const formatCronTimestamp = (iso: string) => {
+    const d = new Date(iso);
+    const safe = Number.isFinite(d.getTime()) ? d : new Date(startedMs);
+    return safe.toISOString().replace(/Z$/, "+00:00");
+  };
+
   const recordCheck = (c: DiagCheckResult) => {
     checks.push(c);
     const uiStatus = c.status === "skipped" ? "skip" : c.status;
+    const level = c.status === "fail" ? "ERROR" : c.status === "skipped" ? "WARN" : "INFO";
+    const ts = formatCronTimestamp(c.ended_at || startedIso);
+    const urlPart = typeof c.details?.url === "string" ? ` GET ${c.details.url}` : "";
+    const detail = (c.error || c.skip_reason || c.summary || c.status).replace(/\s+/g, " ").trim();
     logs[c.test_id] = {
       record: {
         "test-id": c.test_id,
         name: c.check_id,
         title: c.title,
         section: "Diagnostics: " + c.category,
-        source: "cron:" + c.check_id,
+        source: "registry/worker/diagnostics.ts:746",
         command: "cloudflare-cron",
         status: uiStatus,
         timestamp: c.started_at || startedIso,
         elapsed: (c.duration_ms / 1000).toFixed(3),
       },
-      log: `${startedIso} [${c.status === "pass" ? "PASS " : c.status === "fail" ? "ERROR" : "WARN "}] cron:${c.check_id} | ${c.summary || c.error || c.skip_reason || ""}\n`,
+      log: `${ts} ${level} registry/worker/diagnostics.ts:746 check=${c.check_id}${urlPart} status=${c.status} duration_ms=${c.duration_ms} total_ms=${c.duration_ms} ${detail}\n`,
     };
   };
 

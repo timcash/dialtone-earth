@@ -86,6 +86,40 @@ func defaultLiveTokenPath() (string, error) {
 	return filepath.Join(home, ".config-dialtone-earth", "live-control-token.txt"), nil
 }
 
+func defaultTestLiveTokenPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config-dialtone-earth", "test-live-control-token.txt"), nil
+}
+
+// loadTestLiveControlToken loads the separate dialtone-earth-test Worker token
+// from DIALTONE_TEST_LIVE_TOKEN, DIALTONE_TEST_LIVE_TOKEN_FILE, or the optional
+// default ~/.config-dialtone-earth/test-live-control-token.txt file if present.
+// Returns configured=false when no test token is configured (never falls back to
+// the production LIVE_CONTROL_TOKEN).
+func loadTestLiveControlToken() (token string, configured bool, err error) {
+	if envTok := strings.TrimSpace(os.Getenv("DIALTONE_TEST_LIVE_TOKEN")); envTok != "" {
+		return envTok, true, nil
+	}
+	if filePath := strings.TrimSpace(os.Getenv("DIALTONE_TEST_LIVE_TOKEN_FILE")); filePath != "" {
+		tok, err := loadLiveControlToken(filePath)
+		if err != nil {
+			return "", true, fmt.Errorf("load DIALTONE_TEST_LIVE_TOKEN_FILE: %w", err)
+		}
+		return tok, true, nil
+	}
+	if defPath, pathErr := defaultTestLiveTokenPath(); pathErr == nil && fileExists(defPath) {
+		tok, err := loadLiveControlToken(defPath)
+		if err != nil {
+			return "", true, fmt.Errorf("load default test live control token: %w", err)
+		}
+		return tok, true, nil
+	}
+	return "", false, nil
+}
+
 func loadLiveControlToken(tokenFile string) (string, error) {
 	if envTok := strings.TrimSpace(os.Getenv("DIALTONE_LIVE_TOKEN")); envTok != "" && tokenFile == "" {
 		return envTok, nil
@@ -595,6 +629,9 @@ func runProductionSmokeVerification(root string, stdout, stderr io.Writer) error
 	env := os.Environ()
 	if tok, err := loadLiveControlToken(""); err == nil && tok != "" {
 		env = append(env, "DIALTONE_LIVE_TOKEN="+tok)
+	}
+	if testTok, ok, err := loadTestLiveControlToken(); err == nil && ok && testTok != "" {
+		env = append(env, "DIALTONE_TEST_LIVE_TOKEN="+testTok)
 	}
 	cmd.Env = env
 	cmd.Stdout = stdout
