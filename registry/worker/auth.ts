@@ -38,6 +38,8 @@ export interface MagicLinkEnv {
   MAGIC_LINK_DELIVERY_MAP?: string;
   /** Optional sender address, e.g. "login@dialtone.earth" */
   MAGIC_LINK_FROM?: string;
+  /** Optional JSON map of node name -> base64 Ed25519 public key for agent login */
+  AGENT_LOGIN_KEYS?: string;
 }
 
 export interface MagicLinkDeps {
@@ -57,8 +59,13 @@ const MAGIC_TOKEN_TTL_SEC = 600; // 10 minutes
 const SESSION_TTL_SEC = 86_400; // 24 hours
 const RATE_LIMIT_WINDOW_SEC = 600;
 const RATE_LIMIT_MAX_SENDS = 5;
+const AGENT_LOGIN_MAX_SKEW_SEC = 60;
+const AGENT_NONCE_TTL_SEC = 180;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const AGENT_NODE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const AGENT_NONCE_RE = /^[a-zA-Z0-9._-]{8,128}$/;
+const SESSION_ID_RE = /^(?:[a-f0-9]{8,64}|agent-[a-zA-Z0-9._-]{1,64}(?:-[a-f0-9]{8,32})?)$/;
 
 interface MagicTokenPayload {
   typ: "magic";
@@ -186,11 +193,58 @@ export async function verifySessionCookie(
   }
 
   const sessionId =
-    typeof payload.sid === "string" && /^[a-f0-9]{8,64}$/.test(payload.sid)
+    typeof payload.sid === "string" && SESSION_ID_RE.test(payload.sid)
       ? payload.sid
       : `legacy-${payload.iat}`;
 
   return { valid: true, subject: payload.sub.toLowerCase(), sessionId };
+}
+
+export function parseAgentLoginKeys(
+  raw: string | undefined,
+): Record<string, string> {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return {};
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [node, pub] of Object.entries(parsed)) {
+      const cleanNode = node.trim();
+      if (!AGENT_NODE_RE.test(cleanNode) || typeof pub !== "string") continue;
+      const cleanPub = pub.trim();
+      if (!cleanPub) continue;
+      out[cleanNode] = cleanPub;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function issueSessionCookie(opts: {
+  subject: string;
+  host: string;
+  secret: string;
+  isSecure: boolean;
+  nowSec: number;
+  sessionId?: string;
+}): Promise<{ cookie: string; sessionId: string; exp: number }> {
+  const sessionId = opts.sessionId ?? randomHex(12);
+  const exp = opts.nowSec + SESSION_TTL_SEC;
+  const sessionPayload: SessionTokenPayload = {
+    typ: "session",
+    sub: opts.subject.toLowerCase(),
+    host: opts.host.toLowerCase(),
+    sid: sessionId,
+    iat: opts.nowSec,
+    exp,
+  };
+  const sessionToken = await signToken(sessionPayload, opts.secret, "session-v1");
+  const cookie = buildSessionCookie(sessionToken, SESSION_TTL_SEC, opts.isSecure);
+  return { cookie, sessionId, exp };
 }
 
 export async function handleAuthRoute(
@@ -304,16 +358,13 @@ export async function handleAuthRoute(
     }
 
     const secret = (env.SESSION_SIGNING_KEY ?? "").trim();
-    const sessionPayload: SessionTokenPayload = {
-      typ: "session",
-      sub: check.payload.sub,
+    const { cookie } = await issueSessionCookie({
+      subject: check.payload.sub,
       host,
-      sid: randomHex(12),
-      iat: nowSec,
-      exp: nowSec + SESSION_TTL_SEC,
-    };
-    const sessionToken = await signToken(sessionPayload, secret, "session-v1");
-    const cookie = buildSessionCookie(sessionToken, SESSION_TTL_SEC, isSecure);
+      secret,
+      isSecure,
+      nowSec,
+    });
 
     if (wantsJson) {
       const resp = jsonAuthResponse(
@@ -330,6 +381,39 @@ export async function handleAuthRoute(
     }
 
     return redirectResponse("/", securityHeaders, cookie);
+  }
+
+  if (pathname === "/api/auth/me") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return methodNotAllowed(securityHeaders);
+    }
+    const existing = await verifySessionCookie(request, env, host, nowSec);
+    if (!existing.valid || !existing.subject) {
+      return jsonAuthResponse(
+        { signed_in: false, subject: null, via: null },
+        200,
+        securityHeaders,
+      );
+    }
+    const via = existing.sessionId?.startsWith("agent-") ? "agent" : "session";
+    return jsonAuthResponse(
+      {
+        signed_in: true,
+        subject: existing.subject,
+        via,
+        host,
+        session_id: existing.sessionId,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (pathname === "/api/auth/agent-login") {
+    if (request.method !== "POST") {
+      return methodNotAllowed(securityHeaders);
+    }
+    return handleAgentLogin(request, host, env, securityHeaders, isSecure, nowSec);
   }
 
   if (pathname === "/auth/logout" || pathname === "/api/auth/logout") {
@@ -1197,6 +1281,168 @@ function decodeBase64Url(input: string): Uint8Array<ArrayBuffer> {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+function decodeBase64Bytes(input: string): Uint8Array<ArrayBuffer> | null {
+  const clean = input.trim();
+  if (!clean) return null;
+  try {
+    const normalized = clean.replace(/-/g, "+").replace(/_/g, "/");
+    const rem = normalized.length % 4;
+    if (rem === 1) return null;
+    const padded = rem === 0 ? normalized : normalized + "=".repeat(4 - rem);
+    const binary = atob(padded);
+    const buffer = new ArrayBuffer(binary.length);
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyEd25519Signature(
+  publicKeyB64: string,
+  message: string,
+  signatureB64: string,
+): Promise<boolean> {
+  const pubBytes = decodeBase64Bytes(publicKeyB64);
+  const sigBytes = decodeBase64Bytes(signatureB64);
+  if (!pubBytes || pubBytes.length !== 32 || !sigBytes || sigBytes.length !== 64) {
+    return false;
+  }
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      pubBytes,
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    );
+    return await crypto.subtle.verify(
+      "Ed25519",
+      key,
+      sigBytes,
+      new TextEncoder().encode(message),
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function handleAgentLogin(
+  request: Request,
+  host: string,
+  env: MagicLinkEnv,
+  securityHeaders: Record<string, string>,
+  isSecure: boolean,
+  nowSec: number,
+): Promise<Response> {
+  const agentKeys = parseAgentLoginKeys(env.AGENT_LOGIN_KEYS);
+  if (Object.keys(agentKeys).length === 0) {
+    return jsonAuthResponse({ error: "Not found" }, 404, securityHeaders);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await request.json();
+  } catch {
+    return jsonAuthResponse({ error: "Invalid request" }, 401, securityHeaders);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return jsonAuthResponse({ error: "Invalid request" }, 401, securityHeaders);
+  }
+  const body = parsed as Record<string, unknown>;
+  const node = typeof body.node === "string" ? body.node.trim() : "";
+  const bodyHost =
+    typeof body.host === "string" ? body.host.trim().toLowerCase() : "";
+  const ts =
+    typeof body.ts === "number" && Number.isInteger(body.ts) ? body.ts : NaN;
+  const nonce = typeof body.nonce === "string" ? body.nonce.trim() : "";
+  const sig = typeof body.sig === "string" ? body.sig.trim() : "";
+
+  if (
+    !AGENT_NODE_RE.test(node) ||
+    !bodyHost ||
+    bodyHost !== host ||
+    !Number.isFinite(ts) ||
+    Math.abs(nowSec - ts) > AGENT_LOGIN_MAX_SKEW_SEC ||
+    !AGENT_NONCE_RE.test(nonce) ||
+    !sig
+  ) {
+    return jsonAuthResponse({ error: "Unauthorized" }, 401, securityHeaders);
+  }
+
+  const publicKeyB64 = agentKeys[node] ?? agentKeys[node.toLowerCase()];
+  if (!publicKeyB64) {
+    return jsonAuthResponse({ error: "Unauthorized" }, 401, securityHeaders);
+  }
+
+  const canonical = `agent-login-v1|${bodyHost}|${node}|${ts}|${nonce}`;
+  const validSig = await verifyEd25519Signature(publicKeyB64, canonical, sig);
+  if (!validSig) {
+    return jsonAuthResponse({ error: "Unauthorized" }, 401, securityHeaders);
+  }
+
+  if (!env.DIALTONE_AUTH_TOKENS) {
+    return jsonAuthResponse(
+      { error: "Nonce store unavailable" },
+      503,
+      securityHeaders,
+    );
+  }
+  const nonceKey = `agent-nonce:${nonce}`;
+  const existingNonce = await env.DIALTONE_AUTH_TOKENS.get(nonceKey);
+  if (existingNonce) {
+    return jsonAuthResponse({ error: "Unauthorized" }, 401, securityHeaders);
+  }
+  await env.DIALTONE_AUTH_TOKENS.put(
+    nonceKey,
+    JSON.stringify({ node, host, ts }),
+    { expirationTtl: AGENT_NONCE_TTL_SEC },
+  );
+
+  const secret = (env.SESSION_SIGNING_KEY ?? "").trim();
+  const allowlist = parseAllowlistMap(env.MAGIC_LINK_ALLOWLIST);
+  const allowed = allowlist[host] ?? [];
+  const ownerEmail = allowed[0] ?? "";
+  if (secret.length < 16 || !ownerEmail) {
+    return jsonAuthResponse(
+      { error: "Host sign-in not configured" },
+      503,
+      securityHeaders,
+    );
+  }
+
+  const { cookie, sessionId, exp } = await issueSessionCookie({
+    subject: ownerEmail,
+    host,
+    secret,
+    isSecure,
+    nowSec,
+    sessionId: `agent-${node}-${randomHex(8)}`,
+  });
+
+  const resp = jsonAuthResponse(
+    {
+      ok: true,
+      signed_in: true,
+      authenticated: true,
+      host,
+      node,
+      subject: ownerEmail,
+      via: "agent",
+      session_id: sessionId,
+      exp,
+      expires_at: new Date(exp * 1000).toISOString(),
+    },
+    200,
+    securityHeaders,
+  );
+  resp.headers.append("Set-Cookie", cookie);
+  return resp;
 }
 
 function randomHex(byteLength: number): string {

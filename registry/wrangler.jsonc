@@ -4,6 +4,7 @@
   "main": "./worker/index.ts",
   "compatibility_date": "2026-11-12",
   "workers_dev": true,
+  "keep_vars": true,
   "kv_namespaces": [
     {
       "binding": "DIALTONE_AUTH_TOKENS",
@@ -21,6 +22,9 @@
       "name": "SEND_EMAIL"
     }
   ],
+  "vars": {
+    "AGENT_LOGIN_KEYS": ""
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
