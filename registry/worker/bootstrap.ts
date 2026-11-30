@@ -1,7 +1,8 @@
 import type { KvNamespaceBinding } from "./auth.ts";
 
 export interface BootstrapEnv {
-  DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
+  /** Dedicated KV namespace for mobile bootstrap state (peers, nonces, phone records). Never reuses DIALTONE_AUTH_TOKENS. */
+  BOOTSTRAP_KV?: KvNamespaceBinding;
 }
 
 async function kvGetJson<T>(kv: KvNamespaceBinding, key: string): Promise<T | null> {
@@ -105,8 +106,8 @@ export async function handleBootstrapRoute(
       return jsonResponse({ error: "method not allowed" }, 405, securityHeaders);
     }
     const channel = sanitizeChannel(url.searchParams.get("channel"));
-    const peers = env.DIALTONE_AUTH_TOKENS
-      ? await listPeers(env.DIALTONE_AUTH_TOKENS, channel)
+    const peers = env.BOOTSTRAP_KV
+      ? await listPeers(env.BOOTSTRAP_KV, channel)
       : [];
     return jsonResponse(
       {
@@ -114,6 +115,7 @@ export async function handleBootstrapRoute(
         service: "dialtone-earth-bootstrap",
         channel_id: channel,
         peer_count: peers.length,
+        storage_bound: Boolean(env.BOOTSTRAP_KV),
         stores_tasks: false,
         stores_mesh_key: false,
       },
@@ -123,7 +125,7 @@ export async function handleBootstrapRoute(
     );
   }
 
-  const kv = env.DIALTONE_AUTH_TOKENS;
+  const kv = env.BOOTSTRAP_KV;
   if (!kv) {
     return jsonResponse(
       { error: "bootstrap storage unavailable" },

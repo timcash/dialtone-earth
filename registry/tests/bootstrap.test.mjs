@@ -88,11 +88,32 @@ function makeSignedInviteToken(issuer, opts) {
   };
 }
 
+test("bootstrap uses dedicated BOOTSTRAP_KV and refuses to reuse DIALTONE_AUTH_TOKENS", async () => {
+  const authKv = makeInMemoryKv();
+  const env = {
+    DIALTONE_AUTH_TOKENS: authKv,
+  };
+  const healthResp = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/bootstrap/health"),
+    env,
+  );
+  assert.equal(healthResp.status, 200);
+  const health = await healthResp.json();
+  assert.equal(health.storage_bound, false);
+
+  const peersResp = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/bootstrap/peers?channel=default"),
+    env,
+  );
+  assert.equal(peersResp.status, 503);
+  assert.equal(authKv.store.size, 0);
+});
+
 test("bootstrap publishes signed peers, redeems single-use invite while rosie METAL_ORIGIN is offline, enforces expiry/replay/revoke, and stores zero tasks or mesh keys", async () => {
   const kv = makeInMemoryKv();
   const nowMs = Date.now();
   const env = {
-    DIALTONE_AUTH_TOKENS: kv,
+    BOOTSTRAP_KV: kv,
     // Deliberately make METAL_ORIGIN throw to prove bootstrap has zero dependency on rosie!
     METAL_ORIGIN: {
       async fetch() {
