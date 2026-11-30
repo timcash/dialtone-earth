@@ -5,6 +5,7 @@ import {
   type MagicLinkDeps,
   type MagicLinkEnv,
 } from "./auth.ts";
+import { handleEnrollRoute } from "./enroll.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { handleRegistryRoute, type RegistryEnv } from "./registry.ts";
 import { handleStagingRoute } from "./staging.ts";
@@ -123,6 +124,11 @@ export async function handleGatewayRequest(
       status: 200,
       headers,
     });
+  }
+
+  const enrollResponse = handleEnrollRoute(request, SECURITY_HEADERS);
+  if (enrollResponse) {
+    return enrollResponse;
   }
 
   if (
