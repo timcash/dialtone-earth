@@ -9,6 +9,10 @@
     {
       "binding": "DIALTONE_AUTH_TOKENS",
       "id": "d806e1d9d36347cc9e4523e62dd6c761"
+    },
+    {
+      "binding": "BOOTSTRAP_KV",
+      "id": "3ef98ed890a141eda9edabba7e246b19"
     }
   ],
   "r2_buckets": [
