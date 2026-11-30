@@ -230,10 +230,21 @@ function renderEnrollHtml(): string {
       <p id="enroll-meta" class="meta" hidden></p>
 
       <div class="actions">
-        <a id="open-in-tasks" class="btn primary" href="dialtonetasks://enroll">
+        <a
+          id="testflight-link"
+          class="btn primary"
+          href="${TESTFLIGHT_URL}"
+          rel="noopener noreferrer"
+        >
+          Install first (TestFlight)
+        </a>
+        <a id="open-in-tasks" class="btn secondary" href="dialtonetasks://enroll">
           Open in Tasks
         </a>
       </div>
+      <p class="code-hint">
+        New phone? Tap Install first to get Dialtone Tasks from TestFlight, then tap the Join link in your email again to sign in automatically.
+      </p>
 
       <section class="code-box" aria-labelledby="code-label">
         <span id="code-label" class="code-label">8-Character Fallback Code</span>
@@ -245,17 +256,6 @@ function renderEnrollHtml(): string {
           Copy 8-char code
         </button>
       </section>
-
-      <div class="actions">
-        <a
-          id="testflight-link"
-          class="btn secondary"
-          href="${TESTFLIGHT_URL}"
-          rel="noopener noreferrer"
-        >
-          Install Dialtone Tasks via TestFlight
-        </a>
-      </div>
 
       <p class="privacy">
         Your enrollment invite stays in the URL fragment in this browser and is never sent to dialtone.earth.
@@ -392,11 +392,14 @@ function renderEnrollScript(): string {
     if (metaEl) {
       var parts = [];
       if (payload) {
-        var devName = payload.device_name || payload.name || "";
+        var devName = payload.phone_name || payload.device_name || payload.name || "";
         if (typeof devName === "string" && devName.length > 0) {
           parts.push("Device: " + devName);
         }
-        var expLabel = formatExpiry(payload.expires_at);
+        var expRaw = payload.expires_at_ms
+          ? Math.floor(payload.expires_at_ms / 1000)
+          : payload.expires_at;
+        var expLabel = formatExpiry(expRaw);
         if (expLabel) {
           parts.push(expLabel);
         }
