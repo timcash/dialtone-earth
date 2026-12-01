@@ -390,6 +390,7 @@ for f in ` + vmOriginTokenPath + ` ` + vmTunnelTokenPath + `; do
   if [ -s "$f" ]; then echo "sha_$n=$(tr -d '\r\n' < "$f" | sha256sum | cut -c1-64)"; else echo "sha_$n="; fi
 done
 echo "openssl=$(command -v openssl)"
+echo "stray_tmp=$(ls -a "$HOME/.dialtone-earth" 2>/dev/null | grep -cE '^\.(xfer|verify|hdr|state|mesh)')"
 echo "public_ip=$(curl -s --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^ip=//p')"
 `
 }
@@ -451,7 +452,7 @@ func summarizeNode(node string, kv map[string]string, conns []tunnelConnector) t
 		st.Origin = fmt.Sprintf("%s/%s (unauth HTTP %s)", orDash(kv["origin_service"]), orDash(kv["origin_enabled"]), orDash(kv["origin_unauth_status"]))
 		st.Connector = fmt.Sprintf("%s/%s", orDash(kv["connector_service"]), orDash(kv["connector_enabled"]))
 	}
-	for _, k := range []string{"arch", "cloudflared", "earth_bin", "cloud_serve", "stack_script"} {
+	for _, k := range []string{"arch", "cloudflared", "earth_bin", "cloud_serve", "stack_script", "stray_tmp"} {
 		if v, ok := kv[k]; ok {
 			st.Facts[k] = v
 		}
@@ -525,7 +526,11 @@ func (rt *tunnelRuntime) status(ctx context.Context, nodes []string, asJSON bool
 			}
 			pool = "IN POOL: " + strings.Join(parts, "; ")
 		}
-		fmt.Fprintf(rt.stdout, "  %-8s os=%s ip=%s origin=%s connector=%s\n           %s\n", r.Node, r.OS, orDash(r.PublicIP), r.Origin, r.Connector, pool)
+		extra := ""
+		if v := r.Facts["stray_tmp"]; v != "" && v != "0" {
+			extra = " WARNING: " + v + " leftover temp secret file(s)"
+		}
+		fmt.Fprintf(rt.stdout, "  %-8s os=%s ip=%s origin=%s connector=%s%s\n           %s\n", r.Node, r.OS, orDash(r.PublicIP), r.Origin, r.Connector, extra, pool)
 	}
 	for _, c := range unknown {
 		fmt.Fprintf(rt.stdout, "  (unmatched) connector %s ips=%s colos=%s\n", c.ID, strings.Join(c.IPs, ","), strings.Join(c.Colos, ","))
@@ -956,7 +961,7 @@ func (rt *tunnelRuntime) off(ctx context.Context, node string, o tunnelOffOption
 			o.All = true
 		}
 		cmd = linuxOffCommand(o.All, o.Purge)
-		fmt.Fprintf(out, "  would: disable --now cloudflared-dialtone.service")
+		fmt.Fprintf(out, "  plan: disable --now cloudflared-dialtone.service")
 		if o.All {
 			fmt.Fprint(out, ", dialtone-earth-cloud.service")
 		}
