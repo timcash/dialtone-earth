@@ -236,6 +236,9 @@ trap 'rm -f "$TMP_BUNDLE"' EXIT
 curl -fsSL -H "Authorization: Bearer $TOKEN" "$ORIGIN/dialtone/code/bundle" -o "$TMP_BUNDLE"
 TARGET_DIR="\${DIALTONE_CLONE_DIR:-dialtone-earth}"
 git clone "$TMP_BUNDLE" "$TARGET_DIR"
+git -C "$TARGET_DIR" remote remove origin 2>/dev/null || true
+git -C "$TARGET_DIR" config dialtone.origin "$ORIGIN"
+git -C "$TARGET_DIR" config dialtone.repo "dialtone-earth"
 mkdir -p "$TARGET_DIR/.dialtone-earth"
 printf "%s\\n" "$TOKEN" > "$TARGET_DIR/.dialtone-earth/token"
 chmod 600 "$TARGET_DIR/.dialtone-earth/token"
@@ -276,6 +279,9 @@ Invoke-WebRequest "$Origin/dialtone/code/bundle" -Headers @{ Authorization = "Be
 $target = if ($env:DIALTONE_CLONE_DIR) { $env:DIALTONE_CLONE_DIR } else { "dialtone-earth" }
 git clone $tmp $target
 Remove-Item $tmp -Force
+git -C $target remote remove origin 2>$null
+git -C $target config dialtone.origin $Origin
+git -C $target config dialtone.repo "dialtone-earth"
 New-Item -ItemType Directory -Force -Path (Join-Path $target ".dialtone-earth") | Out-Null
 [IO.File]::WriteAllText((Join-Path $target ".dialtone-earth\\token"), "$token\`n")
 Write-Host "Ready in .\\$target — run: cd $target; .\\dialtone-earth.ps1 auth whoami"

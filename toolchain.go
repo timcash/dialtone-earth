@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -766,14 +769,145 @@ func loadCloudflareDeployEnv(root string) (apiToken, accountID string) {
 	return apiToken, accountID
 }
 
-// deployWorkerPureGo bundles registry/worker/index.ts with Go esbuild and uploads directly
-// to the Cloudflare Workers REST API (zero Wrangler, zero Node/pnpm).
+// uploadWorkerStaticAssetsPureGo implements Cloudflare's 3-step Workers Static Assets
+// Upload Session API in pure Go stdlib so `./dialtone-earth.sh deploy` uploads BOTH
+// registry/dist/* static assets and the Worker module with zero Wrangler / zero Node.
+func uploadWorkerStaticAssetsPureGo(client *http.Client, apiToken, accountID, scriptName, distDir string, stdout io.Writer) (string, int, error) {
+	type assetEntry struct {
+		Hash string `json:"hash"`
+		Size int64  `json:"size"`
+	}
+	manifest := map[string]assetEntry{}
+	hashToFile := map[string]string{}
+	if err := filepath.Walk(distDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(distDir, path)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(raw)
+		// Cloudflare Workers Assets manifest expects 32-hex-char (16-byte) SHA-256 prefix.
+		h := hex.EncodeToString(sum[:16])
+		webPath := "/" + filepath.ToSlash(rel)
+		manifest[webPath] = assetEntry{Hash: h, Size: int64(len(raw))}
+		hashToFile[h] = path
+		return nil
+	}); err != nil {
+		return "", 0, err
+	}
+	if len(manifest) == 0 {
+		return "", 0, nil
+	}
+
+	reqBody, err := json.Marshal(map[string]any{"manifest": manifest})
+	if err != nil {
+		return "", 0, err
+	}
+	sessURL := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/workers/scripts/%s/assets-upload-session", accountID, scriptName)
+	req, err := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	sessRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, fmt.Errorf("assets-upload-session HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(sessRaw)))
+	}
+	var sess struct {
+		Result struct {
+			JWT     string     `json:"jwt"`
+			Buckets [][]string `json:"buckets"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(sessRaw, &sess); err != nil {
+		return "", 0, err
+	}
+	jwt := sess.Result.JWT
+	uploaded := 0
+	for _, bucket := range sess.Result.Buckets {
+		var mpBuf bytes.Buffer
+		mw := multipart.NewWriter(&mpBuf)
+		for _, h := range bucket {
+			fpath, ok := hashToFile[h]
+			if !ok {
+				continue
+			}
+			raw, err := os.ReadFile(fpath)
+			if err != nil {
+				return "", uploaded, err
+			}
+			ct := mime.TypeByExtension(filepath.Ext(fpath))
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			hdr := make(textproto.MIMEHeader)
+			hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, h, h))
+			hdr.Set("Content-Type", ct)
+			part, err := mw.CreatePart(hdr)
+			if err != nil {
+				return "", uploaded, err
+			}
+			if _, err := part.Write([]byte(base64.StdEncoding.EncodeToString(raw))); err != nil {
+				return "", uploaded, err
+			}
+			uploaded++
+		}
+		if err := mw.Close(); err != nil {
+			return "", uploaded, err
+		}
+		upURL := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/workers/assets/upload?base64=true", accountID)
+		upReq, err := http.NewRequest(http.MethodPost, upURL, &mpBuf)
+		if err != nil {
+			return "", uploaded, err
+		}
+		upReq.Header.Set("Authorization", "Bearer "+jwt)
+		upReq.Header.Set("Content-Type", mw.FormDataContentType())
+		upResp, err := client.Do(upReq)
+		if err != nil {
+			return "", uploaded, err
+		}
+		upRaw, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
+		upResp.Body.Close()
+		if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
+			return "", uploaded, fmt.Errorf("assets upload HTTP %d: %s", upResp.StatusCode, strings.TrimSpace(string(upRaw)))
+		}
+		var upRes struct {
+			Result struct {
+				JWT string `json:"jwt"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(upRaw, &upRes); err == nil && upRes.Result.JWT != "" {
+			jwt = upRes.Result.JWT
+		}
+	}
+	fmt.Fprintf(stdout, "deploy: synced %d static assets (%d uploaded) via Cloudflare Assets API\n", len(manifest), uploaded)
+	return jwt, len(manifest), nil
+}
+
+// deployWorkerPureGo builds registry/dist + bundles registry/worker/index.ts with Go esbuild
+// and uploads BOTH static assets and the Worker directly to the Cloudflare Workers REST API
+// (zero GitHub, zero Wrangler, zero Node/pnpm).
 func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.Writer) error {
 	esbuildBin, err := ensureLocalTool(root, esbuildBinaryPath(root), stdout, stderr)
 	if err != nil {
 		return err
 	}
 	if err := typecheckTypeScript(root, stdout, stderr); err != nil {
+		return err
+	}
+	if err := buildRegistryFrontend(root, stdout, stderr); err != nil {
 		return err
 	}
 	outDir := filepath.Join(root, "deploy", "worker")
@@ -802,10 +936,11 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 	apiToken, accountID := loadCloudflareDeployEnv(root)
 	if dryRun {
 		_, sha := diagGitInfo(root)
-		fmt.Fprintf(stdout, "deploy --dry-run (pure-Go Cloudflare API deployer, zero Wrangler):\n")
+		fmt.Fprintf(stdout, "deploy --dry-run (pure-Go Cloudflare API deployer, zero GitHub, zero Wrangler):\n")
 		fmt.Fprintf(stdout, "  script:     %s\n", scriptName)
 		fmt.Fprintf(stdout, "  commit:     %s\n", sha)
 		fmt.Fprintf(stdout, "  bundle:     %s (%d bytes)\n", filepath.ToSlash(bundlePath), len(bundleBytes))
+		fmt.Fprintf(stdout, "  assets_dir: %s\n", filepath.ToSlash(filepath.Join(regDir, "dist")))
 		fmt.Fprintf(stdout, "  account_id: %s\n", map[bool]string{true: accountID, false: "(set CLOUDFLARE_ACCOUNT_ID or .dialtone-earth/cloudflare-token.env)"}[accountID != ""])
 		fmt.Fprintf(stdout, "  api_token:  %s\n", map[bool]string{true: "configured", false: "(set CLOUDFLARE_API_TOKEN or .dialtone-earth/cloudflare-token.env)"}[apiToken != ""])
 		return nil
@@ -814,14 +949,37 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 		return errors.New("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID required (in env or .dialtone-earth/cloudflare-token.env)")
 	}
 
+	client := &http.Client{Timeout: 60 * time.Second}
+	assetsJWT, _, err := uploadWorkerStaticAssetsPureGo(client, apiToken, accountID, scriptName, filepath.Join(regDir, "dist"), stdout)
+	if err != nil {
+		return fmt.Errorf("upload static assets: %w", err)
+	}
+
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	metaPart, err := mw.CreateFormField("metadata")
 	if err != nil {
 		return err
 	}
-	metaJSON := `{"main_module":"index.mjs","compatibility_date":"2026-11-12","keep_bindings":["secret_text","plain_text","kv_namespace","r2_bucket","send_email","vpc_service","assets"]}`
-	_, _ = metaPart.Write([]byte(metaJSON))
+	metaPayload := map[string]any{
+		"main_module":        "index.mjs",
+		"compatibility_date": "2026-11-12",
+		"keep_bindings":      []string{"secret_text", "plain_text", "kv_namespace", "r2_bucket", "send_email", "vpc_service", "assets"},
+	}
+	if assetsJWT != "" {
+		metaPayload["assets"] = map[string]any{
+			"jwt": assetsJWT,
+			"config": map[string]any{
+				"not_found_handling": "404-page",
+				"run_worker_first":   true,
+			},
+		}
+	}
+	metaJSON, err := json.Marshal(metaPayload)
+	if err != nil {
+		return err
+	}
+	_, _ = metaPart.Write(metaJSON)
 
 	h := make(textproto.MIMEHeader)
 	h.Set("Content-Disposition", `form-data; name="index.mjs"; filename="index.mjs"`)
@@ -844,7 +1002,6 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 	}
 	req.Header.Set("Authorization", "Bearer "+apiToken)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -854,6 +1011,6 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("Cloudflare Workers API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
 	}
-	fmt.Fprintf(stdout, "deploy: uploaded %s (%d bytes) directly to Cloudflare Workers API (zero Wrangler)\n", scriptName, len(bundleBytes))
+	fmt.Fprintf(stdout, "deploy: uploaded %s (%d bytes) + static assets directly to Cloudflare Workers API (zero Wrangler, zero GitHub)\n", scriptName, len(bundleBytes))
 	return nil
 }

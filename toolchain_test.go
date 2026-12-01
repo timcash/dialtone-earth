@@ -128,3 +128,22 @@ func TestToolchainPureGoTarballExtractionAndWrappers(t *testing.T) {
 		t.Fatalf("loadCloudflareDeployEnv = (%q, %q), want (cf_tok_123, acc_456)", tok, acc)
 	}
 }
+
+func TestZeroGitHubDevWorkflow(t *testing.T) {
+	if dirExists(".github") {
+		t.Errorf(".github directory must not exist; dialtone.earth CI/CD and dev workflow must be 100%% independent of GitHub")
+	}
+	for _, file := range []string{
+		"go.mod",
+		"dialtone-earth.sh",
+		"dialtone-earth.ps1",
+		"install.sh",
+		"install.ps1",
+		"registry/worker/platform.ts",
+	} {
+		text := strings.ToLower(readFileString(t, file))
+		if strings.Contains(text, "github.com") || strings.Contains(text, "githubusercontent") {
+			t.Errorf("%s must not reference github.com or githubusercontent", file)
+		}
+	}
+}

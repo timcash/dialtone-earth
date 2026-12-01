@@ -384,7 +384,34 @@ test("PKCE CLI auth, device revocation, and TEST/MAIN content-addressed lanes wi
   const afterRb = await handleGatewayRequest(new Request("https://dialtone.earth/"), env, deps);
   assert.match(await afterRb.text(), /rev-one/);
 
-  // 4. Global CLI device revocation from /dialtone/admin immediately invalidates token
+  // 4. Scoped PKCE CLI token can push & download /api/code/dialtone-earth directly (100% zero GitHub, zero static token)
+  const fakeBundle = new TextEncoder().encode("# v2 git bundle\n");
+  const codePushResp = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/dialtone-earth/push", {
+      method: "PUT",
+      headers: {
+        ...cliAuth,
+        "Content-Type": "application/octet-stream",
+        "X-Dialtone-Branch": "main",
+        "X-Dialtone-Sha": "1234567890abcdef1234567890abcdef12345678",
+        "X-Dialtone-Subject": "Zero-GitHub PKCE push test",
+      },
+      body: fakeBundle,
+    }),
+    env,
+    deps,
+  );
+  assert.equal(codePushResp.status, 200);
+  const bundleGetResp = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/dialtone-earth/bundle?branch=main", {
+      headers: cliAuth,
+    }),
+    env,
+    deps,
+  );
+  assert.equal(bundleGetResp.status, 200);
+
+  // 5. Global CLI device revocation from /dialtone/admin immediately invalidates token
   const revResp = await handleGatewayRequest(
     new Request(`https://dialtone.earth/api/admin/dialtone/devices?device_id=${encodeURIComponent(pollJson.device_id)}`, {
       method: "DELETE",

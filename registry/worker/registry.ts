@@ -1,5 +1,6 @@
 import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
 import { authorizeOwnerRequest, isPublicLiveHost } from "./live.ts";
+import { verifyCliBearerToken } from "./rbac.ts";
 
 export interface R2ObjectBodyLike {
   text?: () => Promise<string>;
@@ -439,11 +440,22 @@ export async function handleRegistryRoute(
   const requireOwnerAuth = async (needKv = true): Promise<Response | null> => {
     const auth = await authorizeOwnerRequest(request, env, host, nowSec);
     if (!auth.ok) {
-      return jsonResp(
-        { error: auth.error || "Owner authentication required" },
-        auth.status,
-        securityHeaders,
-      );
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid && (cli.isSuperuser || cli.role === "editor")) {
+        // Authorized via scoped PKCE CLI token (zero GitHub / zero shared static token required).
+      } else if (cli.valid) {
+        return jsonResp(
+          { error: "Forbidden: /dialtone/admin editor or admin role required" },
+          403,
+          securityHeaders,
+        );
+      } else {
+        return jsonResp(
+          { error: auth.error || "Owner authentication required" },
+          auth.status,
+          securityHeaders,
+        );
+      }
     }
     if (needKv && !kv) {
       return jsonResp(

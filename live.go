@@ -90,23 +90,41 @@ func loadLiveControlToken(tokenFile string) (string, error) {
 	if envTok := strings.TrimSpace(os.Getenv("DIALTONE_LIVE_TOKEN")); envTok != "" && tokenFile == "" {
 		return envTok, nil
 	}
+	if envTok := strings.TrimSpace(os.Getenv("DIALTONE_TOKEN")); envTok != "" && tokenFile == "" {
+		return envTok, nil
+	}
 	path := strings.TrimSpace(tokenFile)
-	if path == "" {
-		var err error
-		path, err = defaultLiveTokenPath()
+	if path != "" {
+		raw, err := os.ReadFile(path)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("missing token at %s: %w", path, err)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", fmt.Errorf("token file %s is empty", path)
+		}
+		return tok, nil
+	}
+	var candidates []string
+	if defPath, err := defaultLiveTokenPath(); err == nil {
+		candidates = append(candidates, defPath)
+	}
+	if root, err := projectRoot(); err == nil {
+		candidates = append(candidates, filepath.Join(root, ".dialtone-earth", "token"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".config-dialtone-earth", "token"))
+	}
+	for _, cand := range candidates {
+		raw, err := os.ReadFile(cand)
+		if err != nil {
+			continue
+		}
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			return tok, nil
 		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("missing live control token at %s (run `dialtone-earth live init-token` or set DIALTONE_LIVE_TOKEN): %w", path, err)
-	}
-	tok := strings.TrimSpace(string(raw))
-	if tok == "" {
-		return "", fmt.Errorf("live control token file %s is empty", path)
-	}
-	return tok, nil
+	return "", errors.New("missing dialtone.earth auth token (run `./dialtone-earth.sh auth login <email>` or set DIALTONE_TOKEN / DIALTONE_LIVE_TOKEN)")
 }
 
 func runLive(args []string, stdout, stderr io.Writer) error {

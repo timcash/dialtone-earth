@@ -506,11 +506,11 @@ func runCodeClone(args []string, stdout, stderr io.Writer) error {
 	if branch == "" {
 		branch = "main"
 	}
+	absTarget := targetDir
+	if !filepath.IsAbs(absTarget) {
+		absTarget = filepath.Join(wd, targetDir)
+	}
 	if shallow != "" {
-		absTarget := targetDir
-		if !filepath.IsAbs(absTarget) {
-			absTarget = filepath.Join(wd, targetDir)
-		}
 		if _, err := runGitOutput(wd, "init", "-b", branch, absTarget); err != nil {
 			return err
 		}
@@ -530,11 +530,21 @@ func runCodeClone(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	} else {
-		if _, err := runGitOutput(wd, "clone", bundlePath, targetDir); err != nil {
+		if _, err := runGitOutput(wd, "clone", bundlePath, absTarget); err != nil {
 			return err
 		}
+		// Never leave a temporary bundle file path (or any GitHub remote) as origin.
+		_, _ = runGitOutput(absTarget, "remote", "remove", "origin")
 	}
-	fmt.Fprintf(stdout, "code clone: cloned %s from Cloudflare R2 into %s\n", repo, targetDir)
+	_, _ = runGitOutput(absTarget, "config", "dialtone.origin", strings.TrimRight(*baseURL, "/"))
+	_, _ = runGitOutput(absTarget, "config", "dialtone.repo", repo)
+	if token != "" {
+		tokDir := filepath.Join(absTarget, ".dialtone-earth")
+		if os.MkdirAll(tokDir, 0o700) == nil {
+			_ = os.WriteFile(filepath.Join(tokDir, "token"), []byte(token+"\n"), 0o600)
+		}
+	}
+	fmt.Fprintf(stdout, "code clone: cloned %s from %s (Cloudflare R2, zero GitHub) into %s\n", repo, strings.TrimRight(*baseURL, "/"), targetDir)
 	return nil
 }
 

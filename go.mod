@@ -1,3 +1,3 @@
-module github.com/timcash/dialtone-earth
+module dialtone.earth
 
 go 1.24

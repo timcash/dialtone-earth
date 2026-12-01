@@ -1,4 +1,4 @@
-module github.com/timcash/dialtone-earth/tools/screenshots
+module dialtone.earth/tools/screenshots
 
 go 1.25
 

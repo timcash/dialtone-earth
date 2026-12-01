@@ -410,7 +410,7 @@ func TestDashboardReadsGeneratedState(t *testing.T) {
 
 func TestRootCLIIsStdlibSelfContained(t *testing.T) {
 	goModText := readFileString(t, "go.mod")
-	modulePath := "github.com/timcash/dialtone-earth"
+	modulePath := "dialtone.earth"
 	if !strings.Contains(goModText, "module "+modulePath) {
 		t.Fatalf("unexpected module declaration:\n%s", goModText)
 	}
