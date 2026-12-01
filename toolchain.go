@@ -223,8 +223,9 @@ func extractTgzPackageDir(client *http.Client, tarballURL, destDir string) error
 			continue
 		}
 		clean := strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./")
-		rel := strings.TrimPrefix(clean, "package/")
-		if rel == "" || strings.Contains(rel, "..") {
+		// Strip the single top-level directory segment (usually "package/", or e.g. "three/" for @types/three).
+		_, rel, ok := strings.Cut(clean, "/")
+		if !ok || rel == "" || strings.Contains(rel, "..") {
 			continue
 		}
 		target := filepath.Join(destDir, filepath.FromSlash(rel))
