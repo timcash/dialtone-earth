@@ -705,6 +705,7 @@ func (s *cloudOriginServer) executeOneCloudDiag(ctx context.Context, stdout, std
 		DaemonAPIURL: s.cfg.MeshOrigin,
 		Nodes:        s.cfg.Nodes,
 		CloudOnly:    true,
+		OwnerToken:   s.cfg.LiveToken,
 	})
 	report, err := ExecuteDiagDAG(ctx, specs, DiagRunMeta{
 		Source:     "cloud-vm",
@@ -863,8 +864,24 @@ func (s *cloudOriginServer) renderCloudDashboardHTML(w http.ResponseWriter, r *h
 		if t.TestID != "" {
 			logCell = `<a class="link" href="/logs/?test-id=` + html.EscapeString(t.TestID) + `">log</a>`
 		}
-		rows.WriteString(fmt.Sprintf(`<tr><td><span class="badge st-%s">%s</span></td><td><code>%s</code></td><td>%s</td><td>%ss</td><td>%s</td></tr>`,
+		lastEl := t.LastElapsed
+		if lastEl == "" {
+			lastEl = t.Elapsed
+		}
+		if lastEl == "" {
+			lastEl = "0.500"
+		}
+		fillWidth := "0%"
+		if t.Status == "pass" || t.Status == "fail" {
+			fillWidth = "100%"
+		}
+		rows.WriteString(fmt.Sprintf(`<tr class="test-row st-row-%s" data-test-id="%s" data-check-id="%s" data-last-elapsed="%s"><td><span class="badge st-%s">%s</span></td><td class="prog-cell"><div class="prog-track"><div class="prog-fill" style="width:%s"></div></div><div class="prog-label"><code>%s</code> <span class="muted">%s</span></div></td><td class="num">%ss</td><td>%s</td></tr>`,
+			html.EscapeString(t.Status),
+			html.EscapeString(t.TestID),
+			html.EscapeString(t.Name),
+			html.EscapeString(lastEl),
 			html.EscapeString(t.Status), html.EscapeString(strings.ToUpper(t.Status)),
+			fillWidth,
 			html.EscapeString(t.Name), html.EscapeString(t.Title), html.EscapeString(t.Elapsed), logCell))
 	}
 
@@ -872,23 +889,36 @@ func (s *cloudOriginServer) renderCloudDashboardHTML(w http.ResponseWriter, r *h
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cloud Test Dashboard | test.dialtone.earth</title>
 <style>
-body{margin:0;background:#0c0c0c;color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid #2c2c2c;background:#080808}
-nav{display:flex;flex-wrap:wrap;gap:14px} main{max-width:1360px;margin:0 auto;padding:18px 20px;display:flex;flex-direction:column;gap:16px}
-.card{background:#131313;border:1px solid #2c2c2c;padding:14px 16px}
+:root{--bg:#0c0c0c;--panel:#131313;--fg:#fff;--muted:#9a9a9a;--line:#2c2c2c;--ok:#2fd065;--err:#ef4136;--warn:#f1c84b;--pending:#5bc0eb}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:#080808}
+nav{display:flex;flex-wrap:wrap;gap:14px} main{max-width:1440px;margin:0 auto;padding:18px 20px 40px;display:flex;flex-direction:column;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);padding:14px 16px}
 .bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
-button{background:#1e1e1e;color:#fff;border:1px solid #fff;padding:7px 14px;font:inherit;cursor:pointer}
-button:hover{background:#fff;color:#000}
-.link{color:#fff;text-decoration:underline} .muted{color:#9a9a9a}
-.badge{display:inline-block;padding:2px 6px;font-size:11px;font-weight:700;border:1px solid #2c2c2c}
-.st-pass{color:#2fd065;border-color:#2fd065} .st-fail{color:#ef4136;border-color:#ef4136} .st-skip{color:#f1c84b;border-color:#f1c84b} .st-pending,.st-running{color:#5bc0eb;border-color:#5bc0eb}
-table{width:100%%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #2c2c2c}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+button{background:#1c1c1c;color:#fff;border:1px solid #fff;padding:7px 14px;font:inherit;cursor:pointer}
+button:hover:not(:disabled){background:#fff;color:#000} button:disabled{opacity:0.5;cursor:default}
+button.secondary{border-color:#555;color:#ddd}
+.link{color:#fff;text-decoration:underline} .muted{color:var(--muted)}
+.badge{display:inline-block;padding:2px 6px;font-size:11px;font-weight:700;border:1px solid var(--line)}
+.st-pass{color:var(--ok);border-color:var(--ok)} .st-fail{color:var(--err);border-color:var(--err)} .st-skip{color:var(--warn);border-color:var(--warn)} .st-pending,.st-running{color:var(--pending);border-color:var(--pending)}
+table{width:100%%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr.test-row{cursor:pointer} tr.test-row:hover{background:rgba(255,255,255,0.05)}
+.prog-cell{position:relative;min-width:300px}
+.prog-track{position:absolute;inset:2px 4px;background:rgba(255,255,255,0.03);overflow:hidden;pointer-events:none}
+.prog-fill{height:100%%;background:rgba(255,255,255,0.10);transition:width 0.25s linear}
+.st-row-fail .prog-fill,.is-overtime .prog-fill{background:rgba(239,65,54,0.32)}
+.st-row-pass .prog-fill{background:rgba(47,208,101,0.14)}
+.prog-label{position:relative;z-index:1} .num{white-space:nowrap;font-variant-numeric:tabular-nums}
+#log-drawer{display:none} #log-drawer.open{display:block}
+pre{background:#090909;border:1px solid var(--line);padding:12px;overflow:auto;white-space:pre-wrap;max-height:360px}
 </style></head><body>
 <header>
   <div><strong>TEST.DIALTONE.EARTH // CLOUD VM RUNNER</strong> <span class="muted">(node=%s owner=%s)</span></div>
   <nav>
     <a class="link" href="/">Dashboard</a>
-    <a class="link" href="/diagnostics">Diagnostics</a>
+    <a class="link" href="/diagnostics">Diagnostics DAG</a>
     <a class="link" href="/logs">Logs</a>
     <a class="link" href="/code">Code</a>
     <a class="link" href="/screenshots/">Screenshots</a>
@@ -898,30 +928,76 @@ table{width:100%%;border-collapse:collapse;font-size:12px} th,td{text-align:left
 <main>
   <section class="card bar">
     <div>
-      <div><strong>STATUS:</strong> %s</div>
+      <div id="status-line"><strong>STATUS:</strong> %s</div>
       <div class="muted">Cloud fleet: %s (quorum >= 1 online Google VM; zero workstation dependency)</div>
     </div>
-    <div><button id="run-btn" type="button">Run Cloud Tests</button></div>
+    <div class="actions">
+      <button id="run-btn" type="button">Run End-to-End Tests</button>
+      <button id="edge-btn" class="secondary" type="button">Run Edge Checks</button>
+    </div>
+  </section>
+  <section id="log-drawer" class="card">
+    <div class="bar"><strong id="log-title">LOG</strong><button id="close-log" class="secondary" type="button">Close</button></div>
+    <pre id="log-body">Click any check row to inspect its structured log.</pre>
   </section>
   <section class="card">
-    <table><thead><tr><th>STATUS</th><th>CHECK</th><th>TITLE</th><th>TIME</th><th>LOG</th></tr></thead><tbody>%s</tbody></table>
+    <table><thead><tr><th>STATUS</th><th>CHECK</th><th>TIME</th><th>LOG</th></tr></thead><tbody>%s</tbody></table>
   </section>
 </main>
 <script>
-const btn = document.getElementById('run-btn');
-if (btn) {
-  btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    btn.textContent = 'Running...';
-    try {
-      await fetch('/api/tests/run', { method: 'POST' });
-      setTimeout(() => location.reload(), 2000);
-    } catch {
-      btn.disabled = false;
-      btn.textContent = 'Run Cloud Tests';
-    }
+(() => {
+  const runBtn = document.getElementById('run-btn');
+  const edgeBtn = document.getElementById('edge-btn');
+  const statusLine = document.getElementById('status-line');
+  const drawer = document.getElementById('log-drawer');
+  const logTitle = document.getElementById('log-title');
+  const logBody = document.getElementById('log-body');
+  document.getElementById('close-log')?.addEventListener('click', () => drawer.classList.remove('open'));
+  document.querySelectorAll('tr.test-row').forEach((tr) => {
+    tr.addEventListener('click', async (ev) => {
+      if (ev.target && ev.target.closest('a')) return;
+      const tid = tr.getAttribute('data-test-id');
+      if (!tid) return;
+      drawer.classList.add('open');
+      logTitle.textContent = 'LOG // ' + (tr.getAttribute('data-check-id') || tid);
+      logBody.textContent = 'Loading...';
+      try {
+        const r = await fetch('/api/test-runs/' + encodeURIComponent(tid), { cache: 'no-store' });
+        const d = await r.json();
+        logBody.textContent = (d && d.run && d.run.log) ? d.run.log : JSON.stringify(d, null, 2);
+      } catch (e) { logBody.textContent = String(e); }
+    });
   });
-}
+  let tick = null;
+  const startProgress = () => {
+    const t0 = Date.now();
+    clearInterval(tick);
+    tick = setInterval(() => {
+      const s = (Date.now() - t0) / 1000;
+      document.querySelectorAll('tr.test-row').forEach((tr) => {
+        const last = parseFloat(tr.getAttribute('data-last-elapsed') || '0.5') || 0.5;
+        const fill = tr.querySelector('.prog-fill');
+        if (fill) fill.style.width = Math.min(100, Math.round((s / Math.max(0.05, last)) * 100)) + '%%';
+        if (s > last) tr.classList.add('is-overtime');
+      });
+    }, 200);
+  };
+  const trigger = async (url, label) => {
+    runBtn.disabled = true; edgeBtn.disabled = true;
+    statusLine.innerHTML = '<strong>STATUS:</strong> Running ' + label + '...';
+    startProgress();
+    try {
+      const r = await fetch(url, { method: 'POST' });
+      setTimeout(() => location.reload(), r.status === 202 ? 3500 : 500);
+    } catch (e) {
+      clearInterval(tick);
+      statusLine.innerHTML = '<strong>STATUS:</strong> Error: ' + String(e);
+      runBtn.disabled = false; edgeBtn.disabled = false;
+    }
+  };
+  runBtn?.addEventListener('click', () => trigger('/api/tests/run', 'Cloud VM End-to-End Suite'));
+  edgeBtn?.addEventListener('click', () => trigger('/api/tests/run?target=edge', 'Cloudflare Edge Checks'));
+})();
 </script>
 </body></html>`,
 		html.EscapeString(s.runnerNode),

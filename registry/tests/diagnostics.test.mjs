@@ -316,21 +316,48 @@ test("scheduled HTTP-only diagnostics cron runs read-only GET checks and persist
 
   const edgeHome = await handleGatewayRequest(new Request("https://test.dialtone.earth/", { headers: ownerAuth }), env, unreachableDeps);
   assert.equal(edgeHome.status, 200);
-  assert.match(await edgeHome.text(), /TEST\.DIALTONE\.EARTH \/ DIAGNOSTICS/);
+  const edgeHomeHtml = await edgeHome.text();
+  assert.match(edgeHomeHtml, /TEST\.DIALTONE\.EARTH \/\/ CLOUD E2E/);
+  assert.match(edgeHomeHtml, /Run End-to-End Tests/);
+  assert.match(edgeHomeHtml, /prog-track/);
 
   const edgeTests = await handleGatewayRequest(new Request("https://test.dialtone.earth/api/tests", { headers: ownerAuth }), env, unreachableDeps);
   assert.equal(edgeTests.status, 200);
   const edgeTestsJson = await edgeTests.json();
   assert.equal(edgeTestsJson.mode, "cloudflare-edge-fallback");
-  assert.ok(edgeTestsJson.tests.length >= 10);
+  assert.ok(edgeTestsJson.tests.length >= 13);
 
   const edgeLogs = await handleGatewayRequest(new Request("https://test.dialtone.earth/logs", { headers: ownerAuth }), env, unreachableDeps);
   assert.equal(edgeLogs.status, 200);
   assert.match(await edgeLogs.text(), /Edge Diagnostic Logs/);
 
-  // Verify multi-GCP-VM origin failover: vm-us down (502) -> vm-eu serves 200 seamlessly.
+  // Verify POST /api/tests/run executes end-to-end directly on Cloudflare Edge when no workstation/VM origin responds!
+  const edgeRunResp = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/api/tests/run?target=edge", {
+      method: "POST",
+      headers: ownerAuth,
+    }),
+    env,
+    {
+      nowSec: () => 1_795_600_055,
+      fetchImpl: fakeFetch,
+      verifyJwt: async () => ({ valid: false, reason: "invalid" }),
+    },
+  );
+  assert.equal(edgeRunResp.status, 200);
+  const edgeRunJson = await edgeRunResp.json();
+  assert.equal(edgeRunJson.ok, true);
+  assert.equal(edgeRunJson.mode, "cloudflare-edge");
+  assert.ok(edgeRunJson.summary.passed >= 13, `expected >= 13 passing cloud-edge E2E checks, got ${JSON.stringify(edgeRunJson.summary)}`);
+
+  // Verify STAGING_ORIGIN (legion VPC tunnel) dead -> automatic failover to direct HTTPS GCP VM origin!
   const multiVmEnv = {
     ...env,
+    STAGING_ORIGIN: {
+      fetch: async () => {
+        throw new Error("legion vpc tunnel offline");
+      },
+    },
     MESH_ORIGINS_MAP: JSON.stringify({
       "test.dialtone.earth": [
         "https://vm-us-origin.dialtone.earth",

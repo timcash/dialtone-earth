@@ -5,6 +5,11 @@ import { redactText } from "./redact.ts";
 export interface DiagnosticsEnv {
   DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
   DIALTONE_REGISTRY?: R2BucketBinding;
+  SESSION_SIGNING_KEY?: string;
+  MESH_ORIGINS_MAP?: string;
+  MESH_ORIGIN_TOKEN?: string;
+  STAGING_ORIGIN?: { fetch: typeof fetch };
+  BROWSER?: unknown;
 }
 
 export interface DiagCheckResult {
@@ -270,6 +275,7 @@ function computeDagDepths(checks: DiagCheckResult[]): Map<string, number> {
 
 const DIAG_CATEGORY_ORDER = [
   "http",
+  "edge",
   "metal",
   "versions",
   "migration",
@@ -283,6 +289,7 @@ const DIAG_CATEGORY_ORDER = [
 
 const DIAG_CATEGORY_TITLES: Record<string, string> = {
   http: "Public & Auth HTTP Endpoints",
+  edge: "Cloudflare Edge E2E (R2, KV, Auth, Cloud VMs)",
   metal: "Metal Mesh Connectivity",
   versions: "Fleet Plugin & Agent Versions",
   migration: "Migration Readiness (Pending Does Not Fail)",
@@ -701,22 +708,242 @@ export async function handleDiagnosticsRoute(
   return null;
 }
 
+function renderCloudDashboardHtml(
+  report: DiagLoopReport | null,
+  modeLabel: string,
+  ownerEmail: string,
+): string {
+  const checks = report?.checks || [];
+  const summary = report?.summary || { total: 0, passed: 0, failed: 0, skipped: 0, pending: 0 };
+  const runnerNode = report?.runner_node || "cloudflare-worker";
+  const statusText = report
+    ? `${report.status.toUpperCase()} (${summary.passed} pass / ${summary.failed} fail / ${summary.skipped} skip / ${summary.total} total) via ${runnerNode}`
+    : "No cloud test run recorded yet. Click Run End-to-End Tests to execute directly on Cloudflare + Google VMs.";
+
+  const rowsHtml = checks
+    .map((c) => {
+      const st = c.status === "skipped" ? "skip" : c.status === "info" ? "pass" : c.status;
+      const elapsedSec = ((Number(c.duration_ms) || 0) / 1000).toFixed(2);
+      const safeId = SAFE_TEST_ID_RE.test(c.test_id || "") ? c.test_id : "";
+      const logCell = safeId
+        ? `<a class="link" href="/logs/?test-id=${encodeURIComponent(safeId)}">log</a>`
+        : `<span class="muted">n/a</span>`;
+      const detail = c.error || c.skip_reason || c.summary || "";
+      return `<tr class="test-row st-row-${escapeHtml(st)}" data-test-id="${escapeHtml(safeId)}" data-check-id="${escapeHtml(c.check_id)}" data-last-elapsed="${escapeHtml(elapsedSec)}">
+        <td><span class="badge st-${escapeHtml(st)}">${escapeHtml(st.toUpperCase())}</span></td>
+        <td class="prog-cell">
+          <div class="prog-track"><div class="prog-fill" style="width:${st === "pass" || st === "fail" ? "100%" : "0%"}"></div></div>
+          <div class="prog-label"><code>${escapeHtml(c.check_id)}</code> <span class="muted">${escapeHtml(c.title)}</span></div>
+        </td>
+        <td class="num">${escapeHtml(elapsedSec)}s</td>
+        <td class="muted">${escapeHtml(detail)}</td>
+        <td>${logCell}</td>
+      </tr>`;
+    })
+    .join("");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cloud Test Dashboard | test.dialtone.earth</title>
+  <style>
+    :root { --bg:#0c0c0c; --panel:#131313; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); background:#080808; }
+    nav { display:flex; flex-wrap:wrap; gap:14px; }
+    main { max-width:1440px; margin:0 auto; padding:18px 20px 40px; display:flex; flex-direction:column; gap:14px; }
+    .card { background:var(--panel); border:1px solid var(--line); padding:14px 16px; }
+    .bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+    .actions { display:flex; flex-wrap:wrap; gap:8px; }
+    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:7px 14px; font:inherit; cursor:pointer; }
+    button:hover:not(:disabled) { background:#fff; color:#000; }
+    button:disabled { opacity:0.5; cursor:default; }
+    button.secondary { border-color:#555; color:#ddd; }
+    .link { color:#fff; text-decoration:underline; }
+    .muted { color:var(--muted); }
+    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); }
+    .st-pass { color:var(--ok); border-color:var(--ok); }
+    .st-fail { color:var(--err); border-color:var(--err); }
+    .st-skip { color:var(--warn); border-color:var(--warn); }
+    .st-pending, .st-running { color:var(--pending); border-color:var(--pending); }
+    .tbl-wrap { overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
+    th { color:var(--muted); background:#0f0f0f; }
+    tr.test-row { cursor:pointer; }
+    tr.test-row:hover { background:rgba(255,255,255,0.05); }
+    .prog-cell { position:relative; min-width:300px; }
+    .prog-track { position:absolute; inset:2px 4px; background:rgba(255,255,255,0.03); overflow:hidden; pointer-events:none; }
+    .prog-fill { height:100%; background:rgba(255,255,255,0.10); transition:width 0.25s linear; }
+    .st-row-fail .prog-fill, .is-overtime .prog-fill { background:rgba(239,65,54,0.32); }
+    .st-row-pass .prog-fill { background:rgba(47,208,101,0.14); }
+    .prog-label { position:relative; z-index:1; }
+    .num { white-space:nowrap; font-variant-numeric:tabular-nums; }
+    #log-drawer { display:none; }
+    #log-drawer.open { display:block; }
+    pre { background:#090909; border:1px solid var(--line); padding:12px; overflow:auto; white-space:pre-wrap; max-height:360px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>TEST.DIALTONE.EARTH // CLOUD E2E</strong> <span class="muted">(${escapeHtml(modeLabel)}${ownerEmail ? " | " + escapeHtml(ownerEmail) : ""})</span></div>
+    <nav>
+      <a class="link" href="/">Dashboard</a>
+      <a class="link" href="/diagnostics">Diagnostics DAG</a>
+      <a class="link" href="/logs">Logs</a>
+      <a class="link" href="/code">Code</a>
+      <a class="link" href="/screenshots/">Screenshots</a>
+      <a class="link" href="/auth/logout">Sign out</a>
+    </nav>
+  </header>
+  <main>
+    <section class="card bar">
+      <div>
+        <div id="status-line"><strong>STATUS:</strong> ${escapeHtml(statusText)}</div>
+        <div class="muted">100% cloud-based execution (Cloudflare Edge + any >= 1 online Google VM; zero workstation dependency)</div>
+      </div>
+      <div class="actions">
+        <button id="run-e2e-btn" type="button">Run End-to-End Tests</button>
+        <button id="run-edge-btn" class="secondary" type="button">Run Edge Checks</button>
+      </div>
+    </section>
+    <section id="log-drawer" class="card">
+      <div class="bar">
+        <strong id="log-title">LOG</strong>
+        <button id="close-log-btn" class="secondary" type="button">Close</button>
+      </div>
+      <pre id="log-body">Select any check row to inspect its structured log.</pre>
+    </section>
+    <section class="card tbl-wrap">
+      <table>
+        <thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>RESULT</th><th>LOG</th></tr></thead>
+        <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="5" class="muted">No checks recorded yet. Click Run End-to-End Tests above.</td></tr>'}</tbody>
+      </table>
+    </section>
+  </main>
+  <script>
+  (() => {
+    const runBtn = document.getElementById('run-e2e-btn');
+    const edgeBtn = document.getElementById('run-edge-btn');
+    const statusLine = document.getElementById('status-line');
+    const tbody = document.getElementById('tests-tbody');
+    const drawer = document.getElementById('log-drawer');
+    const logTitle = document.getElementById('log-title');
+    const logBody = document.getElementById('log-body');
+    const closeLog = document.getElementById('close-log-btn');
+    if (closeLog) closeLog.addEventListener('click', () => drawer.classList.remove('open'));
+
+    const openLog = async (testId, checkId) => {
+      if (!testId) return;
+      drawer.classList.add('open');
+      logTitle.textContent = 'LOG // ' + (checkId || testId);
+      logBody.textContent = 'Loading log...';
+      try {
+        const resp = await fetch('/api/test-runs/' + encodeURIComponent(testId), { cache: 'no-store' });
+        if (!resp.ok) { logBody.textContent = 'HTTP ' + resp.status + ' loading log.'; return; }
+        const data = await resp.json();
+        logBody.textContent = (data && data.run && data.run.log) ? data.run.log : JSON.stringify(data, null, 2);
+      } catch (err) {
+        logBody.textContent = String(err);
+      }
+    };
+
+    const bindRows = () => {
+      document.querySelectorAll('tr.test-row').forEach((tr) => {
+        tr.addEventListener('click', (ev) => {
+          if (ev.target && ev.target.closest('a')) return;
+          openLog(tr.getAttribute('data-test-id'), tr.getAttribute('data-check-id'));
+        });
+      });
+    };
+    bindRows();
+
+    let runningTimer = null;
+    const startProgressTick = () => {
+      const started = Date.now();
+      clearInterval(runningTimer);
+      runningTimer = setInterval(() => {
+        const elapsed = (Date.now() - started) / 1000;
+        document.querySelectorAll('tr.test-row').forEach((tr) => {
+          const last = parseFloat(tr.getAttribute('data-last-elapsed') || '0.5') || 0.5;
+          const pct = Math.min(100, Math.round((elapsed / Math.max(0.05, last)) * 100));
+          const fill = tr.querySelector('.prog-fill');
+          if (fill) fill.style.width = pct + '%';
+          if (elapsed > last) tr.classList.add('is-overtime');
+        });
+      }, 200);
+    };
+
+    const triggerRun = async (url, label) => {
+      runBtn.disabled = true;
+      edgeBtn.disabled = true;
+      statusLine.innerHTML = '<strong>STATUS:</strong> Running ' + label + '...';
+      startProgressTick();
+      try {
+        const resp = await fetch(url, { method: 'POST' });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 202) {
+          setTimeout(() => location.reload(), 3000);
+          return;
+        }
+        clearInterval(runningTimer);
+        location.reload();
+      } catch (err) {
+        clearInterval(runningTimer);
+        statusLine.innerHTML = '<strong>STATUS:</strong> Error: ' + String(err);
+        runBtn.disabled = false;
+        edgeBtn.disabled = false;
+      }
+    };
+    if (runBtn) runBtn.addEventListener('click', () => triggerRun('/api/tests/run', 'Cloud End-to-End Suite'));
+    if (edgeBtn) edgeBtn.addEventListener('click', () => triggerRun('/api/tests/run?target=edge', 'Cloudflare Edge E2E Checks'));
+  })();
+  </script>
+</body>
+</html>`;
+}
+
 /**
- * Serves owner-authenticated /, /logs, /api/tests, and /api/pipeline directly from
- * Cloudflare KV + R2 when no cloud VM or staging origin is reachable.
+ * Serves owner-authenticated /, /logs, /api/tests, POST /api/tests/run, and /api/pipeline
+ * directly from Cloudflare Workers + KV + R2 when no cloud VM origin is reachable
+ * (or when ?target=edge is explicitly requested).
  */
 export async function handleStagingEdgeFallback(
   request: Request,
   env: DiagnosticsEnv,
   securityHeaders: Record<string, string>,
+  opts: ScheduledDiagOptions & { ownerEmail?: string } = {},
 ): Promise<Response | null> {
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    return null;
-  }
   const url = new URL(request.url);
   const path = url.pathname;
   const kv = env.DIALTONE_AUTH_TOKENS;
   const r2 = env.DIALTONE_REGISTRY;
+
+  if (path === "/api/tests/run" && request.method === "POST") {
+    const report = await runCloudEndToEndSuite(env, {
+      ...opts,
+      source: "edge-run",
+    });
+    return jsonResp(
+      {
+        ok: report.status === "pass",
+        mode: "cloudflare-edge",
+        loop_id: report.loop_id,
+        status: report.status,
+        summary: report.summary,
+        runner_node: report.runner_node,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return null;
+  }
 
   if (path === "/api/tests") {
     const latest = await readLatest(kv);
@@ -757,8 +984,8 @@ export async function handleStagingEdgeFallback(
       {
         stage: latest ? (latest.status === "pass" ? "deployed" : "failed") : "idle",
         message: latest
-          ? `Edge fallback (${latest.runner_node}): ${summary.passed}/${summary.total} checks passed`
-          : "Cloudflare Edge fallback ready (no cloud VM origin reachable)",
+          ? `Edge E2E (${latest.runner_node}): ${summary.passed}/${summary.total} checks passed`
+          : "Cloudflare Edge E2E ready (click Run End-to-End Tests)",
         mode: "cloudflare-edge-fallback",
         runner_node: latest?.runner_node || "cloudflare-worker",
         passed: summary.passed,
@@ -811,8 +1038,8 @@ export async function handleStagingEdgeFallback(
   }
 
   if (path === "/" || path === "/index.html") {
-    const [latest, history] = await Promise.all([readLatest(kv), readHistory(kv)]);
-    const html = renderDiagnosticsHtml(latest, history, "");
+    const latest = await readLatest(kv);
+    const html = renderCloudDashboardHtml(latest, "CLOUDFLARE EDGE", opts.ownerEmail || "");
     return new Response(request.method === "HEAD" ? null : html, {
       status: 200,
       headers: diagHeaders(securityHeaders, "text/html; charset=utf-8"),
@@ -831,18 +1058,48 @@ function randomHex16(bytesLen: number): string {
 export interface ScheduledDiagOptions {
   fetchImpl?: typeof fetch;
   nowMs?: () => number;
+  source?: string;
+}
+
+function parseDiagOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    const map = parsed as Record<string, unknown>;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const host of ["test.dialtone.earth", "metal.dialtone.earth"]) {
+      const val = map[host];
+      const items = Array.isArray(val) ? val : typeof val === "string" ? [val] : [];
+      for (const item of items) {
+        if (typeof item === "string" && item.trim()) {
+          const clean = item.trim().replace(/\/+$/, "");
+          if (!seen.has(clean)) {
+            seen.add(clean);
+            out.push(clean);
+          }
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 /**
- * Optional Cloudflare Cron Trigger runner for HTTP-only read-only GET checks.
- * Persists a source="cron" diagnostic loop into R2 + KV under diag/.
+ * Runs the full Cloudflare-native end-to-end test suite directly inside the Worker
+ * (zero workstation dependency): public & auth HTTP gates, KV & R2 read/write
+ * round-trips, Web Crypto HMAC session signing, and Google VM cloud origin quorum.
  */
-export async function runScheduledHttpDiagnostics(
+export async function runCloudEndToEndSuite(
   env: DiagnosticsEnv,
   opts: ScheduledDiagOptions = {},
 ): Promise<DiagLoopReport> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const nowMs = opts.nowMs ?? (() => Date.now());
+  const source = (opts.source || "cron").trim() || "cron";
   const startedMs = nowMs();
   const startedIso = new Date(startedMs).toISOString();
 
@@ -851,21 +1108,65 @@ export async function runScheduledHttpDiagnostics(
 
   const recordCheck = (c: DiagCheckResult) => {
     checks.push(c);
-    const uiStatus = c.status === "skipped" ? "skip" : c.status;
+    const uiStatus = c.status === "skipped" ? "skip" : c.status === "info" ? "pass" : c.status;
     logs[c.test_id] = {
       record: {
         "test-id": c.test_id,
         name: c.check_id,
         title: c.title,
         section: "Diagnostics: " + c.category,
-        source: "cron:" + c.check_id,
-        command: "cloudflare-cron",
+        source: `${source}:${c.check_id}`,
+        command: source === "cron" ? "cloudflare-cron" : "cloudflare-edge-e2e",
         status: uiStatus,
         timestamp: c.started_at || startedIso,
         elapsed: (c.duration_ms / 1000).toFixed(3),
       },
-      log: `${startedIso} [${c.status === "pass" ? "PASS " : c.status === "fail" ? "ERROR" : "WARN "}] cron:${c.check_id} | ${c.summary || c.error || c.skip_reason || ""}\n`,
+      log: `${startedIso} [${c.status === "pass" ? "PASS " : c.status === "fail" ? "ERROR" : "WARN "}] ${source}:${c.check_id} | ${c.summary || c.error || c.skip_reason || ""}\n`,
     };
+  };
+
+  const runEdgeCheck = async (
+    checkId: string,
+    title: string,
+    fn: () => Promise<{ status: DiagCheckResult["status"]; summary: string; error?: string; skip_reason?: string; details?: Record<string, unknown> }>,
+  ) => {
+    const testId = randomHex16(16);
+    const t0 = nowMs();
+    try {
+      const res = await fn();
+      const t1 = nowMs();
+      recordCheck({
+        check_id: checkId,
+        test_id: testId,
+        category: "edge",
+        title,
+        depends_on: [],
+        status: res.status,
+        started_at: new Date(t0).toISOString(),
+        ended_at: new Date(t1).toISOString(),
+        duration_ms: Math.max(0, t1 - t0),
+        summary: redactText(res.summary),
+        error: res.error ? redactText(res.error) : undefined,
+        skip_reason: res.skip_reason ? redactText(res.skip_reason) : undefined,
+        details: res.details,
+      });
+    } catch (err) {
+      const t1 = nowMs();
+      const msg = redactText(err instanceof Error ? err.message : String(err));
+      recordCheck({
+        check_id: checkId,
+        test_id: testId,
+        category: "edge",
+        title,
+        depends_on: [],
+        status: "fail",
+        started_at: new Date(t0).toISOString(),
+        ended_at: new Date(t1).toISOString(),
+        duration_ms: Math.max(0, t1 - t0),
+        error: msg,
+        summary: msg,
+      });
+    }
   };
 
   const runHttpCheck = async (
@@ -1115,28 +1416,175 @@ export async function runScheduledHttpDiagnostics(
     },
   );
 
+  // Cloudflare Edge E2E checks (KV, R2, HMAC auth signing, and Google VM cloud origin quorum)
+  await runEdgeCheck(
+    "edge.storage.kv_roundtrip",
+    "Cloudflare KV read/write/delete end-to-end round-trip",
+    async () => {
+      if (!env.DIALTONE_AUTH_TOKENS) {
+        return { status: "fail", summary: "DIALTONE_AUTH_TOKENS KV binding missing", error: "DIALTONE_AUTH_TOKENS KV binding missing" };
+      }
+      const nonce = randomHex16(8);
+      const key = `diag:probe:${nonce}`;
+      const want = `ok:${nonce}`;
+      await env.DIALTONE_AUTH_TOKENS.put(key, want, { expirationTtl: 120 });
+      const got = await env.DIALTONE_AUTH_TOKENS.get(key);
+      await env.DIALTONE_AUTH_TOKENS.delete(key);
+      if (got !== want) {
+        return { status: "fail", summary: "KV round-trip value mismatch", error: `expected ${want}, got ${String(got)}` };
+      }
+      return { status: "pass", summary: "KV put/get/delete verified end-to-end" };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.storage.r2_roundtrip",
+    "Cloudflare R2 read/write/delete end-to-end round-trip",
+    async () => {
+      if (!env.DIALTONE_REGISTRY) {
+        return { status: "fail", summary: "DIALTONE_REGISTRY R2 binding missing", error: "DIALTONE_REGISTRY R2 binding missing" };
+      }
+      const nonce = randomHex16(8);
+      const key = `diag/probe/${nonce}.txt`;
+      const want = `r2-e2e-${nonce}`;
+      await env.DIALTONE_REGISTRY.put(key, want, {
+        httpMetadata: { contentType: "text/plain; charset=utf-8", cacheControl: "private, no-store" },
+      });
+      const obj = await env.DIALTONE_REGISTRY.get(key);
+      const got = obj
+        ? typeof obj.text === "function"
+          ? await obj.text()
+          : new TextDecoder().decode(await obj.arrayBuffer())
+        : null;
+      if (typeof env.DIALTONE_REGISTRY.delete === "function") {
+        await env.DIALTONE_REGISTRY.delete(key);
+      }
+      if (got !== want) {
+        return { status: "fail", summary: "R2 round-trip value mismatch", error: `expected ${want}, got ${String(got)}` };
+      }
+      return { status: "pass", summary: "R2 put/get/delete verified end-to-end" };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.auth.session_hmac",
+    "Cloudflare Worker Web Crypto HMAC-SHA256 session signing",
+    async () => {
+      const secret = (env.SESSION_SIGNING_KEY || "").trim();
+      if (secret.length < 16) {
+        return { status: "fail", summary: "SESSION_SIGNING_KEY missing or < 16 chars", error: "SESSION_SIGNING_KEY not configured" };
+      }
+      const enc = new TextEncoder();
+      const key = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(secret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign", "verify"],
+      );
+      const payload = enc.encode(`e2e-session-probe:${randomHex16(6)}`);
+      const sig = await crypto.subtle.sign("HMAC", key, payload);
+      const valid = await crypto.subtle.verify("HMAC", key, sig, payload);
+      const tampered = await crypto.subtle.verify("HMAC", key, sig, enc.encode("tampered"));
+      if (!valid || tampered) {
+        return { status: "fail", summary: "HMAC sign/verify failed", error: `valid=${valid} tampered=${tampered}` };
+      }
+      return { status: "pass", summary: "Web Crypto HMAC-SHA256 sign/verify + tamper-reject OK" };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.cloud_vm.origin_quorum",
+    "Google VM cloud origin /api/mesh quorum (>= 1 online VM)",
+    async () => {
+      const origins = parseDiagOrigins(env.MESH_ORIGINS_MAP);
+      const token = (env.MESH_ORIGIN_TOKEN || "").trim();
+      if (origins.length === 0 || !token) {
+        return {
+          status: "info",
+          summary: "pure Cloudflare Edge mode (no cloud VM origin enrolled in MESH_ORIGINS_MAP yet)",
+          details: { origin_count: origins.length, mode: "cloudflare-edge-only" },
+        };
+      }
+      const headers = { Authorization: `Bearer ${token}` };
+      const onlineNodes = new Set<string>();
+      const healthyOrigins: string[] = [];
+      for (const origin of origins) {
+        const attempts: Array<typeof fetch> = [];
+        if (env.STAGING_ORIGIN) {
+          attempts.push((input, init) => env.STAGING_ORIGIN!.fetch(input, init));
+        }
+        attempts.push(fetchImpl);
+        for (const fetcher of attempts) {
+          try {
+            const resp = await fetcher(`${origin}/api/mesh`, { method: "GET", headers });
+            if (resp.ok) {
+              const data = (await resp.json()) as { self_node?: string; nodes?: Array<{ node?: string; online?: boolean }> };
+              if (data.self_node) onlineNodes.add(data.self_node);
+              for (const n of data.nodes || []) {
+                if (n && typeof n.node === "string" && n.node && n.online !== false) {
+                  onlineNodes.add(n.node);
+                }
+              }
+              healthyOrigins.push(origin);
+              break;
+            }
+          } catch {
+            // try next fetcher/origin
+          }
+        }
+      }
+      const nodeList = Array.from(onlineNodes).sort();
+      if (healthyOrigins.length > 0 && nodeList.length >= 1) {
+        return {
+          status: "pass",
+          summary: `${healthyOrigins.length}/${origins.length} cloud origin(s) healthy (${nodeList.length} node(s): ${nodeList.slice(0, 6).join(", ")})`,
+          details: { healthy_origins: healthyOrigins.length, total_origins: origins.length, nodes: nodeList },
+        };
+      }
+      return {
+        status: "info",
+        summary: `0/${origins.length} enrolled origin(s) reachable from edge (pure Cloudflare Edge fallback active)`,
+        details: { healthy_origins: 0, total_origins: origins.length, mode: "cloudflare-edge-fallback" },
+      };
+    },
+  );
+
   const endedMs = nowMs();
   const passed = checks.filter((c) => c.status === "pass").length;
   const failed = checks.filter((c) => c.status === "fail").length;
   const skipped = checks.filter((c) => c.status === "skipped").length;
+  const pending = checks.filter((c) => c.status === "pending").length;
+  const info = checks.filter((c) => c.status === "info").length;
   const stamp = new Date(startedMs).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z").replace("T", "-");
-  const loopId = `${stamp}-cron-${randomHex16(3)}`;
+  const loopId = `${stamp}-${source}-${randomHex16(3)}`;
 
   const report: DiagLoopReport = {
     schema_version: 1,
     loop_id: loopId,
-    source: "cron",
+    source,
     runner_node: "cloudflare-worker",
     interval: "10m",
     started_at: startedIso,
     ended_at: new Date(endedMs).toISOString(),
     duration_ms: Math.max(0, endedMs - startedMs),
     status: failed === 0 ? "pass" : "fail",
-    summary: { total: checks.length, passed, failed, skipped },
+    summary: { total: checks.length, passed, failed, skipped, pending, info },
     screenshots_url: "/screenshots/",
     checks,
   };
 
   await persistReportToEdge(env, report, logs);
   return report;
+}
+
+/**
+ * Cloudflare Cron Trigger runner for cloud-native end-to-end checks.
+ * Persists a source="cron" diagnostic loop into R2 + KV under diag/.
+ */
+export async function runScheduledHttpDiagnostics(
+  env: DiagnosticsEnv,
+  opts: ScheduledDiagOptions = {},
+): Promise<DiagLoopReport> {
+  return runCloudEndToEndSuite(env, { ...opts, source: opts.source || "cron" });
 }

@@ -235,10 +235,31 @@ export async function handleStagingRoute({
     }
   }
 
+  // Explicit Cloudflare Edge E2E trigger (?target=edge): executes directly inside the Worker
+  // without touching any workstation or cloud VM origin.
+  if (
+    url.pathname === "/api/tests/run" &&
+    request.method === "POST" &&
+    url.searchParams.get("target") === "edge"
+  ) {
+    const edgeRun = await handleStagingEdgeFallback(request, env, securityHeaders, {
+      fetchImpl,
+      nowMs: () => nowSec * 1000,
+      ownerEmail,
+    });
+    if (edgeRun) {
+      return edgeRun;
+    }
+  }
+
   // Owner verified: proxy to enrolled cloud VM / staging origin(s) via /__staging/*
   const origins = parseOriginsList(env.MESH_ORIGINS_MAP, host);
   if (origins.length === 0) {
-    const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders);
+    const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders, {
+      fetchImpl,
+      nowMs: () => nowSec * 1000,
+      ownerEmail,
+    });
     if (edgeFallback) {
       return edgeFallback;
     }
@@ -268,44 +289,52 @@ export async function handleStagingRoute({
   const bodyBuf = hasBody ? await request.arrayBuffer() : undefined;
 
   let lastUpstreamResp: Response | null = null;
+  let vpcTried = false;
   for (let i = 0; i < origins.length; i += 1) {
     const origin = origins[i];
-    try {
-      const targetUrl = `${origin}/__staging${url.pathname}${url.search}`;
-      // Prefer the private Workers VPC binding when the test Worker has one.
-      const originFetch: typeof fetch = env.STAGING_ORIGIN
-        ? (input, init) => env.STAGING_ORIGIN!.fetch(input, init)
-        : fetchImpl;
-      const upstream = await originFetch(targetUrl, {
-        method: request.method,
-        headers: upstreamHeaders,
-        body: bodyBuf,
-        redirect: "manual",
-      });
-      if (upstream.status >= 502 && upstream.status <= 504 && i < origins.length - 1) {
-        lastUpstreamResp = upstream;
-        continue;
+    const targetUrl = `${origin}/__staging${url.pathname}${url.search}`;
+    // Try private Workers VPC binding once if configured, then fall over to direct HTTPS
+    // cloud VM origins in MESH_ORIGINS_MAP so a dead workstation VPC tunnel never blocks GCP VMs.
+    const attempts: Array<typeof fetch> = [];
+    if (env.STAGING_ORIGIN && !vpcTried) {
+      vpcTried = true;
+      attempts.push((input, init) => env.STAGING_ORIGIN!.fetch(input, init));
+    }
+    attempts.push(fetchImpl);
+
+    for (const originFetch of attempts) {
+      try {
+        const upstream = await originFetch(targetUrl, {
+          method: request.method,
+          headers: upstreamHeaders,
+          body: bodyBuf,
+          redirect: "manual",
+        });
+        if (upstream.status >= 502 && upstream.status <= 504) {
+          lastUpstreamResp = upstream;
+          continue;
+        }
+        const outHeaders = stagingHeaders(
+          securityHeaders,
+          upstream.headers.get("Content-Type"),
+        );
+        const loc = upstream.headers.get("Location");
+        if (loc) outHeaders.set("Location", loc);
+        return new Response(upstream.body, {
+          status: upstream.status,
+          headers: outHeaders,
+        });
+      } catch {
+        // try next transport or enrolled cloud VM origin
       }
-      if (upstream.status >= 502 && upstream.status <= 504) {
-        lastUpstreamResp = upstream;
-        break;
-      }
-      const outHeaders = stagingHeaders(
-        securityHeaders,
-        upstream.headers.get("Content-Type"),
-      );
-      const loc = upstream.headers.get("Location");
-      if (loc) outHeaders.set("Location", loc);
-      return new Response(upstream.body, {
-        status: upstream.status,
-        headers: outHeaders,
-      });
-    } catch {
-      // try next enrolled cloud VM / staging origin
     }
   }
 
-  const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders);
+  const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders, {
+    fetchImpl,
+    nowMs: () => nowSec * 1000,
+    ownerEmail,
+  });
   if (edgeFallback) {
     return edgeFallback;
   }

@@ -53,6 +53,7 @@ type DiagChecksConfig struct {
 	TestOrigin       string
 	Nodes            []string
 	CloudOnly        bool
+	OwnerToken       string
 	RunDialtoneTests bool
 	HTTPClient       *http.Client
 }
@@ -541,6 +542,61 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 				return DiagCheckOutcome{
 					Status:  DiagStatusPass,
 					Summary: fmt.Sprintf("/code & /logs 302 -> /login, /api/code & /api/tests 401 (%dms)", totalMs),
+					Details: map[string]any{"latency_ms": totalMs},
+				}
+			},
+		},
+		DiagCheckSpec{
+			ID:        "http.test.owner_e2e",
+			Category:  "http",
+			Title:     "test.dialtone.earth owner-authenticated /code, /logs, /api/tests E2E",
+			DependsOn: []string{"http.test.code_logs_gate"},
+			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
+				tok := strings.TrimSpace(cfg.OwnerToken)
+				if tok == "" {
+					tok = strings.TrimSpace(os.Getenv("DIALTONE_LIVE_TOKEN"))
+				}
+				if tok == "" {
+					return DiagCheckOutcome{
+						Status:     DiagStatusSkipped,
+						SkipReason: "owner Bearer token not set (set DIALTONE_LIVE_TOKEN or --live-token-file to enable owner E2E checks)",
+					}
+				}
+				authGet := func(target string) (int, string, int64, error) {
+					start := time.Now()
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+					if err != nil {
+						return 0, "", 0, err
+					}
+					req.Header.Set("Authorization", "Bearer "+tok)
+					resp, err := noRedirectClient.Do(req)
+					ms := time.Since(start).Milliseconds()
+					if err != nil {
+						return 0, "", ms, err
+					}
+					defer resp.Body.Close()
+					b, rErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+					return resp.StatusCode, string(b), ms, rErr
+				}
+				var totalMs int64
+				codeStatus, codeBody, ms1, err := authGet(testOrigin + "/code")
+				totalMs += ms1
+				if err != nil || codeStatus != http.StatusOK || !strings.Contains(codeBody, "DIALTONE // CODE") {
+					return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("owner GET /code failed (status=%d err=%v)", codeStatus, err)}
+				}
+				logsStatus, _, ms2, err := authGet(testOrigin + "/logs")
+				totalMs += ms2
+				if err != nil || logsStatus != http.StatusOK {
+					return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("owner GET /logs failed (status=%d err=%v)", logsStatus, err)}
+				}
+				testsStatus, testsBody, ms3, err := authGet(testOrigin + "/api/tests")
+				totalMs += ms3
+				if err != nil || testsStatus != http.StatusOK || !json.Valid([]byte(testsBody)) {
+					return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("owner GET /api/tests failed (status=%d err=%v)", testsStatus, err)}
+				}
+				return DiagCheckOutcome{
+					Status:  DiagStatusPass,
+					Summary: fmt.Sprintf("owner /code, /logs, /api/tests all HTTP 200 (%dms)", totalMs),
 					Details: map[string]any{"latency_ms": totalMs},
 				}
 			},

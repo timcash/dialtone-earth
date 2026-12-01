@@ -73,3 +73,40 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now dialtone-earth-cloud.service
 sudo systemctl status --no-pager dialtone-earth-cloud.service | head -n 20
 echo "Installed dialtone-earth-cloud.service cleanly on $(hostname)."
+
+# Optional: install HA Cloudflare Named Tunnel connector (cloudflared) pointing at 127.0.0.1:8795.
+# Running the same tunnel token across vm-us, vm-eu, and vm-asia gives automatic HA failover on Cloudflare.
+TUNNEL_TOKEN_FILE="${CLOUDFLARE_TUNNEL_TOKEN_FILE:-}"
+CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-$HOME/bin/cloudflared}"
+if [ -n "$TUNNEL_TOKEN_FILE" ] && [ -s "$TUNNEL_TOKEN_FILE" ]; then
+  chmod 600 "$TUNNEL_TOKEN_FILE"
+  if [ ! -x "$CLOUDFLARED_BIN" ]; then
+    echo "error: cloudflared binary not found at $CLOUDFLARED_BIN (distribute via dialtone blob pull)" >&2
+    exit 1
+  fi
+  CF_SERVICE="/etc/systemd/system/cloudflared-dialtone.service"
+  echo "Installing $CF_SERVICE (HA connector for $(hostname))..."
+  sudo tee "$CF_SERVICE" >/dev/null <<EOF
+[Unit]
+Description=Cloudflare Tunnel HA Connector for Dialtone Earth (GCP VM)
+After=network-online.target dialtone-earth-cloud.service
+Wants=network-online.target dialtone-earth-cloud.service
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+ExecStart=/bin/sh -c 'exec "$CLOUDFLARED_BIN" tunnel --no-autoupdate run --token "\$(cat "$TUNNEL_TOKEN_FILE")"'
+Restart=always
+RestartSec=3
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now cloudflared-dialtone.service
+  sudo systemctl status --no-pager cloudflared-dialtone.service | head -n 15
+  echo "Installed cloudflared-dialtone.service cleanly on $(hostname)."
+fi
