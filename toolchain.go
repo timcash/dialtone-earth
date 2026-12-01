@@ -426,7 +426,7 @@ func typecheckTypeScript(root string, stdout, stderr io.Writer) error {
 		} else {
 			cfgPath := filepath.Join(toolsDir(root), "tsgo-ui.json")
 			cssDecl := filepath.Join(toolsDir(root), "assets.d.ts")
-			_ = os.WriteFile(cssDecl, []byte("declare module \"*.css\";\ninterface ImportMeta {\n  readonly env?: Record<string, string | boolean | undefined>;\n}\n"), 0o644)
+			_ = os.WriteFile(cssDecl, []byte("declare module \"*.css\";\ninterface ImportMeta {\n  readonly env: Record<string, any>;\n}\n"), 0o644)
 			cfg := `{
   "extends": "../ui/tsconfig.json",
   "compilerOptions": {
