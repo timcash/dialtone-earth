@@ -91,6 +91,12 @@ func defaultRepoSlug() string {
 	if err != nil {
 		return "dialtone-earth"
 	}
+	if cfgRepo, err := runGitOutput(wd, "config", "--get", "dialtone.repo"); err == nil {
+		cfgRepo = strings.ToLower(strings.TrimSpace(cfgRepo))
+		if cfgRepo != "" {
+			return cfgRepo
+		}
+	}
 	base := strings.ToLower(strings.TrimSpace(filepath.Base(wd)))
 	if base == "" || base == "." || base == "/" {
 		return "dialtone-earth"
