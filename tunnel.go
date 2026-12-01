@@ -67,9 +67,11 @@ Subcommands:
         files, token files and cloudflared binary (full rollback of 'on').
         Windows (legion): stops the wrangler/cloudflared process tree for the tunnel
         (--all also stops the mesh-origin-bridge on :8795). Use --dry-run to list the PIDs.
-  verify [--count 10] [--base https://dialtone.earth] [--channel metal]
+  verify [--count 10] [--base https://dialtone.earth] [--channel metal] [--from-node <name>]
         Fetch /api/channels/<channel>/mesh/state repeatedly with your dialtone-earth sign-in and
         tally which node and blob store answered (shows whether more than one replica serves).
+        --from-node sends the requests from a Linux mesh node (so they enter Cloudflare at another
+        data center); the sign-in token is encrypted to a one-time key there and deleted after.
 
 Common flags:
   --tunnel-id <uuid>          Tunnel (default: dialtone-earth-metal-origin 89a34c3a-...)
@@ -146,6 +148,7 @@ func runTunnel(args []string, stdout, stderr io.Writer) error {
 	count := fs.Int("count", 10, "verify: number of requests")
 	base := fs.String("base", defaultPlatformURL, "verify: platform base URL")
 	channel := fs.String("channel", "metal", "verify: channel")
+	fromNode := fs.String("from-node", "", "verify: run the requests from this Linux mesh node (different Cloudflare colo)")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, tunnelUsage)
@@ -161,6 +164,10 @@ func runTunnel(args []string, stdout, stderr io.Writer) error {
 		tok, err := loadPlatformAuthToken("")
 		if err != nil {
 			return err
+		}
+		if fn := strings.TrimSpace(*fromNode); fn != "" {
+			rt := newTunnelRuntime(*dialtoneBin, *accountFlag, *tunnelID, stdout, stderr)
+			return rt.verifyFromNode(context.Background(), fn, strings.TrimRight(*base, "/"), *channel, tok, *count)
 		}
 		return tunnelVerify(&http.Client{Timeout: 20 * time.Second}, strings.TrimRight(*base, "/"), *channel, tok, *count, stdout)
 	}
@@ -1054,6 +1061,72 @@ func tunnelVerify(client *http.Client, base, channel, token string, count int, o
 	}
 	if fails == count {
 		return errors.New("every verify request failed")
+	}
+	return nil
+}
+
+const verifyTokenPath = "$HOME/.dialtone-earth/.verify-cli.token"
+
+func verifyFromNodeScript(base, channel string, count int) string {
+	return `set +e
+F="$HOME/.dialtone-earth/.verify-cli.token"; H="$HOME/.dialtone-earth/.verify-hdr-$$"; B="$HOME/.dialtone-earth/.verify-body-$$"
+trap 'rm -f "$F" "$H" "$B"' EXIT
+umask 077
+printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < "$F")" > "$H"; rm -f "$F"
+echo "colo=$(curl -s --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^colo=//p')"
+for i in $(seq 1 ` + fmt.Sprint(count) + `); do
+  r=$(curl -s -o "$B" -D - --max-time 15 -w 'HTTP=%{http_code} MS=%{time_total}' -H @"$H" -H 'Accept: application/json' ` + shellQuote(base+"/api/channels/"+channel+"/mesh/state") + ` | tr -d '\r' | grep -iE '^cf-ray:|HTTP=' | tr '\n' ' ')
+  n=$(grep -o '"node_name":"[^"]*"' "$B" | head -n1 | cut -d'"' -f4)
+  s=$(grep -o 'Store active at [^ ]*' "$B" | head -n1 | cut -d' ' -f4)
+  echo "REQ $i $r node=$n store=$s"
+done
+`
+}
+
+func (rt *tunnelRuntime) verifyFromNode(ctx context.Context, node, base, channel, token string, count int) error {
+	if isWindowsTunnelNode(node) {
+		return errors.New("--from-node supports Linux mesh nodes only")
+	}
+	if count < 1 {
+		count = 1
+	}
+	if err := rt.pushSecretsToLinuxNode(ctx, node, map[string]string{verifyTokenPath: token}); err != nil {
+		return err
+	}
+	res, err := rt.exec(ctx, node, false, time.Duration(30+count*16)*time.Second, verifyFromNodeScript(base, channel, count))
+	if err != nil {
+		return err
+	}
+	out := strings.ReplaceAll(res.Stdout, token, "<redacted>")
+	tally := map[string]int{}
+	var order []string
+	colo := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "colo=") {
+			colo = strings.TrimPrefix(line, "colo=")
+		}
+		if !strings.HasPrefix(line, "REQ ") {
+			continue
+		}
+		fmt.Fprintf(rt.stdout, "  %s\n", line)
+		if !strings.Contains(line, "HTTP=200") {
+			continue
+		}
+		key := ""
+		if i := strings.Index(line, "node="); i >= 0 {
+			key = line[i:]
+		}
+		if tally[key] == 0 {
+			order = append(order, key)
+		}
+		tally[key]++
+	}
+	fmt.Fprintf(rt.stdout, "verify from %s (Cloudflare colo %s): %d request(s), %d distinct origin(s)\n", node, orDash(colo), count, len(order))
+	for _, k := range order {
+		fmt.Fprintf(rt.stdout, "  %3d x %s\n", tally[k], k)
+	}
+	if len(order) == 0 {
+		return errors.New("no successful verify responses from " + node)
 	}
 	return nil
 }

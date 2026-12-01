@@ -98,6 +98,11 @@ MESH_JSON={"mesh_config":{"node_name":"` + node + `"},"boot_stages":[{"id":"stor
 		} else {
 			res.Stdout = "unauth=401\nstate_status=502\nmesh_status=502\n"
 		}
+	case strings.Contains(command, "echo \"REQ $i"):
+		if n.written[verifyTokenPath] != "cli-secret-token-value-123456" {
+			f.t.Fatalf("verify token not delivered")
+		}
+		res.Stdout = "colo=AMS\nREQ 1 cf-ray: x-AMS HTTP=200 MS=0.2 node=vm-us store=/home/timca/.dialtone/blobs\nREQ 2 cf-ray: y-AMS HTTP=200 MS=0.2 node=vm-us store=/home/timca/.dialtone/blobs\n"
 	case strings.Contains(command, "off_done"):
 		n.connector = false
 		res.Stdout = "off_done\n"
@@ -321,5 +326,21 @@ func TestRedactTunnelText(t *testing.T) {
 	assertNoSecrets(t, got)
 	if !strings.Contains(got, "/home/timca/.dialtone-earth/metal-tunnel.token") {
 		t.Fatalf("paths should be kept: %s", got)
+	}
+}
+
+func TestTunnelVerifyFromNode(t *testing.T) {
+	fleet := &fakeFleet{t: t, nodes: map[string]*fakeNode{"vm-eu": {ip: "34.0.0.2", written: map[string]string{}}}}
+	rt, out, _ := newFakeTunnelRuntime(t, fleet)
+	if err := rt.verifyFromNode(context.Background(), "vm-eu", "https://dialtone.earth", "metal", "cli-secret-token-value-123456", 2); err != nil {
+		t.Fatalf("verifyFromNode: %v", err)
+	}
+	if !strings.Contains(out.String(), "colo AMS") || !strings.Contains(out.String(), "2 x node=vm-us") {
+		t.Fatalf("output:\n%s", out)
+	}
+	for _, c := range fleet.nodes["vm-eu"].commands {
+		if strings.Contains(c, "cli-secret-token-value-123456") {
+			t.Fatalf("token appeared in a node command")
+		}
 	}
 }
