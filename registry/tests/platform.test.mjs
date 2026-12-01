@@ -397,3 +397,28 @@ test("PKCE CLI auth, device revocation, and TEST/MAIN content-addressed lanes wi
   const afterRevoke = await handleGatewayRequest(new Request("https://dialtone.earth/api/cli/auth/whoami", { headers: cliAuth }), env, deps);
   assert.equal(afterRevoke.status, 401);
 });
+
+test("Admin, deployments, and logs pages render mobile-first stacked cards and 44px touch targets", async () => {
+  const env = makeEnv();
+  const deps = { nowSec: () => 1764500000 };
+  const ownerAuth = { Authorization: "Bearer owner-platform-bearer-token-2026" };
+
+  for (const path of ["/dialtone/admin", "/metal/admin", "/dialtone/deployments", "/metal/logs"]) {
+    const resp = await handleGatewayRequest(new Request(`https://dialtone.earth${path}`, { headers: ownerAuth }), env, deps);
+    assert.equal(resp.status, 200, `expected 200 for ${path}`);
+    const html = await resp.text();
+    assert.match(html, /viewport-fit=cover/, `${path} should include viewport-fit=cover`);
+    assert.match(html, /@media \(max-width: 760px\)/, `${path} should include mobile media query`);
+    assert.match(html, /table\.mobile-cards/, `${path} should include mobile card-table CSS`);
+    assert.match(html, /min-height:44px/, `${path} should enforce 44px mobile touch targets`);
+    assert.match(html, /font-size:16px/, `${path} should enforce 16px mobile inputs to prevent iOS zoom`);
+    assert.match(html, /class="mobile-cards"/, `${path} should tag tables with mobile-cards`);
+  }
+
+  const adminHtml = await (
+    await handleGatewayRequest(new Request("https://dialtone.earth/dialtone/admin", { headers: ownerAuth }), env, deps)
+  ).text();
+  assert.match(adminHtml, /data-label="EMAIL"/);
+  assert.match(adminHtml, /data-label="CHANNEL"/);
+  assert.match(adminHtml, /inputmode="email"/);
+});

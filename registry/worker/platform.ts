@@ -314,6 +314,58 @@ button{margin-top:14px;width:100%;padding:11px;background:#fff;color:#000;border
 </style></head><body><main class="card"><div><strong>DIALTONE.EARTH // CLI AUTH</strong></div>${body}</main></body></html>`;
 }
 
+const PLATFORM_RESPONSIVE_CSS = `
+:root{--bg:#0c0c0c;--panel:#131313;--fg:#fff;--muted:#9a9a9a;--line:#2c2c2c;--ok:#2fd065;--err:#ef4136}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:hidden;-webkit-text-size-adjust:100%}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px 14px;padding:12px max(16px,env(safe-area-inset-right)) 12px max(16px,env(safe-area-inset-left));border-bottom:1px solid var(--line);background:#080808}
+.brand-bar{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 10px;min-width:0;max-width:100%}
+.brand-meta{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+nav .link{display:inline-flex;align-items:center;min-height:36px;padding:6px 10px;border:1px solid var(--line);background:#121212;color:#fff;text-decoration:none;white-space:nowrap}
+nav .link:hover,nav .link:focus-visible{border-color:#fff;background:#1d1d1d;outline:none}
+main{max-width:1320px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-right)) max(48px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));display:flex;flex-direction:column;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);padding:14px 16px;min-width:0}
+h2{margin:0 0 10px;font-size:14px;letter-spacing:0.05em}
+.table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle;overflow-wrap:anywhere}
+th{color:var(--muted);background:#0f0f0f;white-space:nowrap}
+.inline-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.check-row{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:4px 8px;border:1px solid var(--line);background:#0d0d0d;cursor:pointer}
+.check-row input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#fff}
+input:not([type=checkbox]),select,textarea{background:#090909;color:#fff;border:1px solid var(--line);padding:8px 10px;min-height:40px;font:inherit;max-width:100%}
+textarea{width:100%;min-height:76px;resize:vertical}
+button{background:#fff;color:#000;border:1px solid #fff;padding:8px 14px;min-height:40px;font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
+button.secondary{background:#181818;color:#fff;border-color:#555;font-weight:400}
+pre{background:#090909;border:1px solid var(--line);padding:12px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+.link{color:#fff;text-decoration:underline;overflow-wrap:anywhere}
+.muted{color:var(--muted)} .ok{color:var(--ok)}
+#msg{color:var(--ok);min-height:18px;font-size:12px;overflow-wrap:anywhere}
+@media (max-width: 760px){
+  header{flex-direction:column;align-items:stretch;padding:12px max(12px,env(safe-area-inset-right)) 12px max(12px,env(safe-area-inset-left))}
+  nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px}
+  nav .link{justify-content:center;min-height:44px;font-size:12px}
+  main{padding:12px max(12px,env(safe-area-inset-right)) max(44px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));gap:12px}
+  .card{padding:12px}
+  .inline-form{flex-direction:column;align-items:stretch;gap:10px}
+  input:not([type=checkbox]),select,textarea,button,.check-row{width:100%;min-height:44px;font-size:16px}
+  button{padding:10px 14px}
+  table.mobile-cards thead{display:none}
+  table.mobile-cards,table.mobile-cards tbody{display:block;width:100%}
+  table.mobile-cards tr{display:block;border:1px solid var(--line);background:#0f0f0f;padding:8px 10px;margin-bottom:10px}
+  table.mobile-cards tr.empty-row{padding:12px;text-align:center}
+  table.mobile-cards tr:last-child{margin-bottom:0}
+  table.mobile-cards td{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:6px 0;border-bottom:1px solid #1e1e1e;font-size:13px;text-align:right}
+  table.mobile-cards td:last-child{border-bottom:none;padding-bottom:2px}
+  table.mobile-cards td[data-label]::before{content:attr(data-label);color:var(--muted);font-size:11px;letter-spacing:0.04em;text-align:left;flex:0 0 auto;padding-top:2px}
+  table.mobile-cards td.action-cell{display:block;padding-top:10px;text-align:left}
+  table.mobile-cards td.action-cell::before{display:none}
+  table.mobile-cards td.empty-cell{display:block;text-align:left;border-bottom:none}
+  table.mobile-cards td.empty-cell::before{display:none}
+}
+`;
+
 function renderAdminHtml(opts: {
   channel: RbacChannel;
   isSuperuserPage: boolean;
@@ -326,14 +378,14 @@ function renderAdminHtml(opts: {
   const memberRows = members
     .map((m) => {
       const testCol = opts.isSuperuserPage
-        ? `<td>${m.test_access ? "YES" : "no"}</td>`
+        ? `<td data-label="TEST ACCESS">${m.test_access ? "YES" : "no"}</td>`
         : "";
       return `<tr>
-        <td><code>${escapeHtml(m.email)}</code></td>
-        <td><strong>${escapeHtml(m.role.toUpperCase())}</strong></td>
+        <td data-label="EMAIL"><code>${escapeHtml(m.email)}</code></td>
+        <td data-label="ROLE"><strong>${escapeHtml(m.role.toUpperCase())}</strong></td>
         ${testCol}
-        <td class="muted">${escapeHtml(m.added_by)}</td>
-        <td><button class="rm-member secondary" data-email="${escapeHtml(m.email)}">Remove</button></td>
+        <td data-label="ADDED BY" class="muted">${escapeHtml(m.added_by)}</td>
+        <td class="action-cell"><button class="rm-member secondary" data-email="${escapeHtml(m.email)}">Remove</button></td>
       </tr>`;
     })
     .join("");
@@ -341,12 +393,12 @@ function renderAdminHtml(opts: {
   const deviceRows = opts.devices
     .map(
       (d) => `<tr>
-        <td><code>${escapeHtml(d.device_id)}</code></td>
-        <td><code>${escapeHtml(d.email)}</code></td>
-        <td>${escapeHtml(d.device_name)}</td>
-        <td><code>${escapeHtml(d.channel)}</code></td>
-        <td class="muted">${escapeHtml(d.created_at)}</td>
-        <td><button class="rm-device secondary" data-id="${escapeHtml(d.device_id)}">Revoke</button></td>
+        <td data-label="DEVICE ID"><code>${escapeHtml(d.device_id)}</code></td>
+        <td data-label="EMAIL"><code>${escapeHtml(d.email)}</code></td>
+        <td data-label="DEVICE">${escapeHtml(d.device_name)}</td>
+        <td data-label="CHANNEL"><code>${escapeHtml(d.channel)}</code></td>
+        <td data-label="CREATED" class="muted">${escapeHtml(d.created_at)}</td>
+        <td class="action-cell"><button class="rm-device secondary" data-id="${escapeHtml(d.device_id)}">Revoke</button></td>
       </tr>`,
     )
     .join("");
@@ -354,22 +406,24 @@ function renderAdminHtml(opts: {
   const channelsSection = opts.isSuperuserPage
     ? `<section class="card">
         <h2>ALL CHANNELS (SITE SUPERUSER)</h2>
-        <table>
+        <div class="table-wrap">
+        <table class="mobile-cards">
           <thead><tr><th>CHANNEL</th><th>MEMBERS</th><th>LIVE VIEW</th><th>SCOPED ADMIN</th><th>LOGS</th></tr></thead>
           <tbody>${opts.allChannels
             .map(
               (c) => `<tr>
-                <td><code>${escapeHtml(c.slug)}</code> (${escapeHtml(c.label)})</td>
-                <td>${Object.keys(c.members || {}).length}</td>
-                <td>${c.slug === SUPERUSER_CHANNEL ? '<a class="link" href="/">/</a>' : `<a class="link" href="/${encodeURIComponent(c.slug)}">/${escapeHtml(c.slug)}</a>`}</td>
-                <td><a class="link" href="/${encodeURIComponent(c.slug)}/admin">/${escapeHtml(c.slug)}/admin</a></td>
-                <td><a class="link" href="/${encodeURIComponent(c.slug)}/logs">/${escapeHtml(c.slug)}/logs</a></td>
+                <td data-label="CHANNEL"><code>${escapeHtml(c.slug)}</code> (${escapeHtml(c.label)})</td>
+                <td data-label="MEMBERS">${Object.keys(c.members || {}).length}</td>
+                <td data-label="LIVE VIEW">${c.slug === SUPERUSER_CHANNEL ? '<a class="link" href="/">/</a>' : `<a class="link" href="/${encodeURIComponent(c.slug)}">/${escapeHtml(c.slug)}</a>`}</td>
+                <td data-label="SCOPED ADMIN"><a class="link" href="/${encodeURIComponent(c.slug)}/admin">/${escapeHtml(c.slug)}/admin</a></td>
+                <td data-label="LOGS"><a class="link" href="/${encodeURIComponent(c.slug)}/logs">/${escapeHtml(c.slug)}/logs</a></td>
               </tr>`,
             )
             .join("")}</tbody>
         </table>
+        </div>
         <form id="create-channel-form" class="inline-form">
-          <input name="slug" placeholder="new-channel-slug" required />
+          <input name="slug" placeholder="new-channel-slug" autocapitalize="none" autocorrect="off" required />
           <input name="label" placeholder="Channel display label" />
           <button type="submit">Create Channel</button>
         </form>
@@ -379,28 +433,11 @@ function renderAdminHtml(opts: {
   const originsList = (opts.channel.origins || []).join("\n");
 
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${escapeHtml(slug)} Admin | dialtone.earth</title>
-<style>
-:root{--bg:#0c0c0c;--panel:#131313;--fg:#fff;--muted:#9a9a9a;--line:#2c2c2c;--ok:#2fd065;--err:#ef4136}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:#080808}
-nav{display:flex;flex-wrap:wrap;gap:14px} main{max-width:1320px;margin:0 auto;padding:18px 20px 48px;display:flex;flex-direction:column;gap:16px}
-.card{background:var(--panel);border:1px solid var(--line);padding:14px 16px}
-h2{margin:0 0 10px;font-size:14px;letter-spacing:0.05em}
-table{width:100%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}
-th{color:var(--muted);background:#0f0f0f}
-.inline-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
-input,select,textarea{background:#090909;color:#fff;border:1px solid var(--line);padding:7px 10px;font:inherit}
-textarea{width:100%;min-height:64px}
-button{background:#fff;color:#000;border:1px solid #fff;padding:7px 14px;font:inherit;font-weight:700;cursor:pointer}
-button.secondary{background:#181818;color:#fff;border-color:#555;font-weight:400}
-.link{color:#fff;text-decoration:underline} .muted{color:var(--muted)}
-#msg{color:var(--ok);min-height:18px}
-</style></head><body>
+<style>${PLATFORM_RESPONSIVE_CSS}</style></head><body>
 <header>
-  <div><strong>DIALTONE.EARTH // ${escapeHtml(slug.toUpperCase())} ADMIN</strong> <span class="muted">(${opts.isSuperuserPage ? "SITE SUPERUSER" : "SCOPED CHANNEL ADMIN"} | ${escapeHtml(opts.actorEmail)})</span></div>
+  <div class="brand-bar"><strong>DIALTONE.EARTH // ${escapeHtml(slug.toUpperCase())} ADMIN</strong> <span class="brand-meta">(${opts.isSuperuserPage ? "SITE SUPERUSER" : "SCOPED CHANNEL ADMIN"} | ${escapeHtml(opts.actorEmail)})</span></div>
   <nav>
     ${slug === SUPERUSER_CHANNEL ? '<a class="link" href="/">Home</a>' : `<a class="link" href="/${encodeURIComponent(slug)}">Live /${escapeHtml(slug)}</a>`}
     <a class="link" href="/${encodeURIComponent(slug)}/logs">Logs</a>
@@ -409,21 +446,23 @@ button.secondary{background:#181818;color:#fff;border-color:#555;font-weight:400
   </nav>
 </header>
 <main>
-  <div id="msg"></div>
+  <div id="msg" role="status" aria-live="polite"></div>
   <section class="card">
     <h2>${escapeHtml(slug.toUpperCase())} MEMBERS &amp; ROLES</h2>
-    <table>
+    <div class="table-wrap">
+    <table class="mobile-cards">
       <thead><tr><th>EMAIL</th><th>ROLE</th>${opts.isSuperuserPage ? "<th>TEST.DIALTONE.EARTH</th>" : ""}<th>ADDED BY</th><th>ACTION</th></tr></thead>
-      <tbody>${memberRows || '<tr><td colspan="5" class="muted">No members yet.</td></tr>'}</tbody>
+      <tbody>${memberRows || '<tr class="empty-row"><td colspan="5" class="muted empty-cell">No members yet.</td></tr>'}</tbody>
     </table>
+    </div>
     <form id="add-member-form" class="inline-form">
-      <input name="email" type="email" placeholder="user@example.com" required />
-      <select name="role">
+      <input name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" placeholder="user@example.com" required />
+      <select name="role" aria-label="Role">
         <option value="viewer">viewer</option>
         <option value="editor">editor</option>
         <option value="admin">admin</option>
       </select>
-      ${opts.isSuperuserPage ? '<label><input type="checkbox" name="test_access" checked /> test.dialtone.earth access</label>' : ""}
+      ${opts.isSuperuserPage ? '<label class="check-row"><input type="checkbox" name="test_access" checked /> <span>test.dialtone.earth access</span></label>' : ""}
       <button type="submit">Add / Update Member</button>
     </form>
   </section>
@@ -432,16 +471,18 @@ button.secondary{background:#181818;color:#fff;border-color:#555;font-weight:400
     <h2>CHANNEL CLOUD ORIGINS (GOOGLE VMs / TUNNELS)</h2>
     <p class="muted">One HTTPS origin URL per line (optional; overrides or extends MESH_ORIGINS_MAP for <code>/${escapeHtml(slug)}</code>).</p>
     <form id="origins-form">
-      <textarea name="origins" placeholder="https://vm-us-origin.dialtone.earth">${escapeHtml(originsList)}</textarea>
+      <textarea name="origins" autocapitalize="none" autocorrect="off" placeholder="https://vm-us-origin.dialtone.earth">${escapeHtml(originsList)}</textarea>
       <div class="inline-form"><button type="submit">Save Channel Origins</button></div>
     </form>
   </section>
   <section class="card">
     <h2>CLI DEVICES (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
-    <table>
+    <div class="table-wrap">
+    <table class="mobile-cards">
       <thead><tr><th>DEVICE ID</th><th>EMAIL</th><th>DEVICE NAME</th><th>CHANNEL</th><th>CREATED</th><th>ACTION</th></tr></thead>
-      <tbody>${deviceRows || '<tr><td colspan="6" class="muted">No active CLI tokens.</td></tr>'}</tbody>
+      <tbody>${deviceRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No active CLI tokens.</td></tr>'}</tbody>
     </table>
+    </div>
   </section>
 </main>
 <script>
@@ -496,49 +537,41 @@ function renderDeploymentsHtml(opts: {
     .map((r) => {
       const isActive = opts.main && opts.main.rev === r.rev;
       return `<tr>
-        <td><strong>rev ${r.rev}</strong> ${isActive ? '<span class="ok">[ACTIVE MAIN]</span>' : ""}</td>
-        <td>${escapeHtml(r.message)}</td>
-        <td><code>${escapeHtml(r.git_sha || "-")}</code></td>
-        <td>${escapeHtml(r.author)}</td>
-        <td class="muted">${escapeHtml(r.created_at)}</td>
-        <td>${r.file_count}</td>
-        <td><button class="rb-btn ${isActive ? "secondary" : ""}" data-rev="${r.rev}">${isActive ? "Active" : "Switch to rev " + r.rev}</button></td>
+        <td data-label="REV"><strong>rev ${r.rev}</strong> ${isActive ? '<span class="ok">[ACTIVE MAIN]</span>' : ""}</td>
+        <td data-label="MESSAGE">${escapeHtml(r.message)}</td>
+        <td data-label="GIT SHA"><code>${escapeHtml(r.git_sha || "-")}</code></td>
+        <td data-label="AUTHOR">${escapeHtml(r.author)}</td>
+        <td data-label="CREATED" class="muted">${escapeHtml(r.created_at)}</td>
+        <td data-label="FILES">${r.file_count}</td>
+        <td class="action-cell"><button class="rb-btn ${isActive ? "secondary" : ""}" data-rev="${r.rev}">${isActive ? "Active" : "Switch to rev " + r.rev}</button></td>
       </tr>`;
     })
     .join("");
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Deployments | dialtone.earth</title>
-<style>
-:root{--bg:#0c0c0c;--panel:#131313;--fg:#fff;--muted:#9a9a9a;--line:#2c2c2c;--ok:#2fd065}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:#080808}
-nav{display:flex;gap:14px} main{max-width:1320px;margin:0 auto;padding:18px 20px 48px;display:flex;flex-direction:column;gap:16px}
-.card{background:var(--panel);border:1px solid var(--line);padding:14px 16px}
-table{width:100%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}
-button{background:#fff;color:#000;border:1px solid #fff;padding:6px 12px;font:inherit;font-weight:700;cursor:pointer}
-button.secondary{background:#181818;color:#fff;border-color:#555;font-weight:400}
-.ok{color:var(--ok)} .muted{color:var(--muted)} .link{color:#fff;text-decoration:underline}
-</style></head><body>
+<style>${PLATFORM_RESPONSIVE_CSS}</style></head><body>
 <header>
-  <div><strong>DIALTONE.EARTH // DEPLOYMENTS</strong> <span class="muted">(${escapeHtml(opts.actorEmail)})</span></div>
+  <div class="brand-bar"><strong>DIALTONE.EARTH // DEPLOYMENTS</strong> <span class="brand-meta">(${escapeHtml(opts.actorEmail)})</span></div>
   <nav><a class="link" href="/">Home</a><a class="link" href="/dialtone/admin">Admin</a><a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/logs">Logs</a><a class="link" href="https://test.dialtone.earth/">Test Workbench</a></nav>
 </header>
 <main>
   <section class="card">
     <div><strong>ACTIVE MAIN:</strong> ${opts.main ? `rev ${opts.main.rev} (${escapeHtml(opts.main.message)})` : "Worker static assets (no R2 lane promoted yet)"}</div>
-    <div><strong>STAGED TEST:</strong> ${opts.test ? `test rev ${opts.test.rev} (${escapeHtml(opts.test.message)})` : "Matches MAIN"}</div>
-    <div style="margin-top:10px;display:flex;gap:8px">
+    <div style="margin-top:6px"><strong>STAGED TEST:</strong> ${opts.test ? `test rev ${opts.test.rev} (${escapeHtml(opts.test.message)})` : "Matches MAIN"}</div>
+    <div class="inline-form">
       <button id="promote-btn" type="button">Promote TEST -&gt; MAIN</button>
       <button id="discard-btn" class="secondary" type="button">Discard TEST Preview</button>
     </div>
   </section>
   <section class="card">
     <h2>REVISIONS (ROLLBACK / ROLL-FORWARD)</h2>
-    <table>
+    <div class="table-wrap">
+    <table class="mobile-cards">
       <thead><tr><th>REV</th><th>MESSAGE</th><th>GIT SHA</th><th>AUTHOR</th><th>CREATED</th><th>FILES</th><th>ACTION</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="7" class="muted">No promoted revisions yet. Run <code>./dialtone-earth.sh push --test "msg"</code> then <code>./dialtone-earth.sh promote "msg"</code>.</td></tr>'}</tbody>
+      <tbody>${rows || '<tr class="empty-row"><td colspan="7" class="muted empty-cell">No promoted revisions yet. Run <code>./dialtone-earth.sh push --test "msg"</code> then <code>./dialtone-earth.sh promote "msg"</code>.</td></tr>'}</tbody>
     </table>
+    </div>
   </section>
 </main>
 <script>
@@ -563,26 +596,18 @@ function renderScopedLogsHtml(opts: {
 }): string {
   const body = opts.singleLog
     ? `<section class="card"><h2>LOG // ${escapeHtml(opts.singleLog.testId)}</h2><p><a class="link" href="/${encodeURIComponent(opts.channel)}/logs">All logs</a></p><pre>${escapeHtml(opts.singleLog.text)}</pre></section>`
-    : `<section class="card"><h2>${escapeHtml(opts.channel.toUpperCase())} LOGS &amp; TEST RUNS</h2><table><thead><tr><th>STATUS</th><th>CHECK</th><th>DURATION</th><th>LOG</th></tr></thead><tbody>${
+    : `<section class="card"><h2>${escapeHtml(opts.channel.toUpperCase())} LOGS &amp; TEST RUNS</h2><div class="table-wrap"><table class="mobile-cards"><thead><tr><th>STATUS</th><th>CHECK</th><th>DURATION</th><th>LOG</th></tr></thead><tbody>${
         opts.checks
           .map(
-            (c) => `<tr><td>${escapeHtml(c.status.toUpperCase())}</td><td><code>${escapeHtml(c.check_id)}</code></td><td>${c.duration_ms}ms</td><td><a class="link" href="/${encodeURIComponent(opts.channel)}/logs/${encodeURIComponent(c.test_id)}"><code>${escapeHtml(c.test_id.slice(0, 12))}</code></a></td></tr>`,
+            (c) => `<tr><td data-label="STATUS">${escapeHtml(c.status.toUpperCase())}</td><td data-label="CHECK"><code>${escapeHtml(c.check_id)}</code></td><td data-label="DURATION">${c.duration_ms}ms</td><td data-label="LOG"><a class="link" href="/${encodeURIComponent(opts.channel)}/logs/${encodeURIComponent(c.test_id)}"><code>${escapeHtml(c.test_id.slice(0, 12))}</code></a></td></tr>`,
           )
-          .join("") || '<tr><td colspan="4" class="muted">No test logs stored in R2 yet.</td></tr>'
-      }</tbody></table></section>`;
+          .join("") || '<tr class="empty-row"><td colspan="4" class="muted empty-cell">No test logs stored in R2 yet.</td></tr>'
+      }</tbody></table></div></section>`;
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${escapeHtml(opts.channel)} Logs | dialtone.earth</title>
-<style>
-body{margin:0;background:#0c0c0c;color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{display:flex;justify-content:space-between;padding:14px 20px;border-bottom:1px solid #2c2c2c;background:#080808}
-nav{display:flex;gap:14px} main{max-width:1280px;margin:0 auto;padding:18px 20px}
-.card{background:#131313;border:1px solid #2c2c2c;padding:14px 16px}
-table{width:100%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #2c2c2c}
-pre{background:#090909;border:1px solid #2c2c2c;padding:12px;overflow:auto;white-space:pre-wrap}
-.link{color:#fff;text-decoration:underline} .muted{color:#9a9a9a}
-</style></head><body>
-<header><div><strong>DIALTONE.EARTH // ${escapeHtml(opts.channel.toUpperCase())} LOGS</strong> <span class="muted">(${escapeHtml(opts.actorEmail)})</span></div>
+<style>${PLATFORM_RESPONSIVE_CSS}</style></head><body>
+<header><div class="brand-bar"><strong>DIALTONE.EARTH // ${escapeHtml(opts.channel.toUpperCase())} LOGS</strong> <span class="brand-meta">(${escapeHtml(opts.actorEmail)})</span></div>
 <nav><a class="link" href="/${encodeURIComponent(opts.channel)}/admin">Admin</a><a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/deployments">Deployments</a></nav></header>
 <main>${body}</main></body></html>`;
 }
