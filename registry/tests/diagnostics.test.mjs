@@ -271,14 +271,23 @@ test("scheduled HTTP-only diagnostics cron runs read-only GET checks and persist
     if (u === "https://dialtone.earth/api/live") {
       return new Response(JSON.stringify({ revision: 1 }), { status: 200 });
     }
+    if (u === "https://dialtone.earth/api/bootstrap/health") {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
     if (u === "https://metal.dialtone.earth/") {
       return new Response('<html><div id="app"></div></html>', { status: 200 });
     }
     if (u === "https://metal.dialtone.earth/api/mesh/state") {
       return new Response(JSON.stringify({ error: "auth required" }), { status: 401 });
     }
-    if (u === "https://test.dialtone.earth/") {
+    if (u === "https://test.dialtone.earth/" || u === "https://test.dialtone.earth/code" || u === "https://test.dialtone.earth/logs") {
       return new Response(null, { status: 302, headers: { Location: "/login" } });
+    }
+    if (u === "https://test.dialtone.earth/api/code" || u === "https://test.dialtone.earth/api/tests") {
+      return new Response(JSON.stringify({ error: "auth required" }), { status: 401 });
+    }
+    if (u === "https://test.dialtone.earth/login") {
+      return new Response('<html><div id="auth-globe-stage"></div></html>', { status: 200 });
     }
     return new Response("not found", { status: 404 });
   };
@@ -289,10 +298,62 @@ test("scheduled HTTP-only diagnostics cron runs read-only GET checks and persist
   });
   assert.equal(report.source, "cron");
   assert.equal(report.status, "pass");
-  assert.ok(report.summary.passed >= 5);
+  assert.ok(report.summary.passed >= 10, `expected >= 10 passing cron checks, got ${report.summary.passed}`);
   assert.ok(r2.store.has(`diag/runs/${report.loop_id}.json`));
   assert.ok(kv.store.has("diag:latest"));
   assert.ok(kv.store.has("diag:history"));
+
+  // Verify Cloudflare Edge fallback serves /, /logs, /api/tests, and /api/pipeline cleanly
+  // with zero workstation or VM origins reachable!
+  const ownerAuth = { Authorization: "Bearer owner-cli-bearer-secret-token-2026" };
+  const unreachableDeps = {
+    nowSec: () => 1_795_600_050,
+    fetchImpl: async () => {
+      throw new Error("origin unreachable");
+    },
+    verifyJwt: async () => ({ valid: false, reason: "invalid" }),
+  };
+
+  const edgeHome = await handleGatewayRequest(new Request("https://test.dialtone.earth/", { headers: ownerAuth }), env, unreachableDeps);
+  assert.equal(edgeHome.status, 200);
+  assert.match(await edgeHome.text(), /TEST\.DIALTONE\.EARTH \/ DIAGNOSTICS/);
+
+  const edgeTests = await handleGatewayRequest(new Request("https://test.dialtone.earth/api/tests", { headers: ownerAuth }), env, unreachableDeps);
+  assert.equal(edgeTests.status, 200);
+  const edgeTestsJson = await edgeTests.json();
+  assert.equal(edgeTestsJson.mode, "cloudflare-edge-fallback");
+  assert.ok(edgeTestsJson.tests.length >= 10);
+
+  const edgeLogs = await handleGatewayRequest(new Request("https://test.dialtone.earth/logs", { headers: ownerAuth }), env, unreachableDeps);
+  assert.equal(edgeLogs.status, 200);
+  assert.match(await edgeLogs.text(), /Edge Diagnostic Logs/);
+
+  // Verify multi-GCP-VM origin failover: vm-us down (502) -> vm-eu serves 200 seamlessly.
+  const multiVmEnv = {
+    ...env,
+    MESH_ORIGINS_MAP: JSON.stringify({
+      "test.dialtone.earth": [
+        "https://vm-us-origin.dialtone.earth",
+        "https://vm-eu-origin.dialtone.earth",
+      ],
+    }),
+  };
+  const failoverDeps = {
+    nowSec: () => 1_795_600_060,
+    fetchImpl: async (target) => {
+      if (String(target).startsWith("https://vm-us-origin.dialtone.earth")) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      return new Response("<html>vm-eu-cloud-origin-ok</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    },
+    verifyJwt: async () => ({ valid: false, reason: "invalid" }),
+  };
+  const failoverResp = await handleGatewayRequest(new Request("https://test.dialtone.earth/", { headers: ownerAuth }), multiVmEnv, failoverDeps);
+  assert.equal(failoverResp.status, 200);
+  assert.match(await failoverResp.text(), /vm-eu-cloud-origin-ok/);
 });
 
 test("diagnostics page groups checks by category and displays pending-migration distinctly without counting as failure", async () => {

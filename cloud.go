@@ -1,0 +1,941 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const cloudUsage = `usage: dialtone-earth cloud <subcommand> [flags]
+
+Run the lightweight pure-Go cloud origin and diagnostic test runner for Google Cloud VMs
+(vm-us, vm-eu, vm-asia) with zero Node.js, Vite, or workstation dependencies.
+
+Subcommands:
+  serve       Run the Bearer-authenticated mesh origin bridge + cloud test dashboard/runner
+  help        Show this help
+
+Flags for "cloud serve":
+  --listen <addr>          Loopback bind address (default: 127.0.0.1:8795)
+  --mesh-origin <url>      Local dialtone daemon HTTP API (default: http://127.0.0.1:8788)
+  --token-file <path>      File containing MESH_ORIGIN_TOKEN (>= 16 chars; or set MESH_ORIGIN_TOKEN env)
+  --data-dir <path>        Directory for local logs and diagnostics (default: repo root or ~/.dialtone-earth)
+  --nodes <csv>            Comma-separated cloud VM nodes (default: vm-us,vm-eu,vm-asia)
+  --dialtone-bin <path>    Path to dialtone CLI binary (default: ~/.dialtone/bin/dialtone)
+  --task-bin <path>        Path to dialtone-task binary (default: ~/.dialtone/plugins/task/dialtone-task)
+  --diag-interval <dur>    Periodic cloud-only diagnostic interval (default: 10m; 0 disables background loop)
+  --publish-url <url>      Optional URL to publish diagnostic reports (e.g. https://test.dialtone.earth)
+  --publish-live           Explicitly allow publishing to a non-localhost URL
+  --live-token-file <path> Path to LIVE_CONTROL_TOKEN file for --publish-live
+  --no-tasks               Disable dialtone-task mutations from diagnostic loops (default: true)
+`
+
+var (
+	cloudAllowedMeshRoutes = map[string]bool{
+		"/api/mesh":           true,
+		"/api/state":          true,
+		"/api/details":        true,
+		"/api/plugins":        true,
+		"/api/shell/sessions": true,
+		"/api/processes":      true,
+		"/api/probe":          true,
+		"/api/net":            true,
+		"/api/links":          true,
+	}
+	cloudSafeNodeIDRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	cloudTestRunPathRe = regexp.MustCompile(`^/api/test-runs/([a-f0-9]{32})(/log)?$`)
+	cloudSafeLoopIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$`)
+)
+
+// CloudServerConfig configures the lightweight GCP VM origin and test runner.
+type CloudServerConfig struct {
+	ListenAddr     string
+	MeshOrigin     string
+	Token          string
+	DataDir        string
+	Nodes          []string
+	DialtoneBin    string
+	TaskBin        string
+	DiagInterval   time.Duration
+	PublishURL     string
+	PublishLive    bool
+	LiveToken      string
+	NoTasks        bool
+	HTTPClient     *http.Client
+	DiagRunnerFunc func(ctx context.Context) (*DiagLoopReport, error)
+}
+
+type cloudOriginServer struct {
+	cfg        CloudServerConfig
+	httpClient *http.Client
+	runnerNode string
+
+	mu        sync.Mutex
+	running   bool
+	lastError string
+	lastRun   *DiagLoopReport
+}
+
+func runCloud(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || isHelp(args[0]) {
+		fmt.Fprint(stdout, cloudUsage)
+		return nil
+	}
+	switch args[0] {
+	case "serve":
+		return runCloudServe(args[1:], stdout, stderr)
+	default:
+		fmt.Fprint(stderr, cloudUsage)
+		return fmt.Errorf("unknown cloud subcommand %q", args[0])
+	}
+}
+
+func loadCloudOriginToken(tokenFile string) (string, error) {
+	if trimmed := strings.TrimSpace(tokenFile); trimmed != "" {
+		raw, err := os.ReadFile(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("read token file %s: %w", trimmed, err)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if len(tok) < 16 {
+			return "", errors.New("MESH_ORIGIN_TOKEN must be at least 16 characters")
+		}
+		return tok, nil
+	}
+	if envTok := strings.TrimSpace(os.Getenv("MESH_ORIGIN_TOKEN")); envTok != "" {
+		if len(envTok) < 16 {
+			return "", errors.New("MESH_ORIGIN_TOKEN must be at least 16 characters")
+		}
+		return envTok, nil
+	}
+	return "", errors.New("MESH_ORIGIN_TOKEN (>= 16 chars) is required via --token-file or MESH_ORIGIN_TOKEN env")
+}
+
+func runCloudServe(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("cloud serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	listen := fs.String("listen", "127.0.0.1:8795", "Loopback listen address")
+	meshOrigin := fs.String("mesh-origin", "http://127.0.0.1:8788", "Local dialtone daemon URL")
+	tokenFile := fs.String("token-file", "", "Path to MESH_ORIGIN_TOKEN file")
+	dataDirFlag := fs.String("data-dir", "", "Directory for local logs/diag output")
+	nodesCSV := fs.String("nodes", strings.Join(defaultCloudFleetNodes, ","), "Comma-separated cloud VM nodes")
+	dialtoneBin := fs.String("dialtone-bin", "", "Path to dialtone CLI binary")
+	taskBin := fs.String("task-bin", "", "Path to dialtone-task binary")
+	diagInterval := fs.Duration("diag-interval", 10*time.Minute, "Periodic cloud-only diagnostic interval (0 disables)")
+	publishURL := fs.String("publish-url", "", "Optional target URL to publish diagnostic reports")
+	publishLive := fs.Bool("publish-live", false, "Allow publishing diagnostic reports to non-localhost URL")
+	liveTokenFile := fs.String("live-token-file", "", "Path to LIVE_CONTROL_TOKEN file for --publish-live")
+	noTasks := fs.Bool("no-tasks", true, "Disable dialtone-task mutations from diagnostic loops")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, cloudUsage)
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("cloud serve accepts flags only; run `dialtone-earth cloud help`")
+	}
+
+	token, err := loadCloudOriginToken(*tokenFile)
+	if err != nil {
+		return err
+	}
+	dataDir, err := resolveDiagDataDir(*dataDirFlag)
+	if err != nil {
+		return err
+	}
+
+	liveToken := ""
+	if strings.TrimSpace(*publishURL) != "" {
+		if _, err := ValidateDiagPublishTarget(*publishURL, *publishLive); err != nil {
+			return err
+		}
+		if *publishLive {
+			tok, tokErr := loadLiveControlToken(*liveTokenFile)
+			if tokErr != nil {
+				return tokErr
+			}
+			liveToken = tok
+		}
+	}
+
+	var nodes []string
+	for _, p := range strings.Split(*nodesCSV, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			nodes = append(nodes, t)
+		}
+	}
+	if len(nodes) == 0 {
+		nodes = append([]string(nil), defaultCloudFleetNodes...)
+	}
+
+	srvObj, err := newCloudOriginServer(CloudServerConfig{
+		ListenAddr:   strings.TrimSpace(*listen),
+		MeshOrigin:   strings.TrimRight(strings.TrimSpace(*meshOrigin), "/"),
+		Token:        token,
+		DataDir:      dataDir,
+		Nodes:        nodes,
+		DialtoneBin:  strings.TrimSpace(*dialtoneBin),
+		TaskBin:      strings.TrimSpace(*taskBin),
+		DiagInterval: *diagInterval,
+		PublishURL:   strings.TrimSpace(*publishURL),
+		PublishLive:  *publishLive,
+		LiveToken:    liveToken,
+		NoTasks:      *noTasks,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	if srvObj.cfg.DiagInterval > 0 {
+		go srvObj.backgroundDiagLoop(ctx, stdout, stderr)
+	}
+
+	httpServer := &http.Server{
+		Addr:              srvObj.cfg.ListenAddr,
+		Handler:           srvObj,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = httpServer.Shutdown(shutCtx)
+	}()
+
+	fmt.Fprintf(stdout, "dialtone-earth cloud serve listening on http://%s\n", srvObj.cfg.ListenAddr)
+	fmt.Fprintf(stdout, "  runner node:   %s\n", srvObj.runnerNode)
+	fmt.Fprintf(stdout, "  mesh upstream: %s\n", srvObj.cfg.MeshOrigin)
+	fmt.Fprintf(stdout, "  cloud nodes:   %s\n", strings.Join(srvObj.cfg.Nodes, ", "))
+	fmt.Fprintf(stdout, "  data dir:      %s\n", srvObj.cfg.DataDir)
+	if srvObj.cfg.DiagInterval > 0 {
+		fmt.Fprintf(stdout, "  diag interval: %s (cloud-only quorum >= 1)\n", srvObj.cfg.DiagInterval)
+	}
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// NewCloudOriginHandler creates the pure-Go HTTP handler for GCP VM cloud origins.
+func NewCloudOriginHandler(cfg CloudServerConfig) (http.Handler, error) {
+	return newCloudOriginServer(cfg)
+}
+
+func newCloudOriginServer(cfg CloudServerConfig) (*cloudOriginServer, error) {
+	if len(strings.TrimSpace(cfg.Token)) < 16 {
+		return nil, errors.New("MESH_ORIGIN_TOKEN (>= 16 chars) is required")
+	}
+	if strings.TrimSpace(cfg.MeshOrigin) == "" {
+		cfg.MeshOrigin = "http://127.0.0.1:8788"
+	}
+	cfg.MeshOrigin = strings.TrimRight(strings.TrimSpace(cfg.MeshOrigin), "/")
+	if len(cfg.Nodes) == 0 {
+		cfg.Nodes = append([]string(nil), defaultCloudFleetNodes...)
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		dir, err := resolveDiagDataDir("")
+		if err != nil {
+			return nil, err
+		}
+		cfg.DataDir = dir
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	s := &cloudOriginServer{
+		cfg:        cfg,
+		httpClient: client,
+		runnerNode: detectRunnerNode(cfg.DialtoneBin),
+	}
+	if latest := s.loadLatestReport(); latest != nil {
+		s.lastRun = latest
+	}
+	return s, nil
+}
+
+func constantTimeTokenEqual(provided, expected string) bool {
+	if provided == "" || expected == "" || len(provided) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+func writeCloudJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func sanitizeMeshStatePayload(raw map[string]any) map[string]any {
+	sliceLast := func(v any, max int) []any {
+		arr, ok := v.([]any)
+		if !ok {
+			return []any{}
+		}
+		if len(arr) > max {
+			return arr[len(arr)-max:]
+		}
+		return arr
+	}
+	nodeStr, _ := raw["node"].(string)
+	procs, ok := raw["processes"].([]any)
+	if !ok {
+		procs = []any{}
+	}
+	return map[string]any{
+		"node":         nodeStr,
+		"events":       sliceLast(raw["events"], 25),
+		"alerts":       sliceLast(raw["alerts"], 25),
+		"blob_fetches": sliceLast(raw["blob_fetches"], 25),
+		"probe":        raw["probe"],
+		"processes":    procs,
+		"stats":        raw["stats"],
+	}
+}
+
+func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	isStaging := path == "/__staging" || strings.HasPrefix(path, "/__staging/")
+
+	// Non-staging routes are strictly read-only.
+	if !isStaging && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeCloudJSON(w, http.StatusMethodNotAllowed, map[string]string{
+			"error": "Method not allowed; cloud origin bridge is read-only",
+		})
+		return
+	}
+
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	bearer := ""
+	if len(authHeader) >= 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		bearer = strings.TrimSpace(authHeader[7:])
+	}
+	if !constantTimeTokenEqual(bearer, s.cfg.Token) {
+		writeCloudJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+		return
+	}
+
+	if isStaging {
+		owner := strings.TrimSpace(r.Header.Get("X-Dialtone-Staging-Owner"))
+		if owner == "" {
+			writeCloudJSON(w, http.StatusForbidden, map[string]string{
+				"error": "Missing verified staging owner header",
+			})
+			return
+		}
+		subPath := strings.TrimPrefix(path, "/__staging")
+		if subPath == "" {
+			subPath = "/"
+		}
+		s.handleStagingSubroute(w, r, subPath, owner)
+		return
+	}
+
+	// Read-only mesh & test routes for metal.dialtone.earth
+	if cloudAllowedMeshRoutes[path] {
+		s.proxyMeshRoute(w, r, path)
+		return
+	}
+	if path == "/api/tests" {
+		writeCloudJSON(w, http.StatusOK, s.buildTestsState())
+		return
+	}
+	if m := cloudTestRunPathRe.FindStringSubmatch(path); m != nil {
+		s.serveTestRunLog(w, m[1], m[2] == "/log")
+		return
+	}
+
+	writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Route not allowlisted"})
+}
+
+func (s *cloudOriginServer) proxyMeshRoute(w http.ResponseWriter, r *http.Request, path string) {
+	upstreamPath := path
+	if path == "/api/details" {
+		nodeID := r.URL.Query().Get("node_id")
+		if cloudSafeNodeIDRe.MatchString(nodeID) {
+			upstreamPath = "/api/details?node_id=" + url.QueryEscape(nodeID)
+		}
+	}
+
+	target := s.cfg.MeshOrigin + upstreamPath
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid upstream URL"})
+		return
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Local Dialtone upstream unavailable"})
+		return
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Failed reading Dialtone upstream"})
+		return
+	}
+	if path == "/api/state" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var parsed map[string]any
+		if json.Unmarshal(body, &parsed) == nil && parsed != nil {
+			writeCloudJSON(w, http.StatusOK, sanitizeMeshStatePayload(parsed))
+			return
+		}
+	}
+
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(resp.StatusCode)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *cloudOriginServer) handleStagingSubroute(w http.ResponseWriter, r *http.Request, subPath, owner string) {
+	switch {
+	case subPath == "/api/cloud/health" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		s.mu.Lock()
+		running := s.running
+		lastErr := s.lastError
+		last := s.lastRun
+		s.mu.Unlock()
+		payload := map[string]any{
+			"ok":          true,
+			"mode":        "cloud-vm-only",
+			"runner_node": s.runnerNode,
+			"cloud_nodes": s.cfg.Nodes,
+			"running":     running,
+			"last_error":  lastErr,
+		}
+		if last != nil {
+			payload["last_loop_id"] = last.LoopID
+			payload["last_status"] = last.Status
+			payload["last_ended_at"] = last.EndedAt
+			payload["last_summary"] = last.Summary
+		}
+		writeCloudJSON(w, http.StatusOK, payload)
+		return
+
+	case subPath == "/api/tests" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		writeCloudJSON(w, http.StatusOK, s.buildTestsState())
+		return
+
+	case subPath == "/api/tests/run" && r.Method == http.MethodPost:
+		started := s.triggerAsyncDiagRun(io.Discard, io.Discard)
+		writeCloudJSON(w, http.StatusAccepted, map[string]any{
+			"ok":          true,
+			"started":     started,
+			"running":     true,
+			"runner_node": s.runnerNode,
+			"mode":        "cloud-vm-only",
+		})
+		return
+
+	case subPath == "/api/pipeline" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		writeCloudJSON(w, http.StatusOK, s.buildCloudPipeline())
+		return
+
+	case subPath == "/api/diagnostics/latest" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		rep := s.currentReport()
+		if rep == nil {
+			writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "No cloud diagnostic loop recorded yet"})
+			return
+		}
+		writeCloudJSON(w, http.StatusOK, rep)
+		return
+
+	case subPath == "/api/diagnostics/history" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		writeCloudJSON(w, http.StatusOK, map[string]any{"history": s.loadHistory()})
+		return
+
+	case strings.HasPrefix(subPath, "/api/diagnostics/runs/") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		loopID := strings.TrimPrefix(subPath, "/api/diagnostics/runs/")
+		if !cloudSafeLoopIDRe.MatchString(loopID) {
+			writeCloudJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid loop_id"})
+			return
+		}
+		raw, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "logs", "diag", "runs", loopID+".json"))
+		if err != nil {
+			writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Loop not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+		return
+
+	case cloudTestRunPathRe.MatchString(subPath) && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		m := cloudTestRunPathRe.FindStringSubmatch(subPath)
+		s.serveTestRunLog(w, m[1], m[2] == "/log")
+		return
+
+	case (subPath == "/logs" || subPath == "/logs/") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		s.renderCloudLogsHTML(w, r, owner)
+		return
+
+	case (subPath == "/" || subPath == "/index.html") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		s.renderCloudDashboardHTML(w, r, owner)
+		return
+	}
+
+	writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Cloud staging route not found"})
+}
+
+func (s *cloudOriginServer) serveTestRunLog(w http.ResponseWriter, testID string, rawOnly bool) {
+	logPath := filepath.Join(s.cfg.DataDir, "logs", testID+".log")
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Test run log not found"})
+		return
+	}
+	if rawOnly {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(logBytes)
+		return
+	}
+	rec := map[string]any{
+		"test-id": testID,
+		"name":    "cloud-check",
+		"title":   "Cloud diagnostic check",
+		"status":  "pass",
+	}
+	if recBytes, recErr := os.ReadFile(filepath.Join(s.cfg.DataDir, "logs", testID+".json")); recErr == nil {
+		var parsed map[string]any
+		if json.Unmarshal(recBytes, &parsed) == nil && parsed != nil {
+			rec = parsed
+		}
+	}
+	rec["log"] = string(logBytes)
+	writeCloudJSON(w, http.StatusOK, map[string]any{"run": rec})
+}
+
+func (s *cloudOriginServer) loadLatestReport() *DiagLoopReport {
+	raw, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "logs", "diag", "latest.json"))
+	if err != nil {
+		return nil
+	}
+	var rep DiagLoopReport
+	if json.Unmarshal(raw, &rep) != nil || rep.LoopID == "" {
+		return nil
+	}
+	return &rep
+}
+
+func (s *cloudOriginServer) loadHistory() []DiagHistoryEntry {
+	raw, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "logs", "diag", "history.json"))
+	if err != nil {
+		return []DiagHistoryEntry{}
+	}
+	var hist []DiagHistoryEntry
+	if json.Unmarshal(raw, &hist) != nil {
+		return []DiagHistoryEntry{}
+	}
+	return hist
+}
+
+func (s *cloudOriginServer) currentReport() *DiagLoopReport {
+	s.mu.Lock()
+	rep := s.lastRun
+	s.mu.Unlock()
+	if rep != nil {
+		return rep
+	}
+	return s.loadLatestReport()
+}
+
+func (s *cloudOriginServer) buildTestsState() testState {
+	s.mu.Lock()
+	running := s.running
+	rep := s.lastRun
+	s.mu.Unlock()
+	if rep == nil {
+		rep = s.loadLatestReport()
+	}
+
+	if rep == nil {
+		specs := BuildDiagnosticDAG(DiagChecksConfig{
+			DialtoneBin:  s.cfg.DialtoneBin,
+			TaskBin:      s.cfg.TaskBin,
+			DaemonAPIURL: s.cfg.MeshOrigin,
+			Nodes:        s.cfg.Nodes,
+			CloudOnly:    true,
+		})
+		tests := make([]testEntry, 0, len(specs))
+		for _, sp := range specs {
+			st := "pending"
+			if running {
+				st = "running"
+			}
+			tests = append(tests, testEntry{
+				Name:    sp.ID,
+				Title:   sp.Title,
+				Section: "Cloud: " + sp.Category,
+				Status:  st,
+				Source:  "diag:" + sp.ID,
+			})
+		}
+		return testState{
+			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			Tests:       tests,
+		}
+	}
+
+	tests := make([]testEntry, 0, len(rep.Checks))
+	for _, c := range rep.Checks {
+		st := c.Status
+		switch st {
+		case DiagStatusSkipped:
+			st = "skip"
+		case DiagStatusInfo:
+			st = "pass"
+		}
+		elapsedStr := fmt.Sprintf("%.3f", float64(c.DurationMs)/1000.0)
+		tests = append(tests, testEntry{
+			Name:        c.CheckID,
+			Title:       c.Title,
+			Section:     "Cloud: " + c.Category,
+			Status:      st,
+			Elapsed:     elapsedStr,
+			LastElapsed: elapsedStr,
+			TestID:      c.TestID,
+			Source:      "diag:" + c.CheckID,
+			Timestamp:   c.EndedAt,
+		})
+	}
+	genAt := rep.EndedAt
+	if genAt == "" {
+		genAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	return testState{
+		GeneratedAt: genAt,
+		Tests:       tests,
+	}
+}
+
+func (s *cloudOriginServer) buildCloudPipeline() map[string]any {
+	s.mu.Lock()
+	running := s.running
+	lastErr := s.lastError
+	rep := s.lastRun
+	s.mu.Unlock()
+	if rep == nil {
+		rep = s.loadLatestReport()
+	}
+
+	stage := "idle"
+	msg := fmt.Sprintf("Cloud VM origin ready on %s (quorum >= 1 Google VM)", s.runnerNode)
+	passed, failed, total := 0, 0, 0
+	if rep != nil {
+		passed = rep.Summary.Passed
+		failed = rep.Summary.Failed
+		total = rep.Summary.Total
+		if rep.Status == DiagStatusPass {
+			stage = "deployed"
+			msg = fmt.Sprintf("Cloud-only suite passed (%d/%d) on %s", passed, total, rep.RunnerNode)
+		} else {
+			stage = "failed"
+			msg = fmt.Sprintf("Cloud-only suite had %d failure(s) on %s", failed, rep.RunnerNode)
+		}
+	}
+	if running {
+		stage = "testing"
+		msg = fmt.Sprintf("Running cloud-only diagnostics on %s...", s.runnerNode)
+	}
+	return map[string]any{
+		"stage":       stage,
+		"message":     msg,
+		"mode":        "cloud-vm-only",
+		"runner_node": s.runnerNode,
+		"cloud_nodes": s.cfg.Nodes,
+		"passed":      passed,
+		"failed":      failed,
+		"total":       total,
+		"last_error":  lastErr,
+		"updated_at":  time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func (s *cloudOriginServer) executeOneCloudDiag(ctx context.Context, stdout, stderr io.Writer) (*DiagLoopReport, error) {
+	if s.cfg.DiagRunnerFunc != nil {
+		rep, err := s.cfg.DiagRunnerFunc(ctx)
+		if err == nil && rep != nil {
+			_ = PersistDiagReportLocally(s.cfg.DataDir, rep, defaultDiagHistoryMax)
+		}
+		return rep, err
+	}
+
+	specs := BuildDiagnosticDAG(DiagChecksConfig{
+		DialtoneBin:  s.cfg.DialtoneBin,
+		TaskBin:      s.cfg.TaskBin,
+		DaemonAPIURL: s.cfg.MeshOrigin,
+		Nodes:        s.cfg.Nodes,
+		CloudOnly:    true,
+	})
+	report, err := ExecuteDiagDAG(ctx, specs, DiagRunMeta{
+		Source:     "cloud-vm",
+		RunnerNode: s.runnerNode,
+		Interval:   s.cfg.DiagInterval.String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !s.cfg.NoTasks {
+		store := &CLIDiagTaskStore{BinPath: s.cfg.TaskBin}
+		if fileExists(store.bin()) {
+			_ = SyncDiagTasks(ctx, store, report)
+		}
+	}
+	if err := PersistDiagReportLocally(s.cfg.DataDir, report, defaultDiagHistoryMax); err != nil {
+		return report, err
+	}
+	if s.cfg.PublishURL != "" {
+		if pubErr := PublishDiagReport(ctx, s.cfg.DataDir, report, DiagPublishOptions{
+			BaseURL:     s.cfg.PublishURL,
+			PublishLive: s.cfg.PublishLive,
+			Token:       s.cfg.LiveToken,
+		}); pubErr != nil {
+			fmt.Fprintf(stderr, "cloud diag publish warning: %v\n", pubErr)
+		}
+	}
+	fmt.Fprintf(stdout, "[cloud-diag] loop=%s status=%s pass=%d fail=%d skip=%d node=%s\n",
+		report.LoopID, report.Status, report.Summary.Passed, report.Summary.Failed, report.Summary.Skipped, s.runnerNode)
+	return report, nil
+}
+
+func (s *cloudOriginServer) triggerAsyncDiagRun(stdout, stderr io.Writer) bool {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return false
+	}
+	s.running = true
+	s.lastError = ""
+	s.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		rep, err := s.executeOneCloudDiag(ctx, stdout, stderr)
+		s.mu.Lock()
+		s.running = false
+		if err != nil {
+			s.lastError = err.Error()
+		}
+		if rep != nil {
+			s.lastRun = rep
+		}
+		s.mu.Unlock()
+	}()
+	return true
+}
+
+func (s *cloudOriginServer) backgroundDiagLoop(ctx context.Context, stdout, stderr io.Writer) {
+	runOnce := func() {
+		s.mu.Lock()
+		if s.running {
+			s.mu.Unlock()
+			return
+		}
+		s.running = true
+		s.lastError = ""
+		s.mu.Unlock()
+
+		runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		rep, err := s.executeOneCloudDiag(runCtx, stdout, stderr)
+		cancel()
+
+		s.mu.Lock()
+		s.running = false
+		if err != nil {
+			s.lastError = err.Error()
+		}
+		if rep != nil {
+			s.lastRun = rep
+		}
+		s.mu.Unlock()
+	}
+
+	runOnce()
+	ticker := time.NewTicker(s.cfg.DiagInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runOnce()
+		}
+	}
+}
+
+func (s *cloudOriginServer) renderCloudLogsHTML(w http.ResponseWriter, r *http.Request, owner string) {
+	testID := strings.TrimSpace(r.URL.Query().Get("test-id"))
+	var body strings.Builder
+	if testID != "" && regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(testID) {
+		raw, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "logs", testID+".log"))
+		if err != nil {
+			body.WriteString(`<section class="card"><p class="err">Log not found for test-id ` + html.EscapeString(testID) + `</p><p><a class="link" href="/logs">Back to logs index</a></p></section>`)
+		} else {
+			body.WriteString(`<section class="card"><h2>LOG // ` + html.EscapeString(testID) + `</h2><p><a class="link" href="/logs">All logs</a> | <a class="link" href="/api/test-runs/` + html.EscapeString(testID) + `/log">Raw text</a></p><pre>` + html.EscapeString(string(raw)) + `</pre></section>`)
+		}
+	} else {
+		st := s.buildTestsState()
+		var rows strings.Builder
+		for _, t := range st.Tests {
+			logCell := `<span class="muted">pending</span>`
+			if t.TestID != "" {
+				logCell = `<a class="link" href="/logs/?test-id=` + html.EscapeString(t.TestID) + `"><code>` + html.EscapeString(t.TestID[:12]) + `</code></a>`
+			}
+			rows.WriteString(`<tr><td><span class="st-` + html.EscapeString(t.Status) + `">` + html.EscapeString(strings.ToUpper(t.Status)) + `</span></td><td><code>` + html.EscapeString(t.Name) + `</code></td><td>` + html.EscapeString(t.Elapsed) + `s</td><td>` + logCell + `</td></tr>`)
+		}
+		body.WriteString(`<section class="card"><h2>CLOUD TEST LOGS (` + html.EscapeString(s.runnerNode) + `)</h2><table><thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>LOG</th></tr></thead><tbody>` + rows.String() + `</tbody></table></section>`)
+	}
+
+	page := fmt.Sprintf(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Logs | test.dialtone.earth</title>
+<style>
+body{margin:0;background:#0c0c0c;color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid #2c2c2c;background:#080808}
+nav{display:flex;gap:14px} main{max-width:1280px;margin:0 auto;padding:18px 20px}
+.card{background:#131313;border:1px solid #2c2c2c;padding:14px 16px}
+.link{color:#fff;text-decoration:underline} .muted{color:#9a9a9a} .err{color:#ef4136}
+table{width:100%%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #2c2c2c}
+pre{background:#090909;border:1px solid #2c2c2c;padding:12px;overflow:auto;white-space:pre-wrap}
+.st-pass{color:#2fd065} .st-fail{color:#ef4136} .st-skip{color:#f1c84b} .st-pending{color:#5bc0eb}
+</style></head><body>
+<header><div><strong>TEST.DIALTONE.EARTH // LOGS</strong> <span class="muted">(%s via %s)</span></div>
+<nav><a class="link" href="/">Dashboard</a><a class="link" href="/diagnostics">Diagnostics</a><a class="link" href="/logs">Logs</a><a class="link" href="/code">Code</a><a class="link" href="/auth/logout">Sign out</a></nav></header>
+<main>%s</main></body></html>`,
+		html.EscapeString(owner), html.EscapeString(s.runnerNode), body.String())
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, page)
+	}
+}
+
+func (s *cloudOriginServer) renderCloudDashboardHTML(w http.ResponseWriter, r *http.Request, owner string) {
+	st := s.buildTestsState()
+	pipe := s.buildCloudPipeline()
+
+	var rows strings.Builder
+	for _, t := range st.Tests {
+		logCell := `<span class="muted">n/a</span>`
+		if t.TestID != "" {
+			logCell = `<a class="link" href="/logs/?test-id=` + html.EscapeString(t.TestID) + `">log</a>`
+		}
+		rows.WriteString(fmt.Sprintf(`<tr><td><span class="badge st-%s">%s</span></td><td><code>%s</code></td><td>%s</td><td>%ss</td><td>%s</td></tr>`,
+			html.EscapeString(t.Status), html.EscapeString(strings.ToUpper(t.Status)),
+			html.EscapeString(t.Name), html.EscapeString(t.Title), html.EscapeString(t.Elapsed), logCell))
+	}
+
+	page := fmt.Sprintf(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cloud Test Dashboard | test.dialtone.earth</title>
+<style>
+body{margin:0;background:#0c0c0c;color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid #2c2c2c;background:#080808}
+nav{display:flex;flex-wrap:wrap;gap:14px} main{max-width:1360px;margin:0 auto;padding:18px 20px;display:flex;flex-direction:column;gap:16px}
+.card{background:#131313;border:1px solid #2c2c2c;padding:14px 16px}
+.bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
+button{background:#1e1e1e;color:#fff;border:1px solid #fff;padding:7px 14px;font:inherit;cursor:pointer}
+button:hover{background:#fff;color:#000}
+.link{color:#fff;text-decoration:underline} .muted{color:#9a9a9a}
+.badge{display:inline-block;padding:2px 6px;font-size:11px;font-weight:700;border:1px solid #2c2c2c}
+.st-pass{color:#2fd065;border-color:#2fd065} .st-fail{color:#ef4136;border-color:#ef4136} .st-skip{color:#f1c84b;border-color:#f1c84b} .st-pending,.st-running{color:#5bc0eb;border-color:#5bc0eb}
+table{width:100%%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #2c2c2c}
+</style></head><body>
+<header>
+  <div><strong>TEST.DIALTONE.EARTH // CLOUD VM RUNNER</strong> <span class="muted">(node=%s owner=%s)</span></div>
+  <nav>
+    <a class="link" href="/">Dashboard</a>
+    <a class="link" href="/diagnostics">Diagnostics</a>
+    <a class="link" href="/logs">Logs</a>
+    <a class="link" href="/code">Code</a>
+    <a class="link" href="/screenshots/">Screenshots</a>
+    <a class="link" href="/auth/logout">Sign out</a>
+  </nav>
+</header>
+<main>
+  <section class="card bar">
+    <div>
+      <div><strong>STATUS:</strong> %s</div>
+      <div class="muted">Cloud fleet: %s (quorum >= 1 online Google VM; zero workstation dependency)</div>
+    </div>
+    <div><button id="run-btn" type="button">Run Cloud Tests</button></div>
+  </section>
+  <section class="card">
+    <table><thead><tr><th>STATUS</th><th>CHECK</th><th>TITLE</th><th>TIME</th><th>LOG</th></tr></thead><tbody>%s</tbody></table>
+  </section>
+</main>
+<script>
+const btn = document.getElementById('run-btn');
+if (btn) {
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = 'Running...';
+    try {
+      await fetch('/api/tests/run', { method: 'POST' });
+      setTimeout(() => location.reload(), 2000);
+    } catch {
+      btn.disabled = false;
+      btn.textContent = 'Run Cloud Tests';
+    }
+  });
+}
+</script>
+</body></html>`,
+		html.EscapeString(s.runnerNode),
+		html.EscapeString(owner),
+		html.EscapeString(fmt.Sprint(pipe["message"])),
+		html.EscapeString(strings.Join(s.cfg.Nodes, ", ")),
+		rows.String(),
+	)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, page)
+	}
+}

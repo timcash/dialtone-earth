@@ -32,6 +32,17 @@ var defaultDiagAgentNodes = []string{
 	"build-1",
 }
 
+var defaultCloudFleetNodes = []string{
+	"vm-us",
+	"vm-eu",
+	"vm-asia",
+}
+
+func isCloudVMNode(node string) bool {
+	lower := strings.ToLower(strings.TrimSpace(node))
+	return strings.HasPrefix(lower, "vm-")
+}
+
 // DiagChecksConfig configures the real read-only diagnostic check DAG.
 type DiagChecksConfig struct {
 	DialtoneBin      string
@@ -41,6 +52,7 @@ type DiagChecksConfig struct {
 	MetalOrigin      string
 	TestOrigin       string
 	Nodes            []string
+	CloudOnly        bool
 	RunDialtoneTests bool
 	HTTPClient       *http.Client
 }
@@ -227,7 +239,11 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 	}
 	nodes := cfg.Nodes
 	if len(nodes) == 0 {
-		nodes = defaultDiagFleetNodes
+		if cfg.CloudOnly {
+			nodes = defaultCloudFleetNodes
+		} else {
+			nodes = defaultDiagFleetNodes
+		}
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
@@ -455,6 +471,22 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 			},
 		},
 		DiagCheckSpec{
+			ID:        "http.dialtone.bootstrap",
+			Category:  "http",
+			Title:     "dialtone.earth /api/bootstrap/health endpoint",
+			DependsOn: []string{"http.dialtone.home"},
+			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
+				code, _, body, ms, err := httpGet(ctx, httpClient, dialtoneOrigin+"/api/bootstrap/health")
+				if err != nil {
+					return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error()}
+				}
+				if code != http.StatusOK || !json.Valid([]byte(body)) {
+					return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("HTTP %d invalid JSON", code), Details: map[string]any{"status_code": code, "latency_ms": ms}}
+				}
+				return DiagCheckOutcome{Status: DiagStatusPass, Summary: fmt.Sprintf("HTTP 200 (%dms)", ms), Details: map[string]any{"status_code": code, "latency_ms": ms}}
+			},
+		},
+		DiagCheckSpec{
 			ID:       "http.test.auth_gate",
 			Category: "http",
 			Title:    "test.dialtone.earth owner-only login redirect gate",
@@ -475,6 +507,41 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 					Status:  DiagStatusPass,
 					Summary: fmt.Sprintf("302 -> /login (%dms), /login 200 (%dms)", ms, loginMs),
 					Details: map[string]any{"redirect_status": code, "location": loc, "login_status": loginCode, "latency_ms": ms + loginMs},
+				}
+			},
+		},
+		DiagCheckSpec{
+			ID:        "http.test.code_logs_gate",
+			Category:  "http",
+			Title:     "test.dialtone.earth /code, /logs, /api/code, /api/tests auth gates",
+			DependsOn: []string{"http.test.auth_gate"},
+			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
+				var totalMs int64
+				for _, path := range []string{"/code", "/logs"} {
+					code, hdr, _, ms, err := httpGet(ctx, noRedirectClient, testOrigin+path)
+					totalMs += ms
+					if err != nil {
+						return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("%s: %v", path, err)}
+					}
+					loc := hdr.Get("Location")
+					if code != http.StatusFound || loc != "/login" {
+						return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("GET %s expected 302 -> /login, got %d -> %q", path, code, loc)}
+					}
+				}
+				for _, apiPath := range []string{"/api/code", "/api/tests"} {
+					code, _, _, ms, err := httpGet(ctx, httpClient, testOrigin+apiPath)
+					totalMs += ms
+					if err != nil {
+						return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("%s: %v", apiPath, err)}
+					}
+					if code != http.StatusUnauthorized {
+						return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("GET %s expected 401, got %d", apiPath, code)}
+					}
+				}
+				return DiagCheckOutcome{
+					Status:  DiagStatusPass,
+					Summary: fmt.Sprintf("/code & /logs 302 -> /login, /api/code & /api/tests 401 (%dms)", totalMs),
+					Details: map[string]any{"latency_ms": totalMs},
 				}
 			},
 		},
@@ -600,7 +667,8 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 					}
 				}
 
-				if probeResp.Status != "ok" || !mshOK || !nbrOK {
+				singleNodeCloudOK := cfg.CloudOnly && mshOK && (len(probeResp.Probe.Beats) == 0 || (beatingOK == 0 && len(meshSnap.Nodes) <= 1))
+				if !singleNodeCloudOK && (probeResp.Status != "ok" || !mshOK || !nbrOK) {
 					return DiagCheckOutcome{
 						Status:  DiagStatusFail,
 						Error:   fmt.Sprintf("local mesh probe unhealthy: status=%s msh=%v nbr=%v passed=%d/%d", probeResp.Status, mshOK, nbrOK, probeResp.Probe.PassedCount, probeResp.Probe.TotalCount),
@@ -610,7 +678,9 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 					}
 				}
 				summary := fmt.Sprintf("mesh open (%d/%d probe checks, %d/%d peers beating)", probeResp.Probe.PassedCount, probeResp.Probe.TotalCount, beatingOK, len(probeResp.Probe.Beats))
-				if beatDetail != "" && probeResp.Probe.PassedCount < probeResp.Probe.TotalCount {
+				if singleNodeCloudOK && !nbrOK {
+					summary = fmt.Sprintf("single-node cloud mesh open (%d/%d probe checks, standalone VM mode)", probeResp.Probe.PassedCount, probeResp.Probe.TotalCount)
+				} else if beatDetail != "" && probeResp.Probe.PassedCount < probeResp.Probe.TotalCount {
 					summary += " [" + beatDetail + "]"
 				}
 				return DiagCheckOutcome{
@@ -635,6 +705,7 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 	)
 
 	// Per-node mesh, plugin, and dialtone daemon checks.
+	var meshNodeCheckIDs []string
 	var taskCheckIDs []string
 	var daemonCheckIDs []string
 	for _, rawNode := range nodes {
@@ -647,6 +718,7 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 		dispatchCheckID := "plugin.dispatch.node." + node
 		agentCheckID := "plugin.agent.node." + node
 		daemonCheckID := "dialtone.daemon.node." + node
+		meshNodeCheckIDs = append(meshNodeCheckIDs, meshCheckID)
 		taskCheckIDs = append(taskCheckIDs, taskCheckID)
 		daemonCheckIDs = append(daemonCheckIDs, daemonCheckID)
 
@@ -678,6 +750,13 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 					}
 
 					if node != selfNode && !hasSnap && !beatOK {
+						if cfg.CloudOnly {
+							return DiagCheckOutcome{
+								Status:     DiagStatusSkipped,
+								SkipReason: fmt.Sprintf("cloud VM %s offline (quorum requires >= 1 online Google VM)", node),
+								Details:    map[string]any{"node": node, "online": false, "path": pathKind, "cloud_only": true},
+							}
+						}
 						return DiagCheckOutcome{
 							Status:  DiagStatusFail,
 							Error:   fmt.Sprintf("peer %s offline (not beating in mesh probe)", node),
@@ -710,6 +789,15 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 						details["observed_addrs"] = snap.ObservedRemoteAddrs
 					}
 					if execErr != nil || execRes.ExitCode != 0 || execRes.TimedOut || !strings.Contains(strings.TrimSpace(execRes.Stdout), "ok") {
+						if cfg.CloudOnly && node != selfNode {
+							return DiagCheckOutcome{
+								Status:     DiagStatusSkipped,
+								SkipReason: fmt.Sprintf("cloud VM %s unreachable (exit=%d timed_out=%v; quorum requires >= 1 online VM)", node, execRes.ExitCode, execRes.TimedOut),
+								Details:    details,
+								Stdout:     rawOut,
+								Stderr:     rawErr,
+							}
+						}
 						errMsg := fmt.Sprintf("dialtone exec failed (exit=%d timed_out=%v err=%v)", execRes.ExitCode, execRes.TimedOut, execErr)
 						return DiagCheckOutcome{
 							Status:  DiagStatusFail,
@@ -870,6 +958,13 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 				Title:     fmt.Sprintf("Plugin dialtone-agent status on %s", node),
 				DependsOn: []string{meshCheckID},
 				Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
+					if cfg.CloudOnly && !isDiagAgentNode(node) {
+						return DiagCheckOutcome{
+							Status:     DiagStatusSkipped,
+							SkipReason: fmt.Sprintf("cloud-only mode: dialtone-agent not required on %s", node),
+							Details:    map[string]any{"node": node, "cloud_only": true, "installed": false},
+						}
+					}
 					rt.mu.RLock()
 					snap, hasSnap := rt.nodeByName[node]
 					rt.mu.RUnlock()
@@ -991,6 +1086,51 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 				},
 			},
 		)
+	}
+
+	if cfg.CloudOnly {
+		cloudNodes := append([]string(nil), nodes...)
+		specs = append(specs, DiagCheckSpec{
+			ID:        "mesh.cloud.quorum",
+			Category:  "metal",
+			Title:     "Google VM cloud fleet quorum (>= 1 online VM)",
+			DependsOn: []string{"mesh.local.probe"},
+			After:     meshNodeCheckIDs,
+			Run: func(ctx context.Context, deps map[string]DiagCheckResult) DiagCheckOutcome {
+				var online, offline []string
+				for _, n := range cloudNodes {
+					trimmed := strings.TrimSpace(n)
+					if trimmed == "" {
+						continue
+					}
+					res, ok := deps["mesh.node."+trimmed]
+					if ok && res.Status == DiagStatusPass {
+						online = append(online, trimmed)
+					} else {
+						offline = append(offline, trimmed)
+					}
+				}
+				details := map[string]any{
+					"online_count":  len(online),
+					"total_count":   len(online) + len(offline),
+					"online_nodes":  online,
+					"offline_nodes": offline,
+					"min_quorum":    1,
+				}
+				if len(online) == 0 {
+					return DiagCheckOutcome{
+						Status:  DiagStatusFail,
+						Error:   fmt.Sprintf("0/%d Google VMs reachable (quorum requires >= 1 online VM)", len(online)+len(offline)),
+						Details: details,
+					}
+				}
+				return DiagCheckOutcome{
+					Status:  DiagStatusPass,
+					Summary: fmt.Sprintf("%d/%d Google VM(s) online (%s) - quorum >= 1 satisfied", len(online), len(online)+len(offline), strings.Join(online, ", ")),
+					Details: details,
+				}
+			},
+		})
 	}
 
 	// Cross-node plugin.task.consistency check (runs after all per-node task checks).

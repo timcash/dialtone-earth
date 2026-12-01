@@ -701,6 +701,127 @@ export async function handleDiagnosticsRoute(
   return null;
 }
 
+/**
+ * Serves owner-authenticated /, /logs, /api/tests, and /api/pipeline directly from
+ * Cloudflare KV + R2 when no cloud VM or staging origin is reachable.
+ */
+export async function handleStagingEdgeFallback(
+  request: Request,
+  env: DiagnosticsEnv,
+  securityHeaders: Record<string, string>,
+): Promise<Response | null> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return null;
+  }
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  const r2 = env.DIALTONE_REGISTRY;
+
+  if (path === "/api/tests") {
+    const latest = await readLatest(kv);
+    const tests = (latest?.checks || []).map((c) => {
+      const elapsed = ((Number(c.duration_ms) || 0) / 1000).toFixed(3);
+      const st = c.status === "skipped" ? "skip" : c.status === "info" ? "pass" : c.status;
+      return {
+        name: c.check_id,
+        title: c.title,
+        section: "Diagnostics: " + (c.category || "http"),
+        status: st,
+        elapsed,
+        last_elapsed: elapsed,
+        "test-id": c.test_id,
+        source: `${latest?.source || "edge"}:${c.check_id}`,
+        updated_at: c.ended_at || latest?.ended_at || "",
+      };
+    });
+    return jsonResp(
+      {
+        command: "cloudflare-edge-diagnostics",
+        status: latest?.status || "idle",
+        started_at: latest?.started_at || "",
+        updated_at: latest?.ended_at || "",
+        mode: "cloudflare-edge-fallback",
+        runner_node: latest?.runner_node || "cloudflare-worker",
+        tests,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (path === "/api/pipeline") {
+    const latest = await readLatest(kv);
+    const summary = latest?.summary || { total: 0, passed: 0, failed: 0, skipped: 0 };
+    return jsonResp(
+      {
+        stage: latest ? (latest.status === "pass" ? "deployed" : "failed") : "idle",
+        message: latest
+          ? `Edge fallback (${latest.runner_node}): ${summary.passed}/${summary.total} checks passed`
+          : "Cloudflare Edge fallback ready (no cloud VM origin reachable)",
+        mode: "cloudflare-edge-fallback",
+        runner_node: latest?.runner_node || "cloudflare-worker",
+        passed: summary.passed,
+        failed: summary.failed,
+        total: summary.total,
+        updated_at: latest?.ended_at || "",
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (path === "/logs" || path === "/logs/") {
+    const testId = (url.searchParams.get("test-id") || "").trim();
+    if (testId && SAFE_TEST_ID_RE.test(testId) && r2) {
+      const logObj = await r2.get(R2_LOGS_PREFIX + testId + ".log");
+      const logText = logObj
+        ? typeof logObj.text === "function"
+          ? await logObj.text()
+          : new TextDecoder().decode(await logObj.arrayBuffer())
+        : `No stored log found in R2 for test-id ${testId}.`;
+      const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Log ${escapeHtml(testId)} | test.dialtone.earth</title>
+<style>body{margin:0;background:#0c0c0c;color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{display:flex;justify-content:space-between;padding:14px 20px;border-bottom:1px solid #2c2c2c;background:#080808}nav{display:flex;gap:14px}main{max-width:1280px;margin:0 auto;padding:18px 20px}.card{background:#131313;border:1px solid #2c2c2c;padding:14px 16px}.link{color:#fff;text-decoration:underline}pre{background:#090909;border:1px solid #2c2c2c;padding:12px;overflow:auto;white-space:pre-wrap}</style></head>
+<body><header><div><strong>TEST.DIALTONE.EARTH / LOGS (EDGE)</strong></div><nav><a class="link" href="/">Dashboard</a><a class="link" href="/diagnostics">Diagnostics</a><a class="link" href="/logs">Logs</a><a class="link" href="/code">Code</a><a class="link" href="/auth/logout">Sign out</a></nav></header>
+<main><section class="card"><h2>LOG // ${escapeHtml(testId)}</h2><p><a class="link" href="/logs">All logs</a> | <a class="link" href="/api/test-runs/${encodeURIComponent(testId)}/log">Raw text</a></p><pre>${escapeHtml(logText)}</pre></section></main></body></html>`;
+      return new Response(request.method === "HEAD" ? null : html, {
+        status: 200,
+        headers: diagHeaders(securityHeaders, "text/html; charset=utf-8"),
+      });
+    }
+    const latest = await readLatest(kv);
+    const rows = (latest?.checks || [])
+      .map((c) => {
+        const logLink = SAFE_TEST_ID_RE.test(c.test_id || "")
+          ? `<a class="link" href="/logs/?test-id=${encodeURIComponent(c.test_id)}"><code>${escapeHtml(c.test_id.slice(0, 12))}</code></a>`
+          : `<span class="muted">n/a</span>`;
+        return `<tr><td>${escapeHtml(c.status.toUpperCase())}</td><td><code>${escapeHtml(c.check_id)}</code></td><td>${c.duration_ms}ms</td><td>${logLink}</td></tr>`;
+      })
+      .join("");
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Logs | test.dialtone.earth</title>
+<style>body{margin:0;background:#0c0c0c;color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{display:flex;justify-content:space-between;padding:14px 20px;border-bottom:1px solid #2c2c2c;background:#080808}nav{display:flex;gap:14px}main{max-width:1280px;margin:0 auto;padding:18px 20px}.card{background:#131313;border:1px solid #2c2c2c;padding:14px 16px}.link{color:#fff;text-decoration:underline}.muted{color:#9a9a9a}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #2c2c2c}</style></head>
+<body><header><div><strong>TEST.DIALTONE.EARTH / LOGS (CLOUDFLARE EDGE)</strong></div><nav><a class="link" href="/">Dashboard</a><a class="link" href="/diagnostics">Diagnostics</a><a class="link" href="/logs">Logs</a><a class="link" href="/code">Code</a><a class="link" href="/auth/logout">Sign out</a></nav></header>
+<main><section class="card"><h2>Edge Diagnostic Logs</h2><table><thead><tr><th>STATUS</th><th>CHECK</th><th>DURATION</th><th>LOG</th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="muted">No diagnostic logs stored in edge R2 yet.</td></tr>'}</tbody></table></section></main></body></html>`;
+    return new Response(request.method === "HEAD" ? null : html, {
+      status: 200,
+      headers: diagHeaders(securityHeaders, "text/html; charset=utf-8"),
+    });
+  }
+
+  if (path === "/" || path === "/index.html") {
+    const [latest, history] = await Promise.all([readLatest(kv), readHistory(kv)]);
+    const html = renderDiagnosticsHtml(latest, history, "");
+    return new Response(request.method === "HEAD" ? null : html, {
+      status: 200,
+      headers: diagHeaders(securityHeaders, "text/html; charset=utf-8"),
+    });
+  }
+
+  return null;
+}
+
 function randomHex16(bytesLen: number): string {
   const buf = new Uint8Array(bytesLen);
   crypto.getRandomValues(buf);
@@ -893,6 +1014,22 @@ export async function runScheduledHttpDiagnostics(
   );
 
   await runHttpCheck(
+    "http.dialtone.bootstrap",
+    "dialtone.earth /api/bootstrap/health",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/api/bootstrap/health",
+    (resp, body) => {
+      if (resp.status !== 200) return `HTTP ${resp.status}`;
+      try {
+        JSON.parse(body);
+        return null;
+      } catch {
+        return "invalid JSON";
+      }
+    },
+  );
+
+  await runHttpCheck(
     "http.metal.home",
     "metal.dialtone.earth homepage",
     [],
@@ -920,6 +1057,62 @@ export async function runScheduledHttpDiagnostics(
       return null;
     },
     "manual",
+  );
+
+  await runHttpCheck(
+    "http.test.code_gate",
+    "test.dialtone.earth /code owner redirect gate",
+    ["http.test.auth_gate"],
+    "https://test.dialtone.earth/code",
+    (resp) => {
+      if (resp.status !== 302 || resp.headers.get("location") !== "/login") {
+        return `expected 302 -> /login, got ${resp.status} -> ${resp.headers.get("location") || ""}`;
+      }
+      return null;
+    },
+    "manual",
+  );
+
+  await runHttpCheck(
+    "http.test.logs_gate",
+    "test.dialtone.earth /logs owner redirect gate",
+    ["http.test.auth_gate"],
+    "https://test.dialtone.earth/logs",
+    (resp) => {
+      if (resp.status !== 302 || resp.headers.get("location") !== "/login") {
+        return `expected 302 -> /login, got ${resp.status} -> ${resp.headers.get("location") || ""}`;
+      }
+      return null;
+    },
+    "manual",
+  );
+
+  await runHttpCheck(
+    "http.test.api_code_gate",
+    "test.dialtone.earth /api/code anonymous 401 gate",
+    ["http.test.auth_gate"],
+    "https://test.dialtone.earth/api/code",
+    (resp) => (resp.status === 401 ? null : `expected 401, got ${resp.status}`),
+  );
+
+  await runHttpCheck(
+    "http.test.api_tests_gate",
+    "test.dialtone.earth /api/tests anonymous 401 gate",
+    ["http.test.auth_gate"],
+    "https://test.dialtone.earth/api/tests",
+    (resp) => (resp.status === 401 ? null : `expected 401, got ${resp.status}`),
+  );
+
+  await runHttpCheck(
+    "http.test.login",
+    "test.dialtone.earth /login 3D globe page",
+    ["http.test.auth_gate"],
+    "https://test.dialtone.earth/login",
+    (resp, body) => {
+      if (resp.status !== 200) return `HTTP ${resp.status}`;
+      if (!body.includes('id="auth-globe-stage"')) return 'missing id="auth-globe-stage"';
+      return null;
+    },
   );
 
   const endedMs = nowMs();

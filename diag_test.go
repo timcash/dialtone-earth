@@ -557,3 +557,85 @@ func TestDiagStaleTasksCheck(t *testing.T) {
 		t.Fatalf("expected fail for 2 stale tasks, got %+v", resFail)
 	}
 }
+
+func TestDiagCloudOnlyDAGExcludesWorkstationsAndSupportsQuorum(t *testing.T) {
+	specs := BuildDiagnosticDAG(DiagChecksConfig{CloudOnly: true})
+	waves, err := BuildDiagWaves(specs)
+	if err != nil {
+		t.Fatalf("BuildDiagWaves failed on cloud-only DAG: %v", err)
+	}
+	if len(waves) < 3 {
+		t.Fatalf("expected >= 3 waves in cloud-only DAG, got %d", len(waves))
+	}
+
+	byID := map[string]DiagCheckSpec{}
+	for _, s := range specs {
+		byID[s.ID] = s
+	}
+
+	for _, forbidden := range []string{
+		"mesh.node.legion",
+		"mesh.node.rosie",
+		"mesh.node.build-1",
+		"mesh.node.steamdeck-2",
+		"macapp.version.rosie",
+		"version.agent.node.rosie",
+		"version.agent.node.legion",
+	} {
+		if _, exists := byID[forbidden]; exists {
+			t.Errorf("cloud-only DAG must not include workstation check %q", forbidden)
+		}
+	}
+
+	for _, required := range []string{
+		"http.dialtone.bootstrap",
+		"http.test.code_logs_gate",
+		"mesh.node.vm-us",
+		"mesh.node.vm-eu",
+		"mesh.node.vm-asia",
+		"mesh.cloud.quorum",
+	} {
+		if _, exists := byID[required]; !exists {
+			t.Errorf("cloud-only DAG missing required check %q", required)
+		}
+	}
+
+	quorum := byID["mesh.cloud.quorum"]
+
+	// 1 of 3 Google VMs online -> PASS
+	oneOnline := quorum.Run(context.Background(), map[string]DiagCheckResult{
+		"mesh.node.vm-us":   {Status: DiagStatusPass},
+		"mesh.node.vm-eu":   {Status: DiagStatusSkipped},
+		"mesh.node.vm-asia": {Status: DiagStatusSkipped},
+	})
+	if oneOnline.Status != DiagStatusPass || !strings.Contains(oneOnline.Summary, "1/3 Google VM") {
+		t.Fatalf("expected quorum PASS with 1/3 Google VMs online, got %+v", oneOnline)
+	}
+
+	// 2 of 3 Google VMs online -> PASS
+	twoOnline := quorum.Run(context.Background(), map[string]DiagCheckResult{
+		"mesh.node.vm-us":   {Status: DiagStatusPass},
+		"mesh.node.vm-eu":   {Status: DiagStatusPass},
+		"mesh.node.vm-asia": {Status: DiagStatusSkipped},
+	})
+	if twoOnline.Status != DiagStatusPass || !strings.Contains(twoOnline.Summary, "2/3 Google VM") {
+		t.Fatalf("expected quorum PASS with 2/3 Google VMs online, got %+v", twoOnline)
+	}
+
+	// 0 of 3 Google VMs online -> FAIL
+	zeroOnline := quorum.Run(context.Background(), map[string]DiagCheckResult{
+		"mesh.node.vm-us":   {Status: DiagStatusSkipped},
+		"mesh.node.vm-eu":   {Status: DiagStatusSkipped},
+		"mesh.node.vm-asia": {Status: DiagStatusSkipped},
+	})
+	if zeroOnline.Status != DiagStatusFail {
+		t.Fatalf("expected quorum FAIL with 0/3 Google VMs online, got %+v", zeroOnline)
+	}
+
+	// Standalone binary without repo root resolves data dir cleanly.
+	tmpData := filepath.Join(t.TempDir(), "standalone-cloud-data")
+	resolved, err := resolveDiagDataDir(tmpData)
+	if err != nil || resolved != tmpData || !dirExists(resolved) {
+		t.Fatalf("resolveDiagDataDir(%q) = (%q, %v)", tmpData, resolved, err)
+	}
+}

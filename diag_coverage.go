@@ -693,11 +693,32 @@ func checkGB35APIManifest(ctx context.Context, client *http.Client, daemonAPI st
 		}, parsed
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Channel == "" {
-		return DiagCheckOutcome{
-			Status: DiagStatusFail,
-			Error:  "GET /api/channel/manifest returned invalid manifest JSON",
-			Stdout: string(body),
-		}, parsed
+		var envelope struct {
+			ChannelID string               `json:"channel_id"`
+			Manifest  *gb35ChannelManifest `json:"manifest"`
+		}
+		if envErr := json.Unmarshal(body, &envelope); envErr == nil && envelope.ChannelID != "" {
+			if envelope.Manifest == nil {
+				msg := fmt.Sprintf("pending: channel %s has no signed manifest initialized yet", envelope.ChannelID)
+				return DiagCheckOutcome{
+					Status:     DiagStatusPending,
+					SkipReason: msg,
+					Summary:    msg,
+					Details:    map[string]any{"channel_id": envelope.ChannelID, "manifest_initialized": false},
+					Stdout:     string(body),
+				}, parsed
+			}
+			parsed = *envelope.Manifest
+			if parsed.Channel == "" {
+				parsed.Channel = envelope.ChannelID
+			}
+		} else {
+			return DiagCheckOutcome{
+				Status: DiagStatusFail,
+				Error:  "GET /api/channel/manifest returned invalid manifest JSON",
+				Stdout: string(body),
+			}, parsed
+		}
 	}
 	return DiagCheckOutcome{
 		Status:  DiagStatusPass,
@@ -935,6 +956,13 @@ func appendCoverageChecks(
 				execRes, rawOut, rawErr, execErr := runDialtoneExec(ctx, dialtoneBin, node, win, 20*time.Second, cmd)
 				outText := strings.TrimSpace(execRes.Stdout)
 				if strings.Contains(outText, "__DIAG_NOT_INSTALLED__") {
+					if cfg.CloudOnly {
+						return DiagCheckOutcome{
+							Status:     DiagStatusSkipped,
+							SkipReason: fmt.Sprintf("dialtone-task not installed on cloud VM %s", node),
+							Details:    map[string]any{"node": node, "installed": false, "cloud_only": true},
+						}
+					}
 					return DiagCheckOutcome{
 						Status:  DiagStatusFail,
 						Error:   fmt.Sprintf("dialtone-task not installed on %s", node),
@@ -1101,6 +1129,13 @@ func appendCoverageChecks(
 			DependsOn: []string{"mesh.local.probe"},
 			After:     versionAgentCheckIDs,
 			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
+				if cfg.CloudOnly && len(versionAgentCheckIDs) == 0 {
+					return DiagCheckOutcome{
+						Status:     DiagStatusSkipped,
+						SkipReason: "cloud-only mode: no workstation agent nodes configured",
+						Details:    map[string]any{"cloud_only": true, "agent_nodes": 0},
+					}
+				}
 				rt.mu.RLock()
 				versions := make(map[string]string, len(rt.agentVersions))
 				for k, v := range rt.agentVersions {

@@ -270,7 +270,8 @@ async function checkLiveBrowserRender() {
       const navOverlapsCc = Boolean(navRect && ccRect && navRect.right > ccRect.left + 1);
       const menuBtn = document.querySelector('[data-testid="open-config"]')?.textContent?.trim() || "";
       const hasSim = document.body.innerText.includes("SIM");
-      const leaked = document.body.innerText.includes("legion") || document.body.innerText.includes("test-alpha");
+      const leaked = ["legion", "rosie", "build-1", "vm-us", "vm-eu", "vm-asia", "test-alpha"]
+        .some((name) => document.body.innerText.includes(name));
       return { tabs, bottomActionBtns, tourNavBtns, bottomCaptions, globeHeaders, globeOverlay, ccOverlapsMenu, navOverlapsCc, menuBtn, hasSim, leaked };
     })()`);
     assert.equal(desktopCheck.tabs, 0, `Expected 0 bottom-bar window-set tabs on production, got ${desktopCheck.tabs}`);

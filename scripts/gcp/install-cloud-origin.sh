@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Install lightweight pure-Go dialtone-earth cloud origin + test runner on any Google VM
+# (vm-us, vm-eu, vm-asia). Uses ~15 MiB RAM (fits comfortably on 953 MiB e2-micro VMs)
+# with zero Node.js, Vite, or workstation (legion/rosie/build-1) dependencies.
+#
+# Usage:
+#   DIALTONE_EARTH_BIN="$HOME/bin/dialtone-earth" \
+#   MESH_ORIGIN_TOKEN_FILE="$HOME/.dialtone-earth/mesh-origin.token" \
+#   ./install-cloud-origin.sh
+#
+# Optional Cloudflare Named Tunnel HA connector (if CLOUDFLARE_TUNNEL_TOKEN is set):
+#   Installs/updates a cloudflared systemd service pointing the shared tunnel at 127.0.0.1:8795.
+#   Running the same tunnel token on 1, 2, or 3 Google VMs gives automatic HA failover on Cloudflare.
+
+BIN_PATH="${DIALTONE_EARTH_BIN:-$HOME/bin/dialtone-earth}"
+DATA_DIR="${DIALTONE_EARTH_DATA_DIR:-$HOME/.dialtone-earth}"
+TOKEN_FILE="${MESH_ORIGIN_TOKEN_FILE:-$DATA_DIR/mesh-origin.token}"
+LIVE_TOKEN_FILE="${LIVE_CONTROL_TOKEN_FILE:-$DATA_DIR/live-control.token}"
+LISTEN_ADDR="${CLOUD_ORIGIN_LISTEN:-127.0.0.1:8795}"
+MESH_ORIGIN="${DIALTONE_MESH_ORIGIN:-http://127.0.0.1:8788}"
+DIAG_INTERVAL="${CLOUD_DIAG_INTERVAL:-10m}"
+PUBLISH_URL="${CLOUD_PUBLISH_URL:-https://test.dialtone.earth}"
+CLOUD_NODES="${CLOUD_FLEET_NODES:-vm-us,vm-eu,vm-asia}"
+SERVICE_USER="${SUDO_USER:-$USER}"
+
+if [ ! -x "$BIN_PATH" ]; then
+  echo "error: dialtone-earth binary not found or not executable at $BIN_PATH" >&2
+  echo "hint: distribute it via 'dialtone blob share' + 'dialtone blob pull' on the metal channel" >&2
+  exit 1
+fi
+
+mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
+
+if [ ! -s "$TOKEN_FILE" ]; then
+  echo "error: MESH_ORIGIN_TOKEN file missing or empty at $TOKEN_FILE" >&2
+  exit 1
+fi
+chmod 600 "$TOKEN_FILE"
+
+PUBLISH_ARGS=""
+if [ -s "$LIVE_TOKEN_FILE" ]; then
+  chmod 600 "$LIVE_TOKEN_FILE"
+  PUBLISH_ARGS="--publish-url $PUBLISH_URL --publish-live --live-token-file $LIVE_TOKEN_FILE"
+fi
+
+SERVICE_FILE="/etc/systemd/system/dialtone-earth-cloud.service"
+echo "Installing $SERVICE_FILE (user=$SERVICE_USER, listen=$LISTEN_ADDR)..."
+sudo tee "$SERVICE_FILE" >/dev/null <<EOF
+[Unit]
+Description=Dialtone Earth Cloud Origin & Diagnostic Runner (pure Go, GCP VM)
+After=network-online.target dialtone.service
+Wants=network-online.target dialtone.service
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+WorkingDirectory=$DATA_DIR
+ExecStart=$BIN_PATH cloud serve --listen $LISTEN_ADDR --mesh-origin $MESH_ORIGIN --token-file $TOKEN_FILE --data-dir $DATA_DIR --nodes $CLOUD_NODES --diag-interval $DIAG_INTERVAL $PUBLISH_ARGS
+Restart=always
+RestartSec=3
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now dialtone-earth-cloud.service
+sudo systemctl status --no-pager dialtone-earth-cloud.service | head -n 20
+echo "Installed dialtone-earth-cloud.service cleanly on $(hostname)."

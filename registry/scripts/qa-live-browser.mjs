@@ -58,9 +58,23 @@ const IS_STAGING_TEST =
   TARGET_ORIGIN.startsWith("http://localhost:") ||
   TARGET_ORIGIN.includes("test-channel");
 const NETWORK_LABEL = IS_STAGING_TEST ? "test" : "metal";
-const PRIMARY_NODE = IS_STAGING_TEST ? "test-alpha" : "legion";
-const PEER_NODE = IS_STAGING_TEST ? "test-beta" : "vm-us";
-const CAMERA_TARGET_NODE = IS_STAGING_TEST ? "test-beta" : "vm-asia";
+const PREFERRED_CLOUD_NODES = ["vm-us", "vm-eu", "vm-asia"];
+let PRIMARY_NODE =
+  process.env.QA_PRIMARY_NODE || (IS_STAGING_TEST ? "test-alpha" : "vm-us");
+let PEER_NODE =
+  process.env.QA_PEER_NODE || (IS_STAGING_TEST ? "test-beta" : "vm-eu");
+let CAMERA_TARGET_NODE =
+  process.env.QA_CAMERA_TARGET_NODE || (IS_STAGING_TEST ? "test-beta" : "vm-asia");
+let LIVE_ONLINE_NODES = [];
+const PRIVATE_NODE_LEAK_NAMES = [
+  "legion",
+  "rosie",
+  "build-1",
+  "vm-us",
+  "vm-eu",
+  "vm-asia",
+  "test-alpha",
+];
 const DIALTONE_LISTEN_ARG = IS_STAGING_TEST ? ["--listen", "127.0.0.1:8798"] : [];
 const DIALTONE_ENV = IS_STAGING_TEST
   ? { DIALTONE_STATE_DIR: process.env.DIALTONE_TEST_STATE_DIR || join(homedir(), ".dialtone-test-alpha") }
@@ -299,9 +313,10 @@ async function performMagicLinkLogin(cdp) {
 
   await cdp.waitFor(
     `authenticated LIVE ${NETWORK_LABEL} mode with real nodes`,
-    `location.pathname === "/" && document.body.innerText.includes("LIVE") && document.body.innerText.includes(${JSON.stringify(NETWORK_LABEL)}) && document.querySelector('[data-testid="live-badge"]') !== null && (document.body.innerText.includes(${JSON.stringify(PRIMARY_NODE)}) || document.body.innerText.includes(${JSON.stringify(PEER_NODE)}))`,
+    `location.pathname === "/" && document.body.innerText.includes("LIVE") && document.body.innerText.includes(${JSON.stringify(NETWORK_LABEL)}) && document.querySelector('[data-testid="live-badge"]') !== null && !document.body.innerText.includes("sim-atlas")`,
     20_000,
   );
+  await resolveLiveNodesFromPage(cdp);
   const replayResp = await fetch(`${TARGET_ORIGIN}/api/auth/verify`, {
     method: "POST",
     headers: {
@@ -323,9 +338,53 @@ async function performMagicLinkLogin(cdp) {
   await cdp.captureFrame("02-live-hydrated");
 }
 
+async function resolveLiveNodesFromPage(cdp) {
+  try {
+    const info = await cdp.eval(`(async () => {
+      const r = await fetch("/api/mesh/state", { cache: "no-store" });
+      if (!r.ok) return null;
+      const data = await r.json();
+      const rawNodes = Array.isArray(data?.nodes) ? data.nodes : [];
+      const names = rawNodes
+        .filter((n) => n && typeof n.node === "string" && n.node.trim())
+        .map((n) => ({
+          name: n.node.trim(),
+          os: String(n.os || "").toLowerCase(),
+          online: n.online !== false,
+        }));
+      return { selfNode: String(data?.self_node || "").trim(), nodes: names };
+    })()`);
+    if (!info || !Array.isArray(info.nodes) || info.nodes.length === 0) {
+      return;
+    }
+    const online = info.nodes.filter((n) => n.online).map((n) => n.name);
+    const allNames = online.length > 0 ? online : info.nodes.map((n) => n.name);
+    LIVE_ONLINE_NODES = allNames;
+
+    // Prefer Google cloud VMs (vm-us, vm-eu, vm-asia) so tests work with any >= 1 Google VMs
+    // without requiring legion, rosie, or build-1.
+    const cloudFirst = [
+      ...PREFERRED_CLOUD_NODES.filter((n) => allNames.includes(n)),
+      ...allNames.filter((n) => !PREFERRED_CLOUD_NODES.includes(n)),
+    ];
+    if (!process.env.QA_PRIMARY_NODE && !IS_STAGING_TEST && cloudFirst.length > 0) {
+      PRIMARY_NODE = cloudFirst[0];
+    }
+    if (!process.env.QA_PEER_NODE && !IS_STAGING_TEST && cloudFirst.length > 0) {
+      PEER_NODE = cloudFirst[1] || cloudFirst[0];
+    }
+    if (!process.env.QA_CAMERA_TARGET_NODE && !IS_STAGING_TEST && cloudFirst.length > 0) {
+      CAMERA_TARGET_NODE = cloudFirst[cloudFirst.length - 1] || cloudFirst[0];
+    }
+  } catch {
+    // keep defaults if /api/mesh/state is not reachable yet
+  }
+}
+
 async function ensureSignedIn(cdp, allowLogin = false) {
   await dismissOverlays(cdp);
   if (await isSignedInLive(cdp)) {
+    await resolveLiveNodesFromPage(cdp);
     return true;
   }
   // If we're on another tab/url, try navigating to TARGET_ORIGIN first (cookie may already exist in persistent profile!)
@@ -336,6 +395,7 @@ async function ensureSignedIn(cdp, allowLogin = false) {
     15_000,
   );
   if (await isSignedInLive(cdp)) {
+    await resolveLiveNodesFromPage(cdp);
     return true;
   }
   if (!allowLogin) {
@@ -344,6 +404,7 @@ async function ensureSignedIn(cdp, allowLogin = false) {
     );
   }
   await performMagicLinkLogin(cdp);
+  await resolveLiveNodesFromPage(cdp);
   return false;
 }
 
@@ -432,7 +493,9 @@ async function step01SignedOut(cdp) {
     const anonHome = await fetch(`${TARGET_ORIGIN}/`);
     assert.equal(anonHome.status, 200, "signed-out GET / should return 200");
     const anonHtml = await anonHome.text();
-    assert.ok(!anonHtml.includes("vm-asia"), "real metal node leaked in signed-out HTML");
+    for (const privNode of PRIVATE_NODE_LEAK_NAMES) {
+      assert.ok(!anonHtml.includes(privNode), `real node ${privNode} leaked in signed-out HTML`);
+    }
     await cdp.showBanner(`01 Signed-out 401 checks + clean HUD passed (LIVE ${NETWORK_LABEL})`);
     console.log(`  [PASS 01] 401 default-deny + clean HUD (0 globe headers, right overlay, bottom CC + menu-only) on LIVE ${NETWORK_LABEL}`);
     await sleep(Math.min(400, STEP_MS));
@@ -455,8 +518,9 @@ async function step01SignedOut(cdp) {
   );
   await cdp.showBanner("01 Signed-out SIM containment & zoomed-out 3D H3 globe");
   const signedOutText = await cdp.eval(`document.body.innerText`);
-  assert.ok(!signedOutText.includes(PRIMARY_NODE), `real ${NETWORK_LABEL} node leaked while signed out`);
-  assert.ok(!signedOutText.includes(PEER_NODE), `real ${NETWORK_LABEL} peer leaked while signed out`);
+  for (const privNode of PRIVATE_NODE_LEAK_NAMES) {
+    assert.ok(!signedOutText.includes(privNode), `real ${NETWORK_LABEL} node ${privNode} leaked while signed out`);
+  }
   await cdp.captureFrame("01-signed-out-sim");
   console.log(`  [PASS 01] 401 default-deny on protected routes + SIM mode renders zoomed-out 3D globe with zero ${NETWORK_LABEL} leaks`);
   await sleep(STEP_MS);
@@ -528,6 +592,10 @@ async function step04ShellRedaction(cdp) {
   }
   const demoShellSession = `qa-live-${randomBytes(3).toString("hex")}`;
   const synthSecret = "ghp_SYNTHETIC0123456789abcdef0123456789";
+  const shellCmd =
+    PRIMARY_NODE.startsWith("vm-") || PRIMARY_NODE === "rosie" || PRIMARY_NODE === "steamdeck-2"
+      ? `echo "QA_SHELL_OK token=${synthSecret}"`
+      : `Write-Output "QA_SHELL_OK token=${synthSecret}"`;
   try {
     await cdp.showBanner(`04 Live dialtone-shell (${demoShellSession} on ${PRIMARY_NODE}) & [REDACTED] check`);
     runDialtone(dtBin, ["shell", "new", demoShellSession, "--node", PRIMARY_NODE, ...DIALTONE_LISTEN_ARG], 20_000, DIALTONE_ENV);
@@ -541,7 +609,7 @@ async function step04ShellRedaction(cdp) {
         PRIMARY_NODE,
         ...DIALTONE_LISTEN_ARG,
         "--",
-        `Write-Output "QA_SHELL_OK token=${synthSecret}"`,
+        shellCmd,
       ],
       20_000,
       DIALTONE_ENV,

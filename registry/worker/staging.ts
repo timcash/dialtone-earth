@@ -2,7 +2,7 @@ import { verifySessionCookie } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
 import { handleRegistryRoute, renderOwnerCodePortal } from "./registry.ts";
 import { handleScreenshotsRoute } from "./screenshots.ts";
-import { handleDiagnosticsRoute } from "./diagnostics.ts";
+import { handleDiagnosticsRoute, handleStagingEdgeFallback } from "./diagnostics.ts";
 import type {
   AccessVerificationResult,
   GatewayDeps,
@@ -235,9 +235,13 @@ export async function handleStagingRoute({
     }
   }
 
-  // Owner verified: proxy to the enrolled local Test Dashboard origin via /__staging/*
+  // Owner verified: proxy to enrolled cloud VM / staging origin(s) via /__staging/*
   const origins = parseOriginsList(env.MESH_ORIGINS_MAP, host);
   if (origins.length === 0) {
+    const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders);
+    if (edgeFallback) {
+      return edgeFallback;
+    }
     return new Response(
       JSON.stringify({
         error: "Staging test dashboard origin is not enrolled in MESH_ORIGINS_MAP",
@@ -263,7 +267,9 @@ export async function handleStagingRoute({
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
   const bodyBuf = hasBody ? await request.arrayBuffer() : undefined;
 
-  for (const origin of origins) {
+  let lastUpstreamResp: Response | null = null;
+  for (let i = 0; i < origins.length; i += 1) {
+    const origin = origins[i];
     try {
       const targetUrl = `${origin}/__staging${url.pathname}${url.search}`;
       // Prefer the private Workers VPC binding when the test Worker has one.
@@ -276,6 +282,14 @@ export async function handleStagingRoute({
         body: bodyBuf,
         redirect: "manual",
       });
+      if (upstream.status >= 502 && upstream.status <= 504 && i < origins.length - 1) {
+        lastUpstreamResp = upstream;
+        continue;
+      }
+      if (upstream.status >= 502 && upstream.status <= 504) {
+        lastUpstreamResp = upstream;
+        break;
+      }
       const outHeaders = stagingHeaders(
         securityHeaders,
         upstream.headers.get("Content-Type"),
@@ -287,13 +301,29 @@ export async function handleStagingRoute({
         headers: outHeaders,
       });
     } catch {
-      // try next enrolled staging origin
+      // try next enrolled cloud VM / staging origin
     }
+  }
+
+  const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders);
+  if (edgeFallback) {
+    return edgeFallback;
+  }
+
+  if (lastUpstreamResp) {
+    const outHeaders = stagingHeaders(
+      securityHeaders,
+      lastUpstreamResp.headers.get("Content-Type"),
+    );
+    return new Response(lastUpstreamResp.body, {
+      status: lastUpstreamResp.status,
+      headers: outHeaders,
+    });
   }
 
   return new Response(
     JSON.stringify({
-      error: "Staging test dashboard origin unreachable (ensure `dialtone-earth dev --port 5174` and origin bridge are running)",
+      error: "Cloud VM and staging origins unreachable (start `dialtone-earth cloud serve` on any Google VM)",
     }),
     {
       status: 502,

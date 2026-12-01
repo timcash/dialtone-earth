@@ -33,7 +33,9 @@ Flags for "diag run" and "diag watch":
   --publish-live          Explicitly allow publishing to a non-localhost URL (default: false)
   --no-publish            Write local JSON logs only without HTTP POST publish
   --token-file <path>     Path to LIVE_CONTROL_TOKEN file (only used with --publish-live)
-  --nodes <csv>           Comma-separated metal nodes to check
+  --nodes <csv>           Comma-separated metal nodes to check (or "cloud" for GCP VMs)
+  --cloud-only            Cloudflare + Google VMs only (passes with any >= 1 online GCP VM)
+  --data-dir <path>       Directory for local logs/diag output (default: repo root or ~/.dialtone-earth)
   --dialtone-bin <path>   Path to dialtone CLI binary (default: ~/.dialtone/bin/dialtone)
   --task-bin <path>       Path to dialtone-task binary (default: ~/.dialtone/plugins/task/dialtone-task)
   --no-tasks              Disable creating/updating/closing dialtone-task diagnostic tasks
@@ -50,6 +52,9 @@ type diagCLIFlags struct {
 	noPublish        bool
 	tokenFile        string
 	nodesCSV         string
+	nodesExplicit    bool
+	cloudOnly        bool
+	dataDir          string
 	dialtoneBin      string
 	taskBin          string
 	noTasks          bool
@@ -85,6 +90,8 @@ func parseDiagFlags(name string, args []string, stdout, stderr io.Writer) (diagC
 	fs.BoolVar(&cfg.noPublish, "no-publish", false, "Write local JSON without HTTP POST publishing")
 	fs.StringVar(&cfg.tokenFile, "token-file", "", "Path to LIVE_CONTROL_TOKEN file (only with --publish-live)")
 	fs.StringVar(&cfg.nodesCSV, "nodes", strings.Join(defaultDiagFleetNodes, ","), "Comma-separated list of metal nodes")
+	fs.BoolVar(&cfg.cloudOnly, "cloud-only", strings.TrimSpace(os.Getenv("DIALTONE_CLOUD_ONLY")) == "1", "Cloudflare + Google VMs only (passes with any >= 1 online GCP VM)")
+	fs.StringVar(&cfg.dataDir, "data-dir", "", "Directory for local logs/diag output (default: repo root or ~/.dialtone-earth)")
 	fs.StringVar(&cfg.dialtoneBin, "dialtone-bin", "", "Path to dialtone CLI binary")
 	fs.StringVar(&cfg.taskBin, "task-bin", "", "Path to dialtone-task binary")
 	fs.BoolVar(&cfg.noTasks, "no-tasks", false, "Disable dialtone-task diagnostic task sync")
@@ -98,6 +105,18 @@ func parseDiagFlags(name string, args []string, stdout, stderr io.Writer) (diagC
 			return cfg, true, nil
 		}
 		return cfg, false, err
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "nodes" {
+			cfg.nodesExplicit = true
+		}
+	})
+	if strings.EqualFold(strings.TrimSpace(cfg.nodesCSV), "cloud") {
+		cfg.cloudOnly = true
+		cfg.nodesCSV = strings.Join(defaultCloudFleetNodes, ",")
+	}
+	if cfg.cloudOnly && !cfg.nodesExplicit {
+		cfg.nodesCSV = strings.Join(defaultCloudFleetNodes, ",")
 	}
 	if fs.NArg() != 0 {
 		return cfg, false, fmt.Errorf("%s accepts flags only; run `dialtone-earth diag help`", name)
@@ -168,20 +187,51 @@ func runDiagWatch(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func resolveDiagDataDir(override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return "", err
+		}
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return "", err
+		}
+		return abs, nil
+	}
+	if root, err := projectRoot(); err == nil {
+		return root, nil
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && strings.TrimSpace(home) != "" {
+		dir := filepath.Join(home, ".dialtone-earth")
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr == nil {
+			return dir, nil
+		}
+	}
+	return os.Getwd()
+}
+
 func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io.Writer) (*DiagLoopReport, error) {
-	root, err := projectRoot()
+	root, err := resolveDiagDataDir(cfg.dataDir)
 	if err != nil {
 		return nil, err
 	}
 
+	runnerNode := detectRunnerNode(cfg.dialtoneBin)
+	cloudOnly := cfg.cloudOnly
+	nodesCSV := cfg.nodesCSV
+	if !cloudOnly && !cfg.nodesExplicit && isCloudVMNode(runnerNode) {
+		cloudOnly = true
+		nodesCSV = strings.Join(defaultCloudFleetNodes, ",")
+	}
+
 	var nodes []string
-	for _, part := range strings.Split(cfg.nodesCSV, ",") {
+	for _, part := range strings.Split(nodesCSV, ",") {
 		if trimmed := strings.TrimSpace(part); trimmed != "" {
 			nodes = append(nodes, trimmed)
 		}
 	}
 
-	runnerNode := detectRunnerNode(cfg.dialtoneBin)
 	branch, commit := diagGitInfo(root)
 	pipe := readPipelineState(root)
 	shotsURL := pipe.ScreenshotsURL
@@ -206,6 +256,7 @@ func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io
 		DialtoneBin:      cfg.dialtoneBin,
 		TaskBin:          cfg.taskBin,
 		Nodes:            nodes,
+		CloudOnly:        cloudOnly,
 		RunDialtoneTests: cfg.runDialtoneTests,
 	})
 

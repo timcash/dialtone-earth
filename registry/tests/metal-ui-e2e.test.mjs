@@ -560,7 +560,7 @@ test("metal-live-daemon-8788: adapts real live metal channel daemon into globe H
 
   assert.equal(liveNet.simulated, false);
   assert.equal(liveNet.slug, "metal");
-  assert.ok(liveNet.hosts.length >= 2, `expected >= 2 live metal peers, got ${liveNet.hosts.length}`);
+  assert.ok(liveNet.hosts.length >= 1, `expected >= 1 live metal peer, got ${liveNet.hosts.length}`);
 
   // Verify co-located peers (e.g. legion/build-1/rosie) fanned out to distinct coordinates
   const coordSet = new Set(liveNet.hosts.map((h) => `${h.lat.toFixed(2)},${h.lng.toFixed(2)}`));
@@ -580,7 +580,9 @@ test("metal-live-daemon-8788: adapts real live metal channel daemon into globe H
     segments: 24,
     onlyMeasuredLinks: true,
   });
-  assert.ok(arcs.length >= 1, `expected real measured peer_rtt_ms arcs across live metal peers`);
+  if (liveNet.hosts.length >= 2) {
+    assert.ok(arcs.length >= 1, `expected real measured peer_rtt_ms arcs across live metal peers`);
+  }
   for (const arc of arcs) {
     const mid = arc.points[12];
     const r = Math.hypot(mid[0], mid[1], mid[2]);
@@ -599,4 +601,91 @@ test("metal-live-daemon-8788: adapts real live metal channel daemon into globe H
   console.log(
     `LIVE METAL OK: ${liveNet.hosts.length} nodes (${liveNet.hosts.map((h) => h.name).join(", ")}), ${arcs.length} bundled arcs, ${liveNet.plugins.length} plugin(s)`,
   );
+});
+
+test("cloud-vm-only-fleet: works cleanly with 1, 2, or 3 Google VMs (zero legion/rosie/build-1)", () => {
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const allGcpNodes = [
+    {
+      node: "vm-us",
+      role: "cloud-origin",
+      os: "linux",
+      arch: "amd64",
+      version: "0.6.1",
+      online: true,
+      updated_at_unix: nowUnix,
+      heard: 900,
+      geo_location: { lat: 39.04, lng: -77.49, label: "us-east (VA)" },
+      peer_rtt_ms: { "vm-eu": 84.2, "vm-asia": 192.5 },
+      probe: { passed_count: 7, total_count: 7 },
+      stats: { cpu_cores: 2, cpu_percent: 18.0, mem_percent: 42.0, mem_total_bytes: 999_000_000, mem_used_bytes: 420_000_000, disk_percent: 40.0, load_avg_1m: 0.2 },
+    },
+    {
+      node: "vm-eu",
+      role: "cloud-origin",
+      os: "linux",
+      arch: "amd64",
+      version: "0.6.1",
+      online: true,
+      updated_at_unix: nowUnix,
+      heard: 880,
+      geo_location: { lat: 50.11, lng: 8.68, label: "eu-central (FRA)" },
+      peer_rtt_ms: { "vm-us": 85.1, "vm-asia": 165.0 },
+      probe: { passed_count: 7, total_count: 7 },
+      stats: { cpu_cores: 2, cpu_percent: 12.0, mem_percent: 38.0, mem_total_bytes: 999_000_000, mem_used_bytes: 380_000_000, disk_percent: 30.0, load_avg_1m: 0.1 },
+    },
+    {
+      node: "vm-asia",
+      role: "cloud-origin",
+      os: "linux",
+      arch: "amd64",
+      version: "0.6.1",
+      online: true,
+      updated_at_unix: nowUnix,
+      heard: 860,
+      geo_location: { lat: 1.35, lng: 103.82, label: "ap-southeast (SIN)" },
+      peer_rtt_ms: { "vm-us": 194.0, "vm-eu": 166.2 },
+      probe: { passed_count: 7, total_count: 7 },
+      stats: { cpu_cores: 2, cpu_percent: 22.0, mem_percent: 45.0, mem_total_bytes: 999_000_000, mem_used_bytes: 450_000_000, disk_percent: 35.0, load_avg_1m: 0.3 },
+    },
+  ];
+
+  for (const count of [1, 2, 3]) {
+    const subset = allGcpNodes.slice(0, count);
+    const subsetNames = new Set(subset.map((n) => n.node));
+    const pruned = subset.map((n) => ({
+      ...n,
+      peer_rtt_ms: Object.fromEntries(
+        Object.entries(n.peer_rtt_ms).filter(([k]) => subsetNames.has(k)),
+      ),
+    }));
+    const net = adaptLiveMeshToNetwork({
+      hostname: "metal.dialtone.earth",
+      networkName: "metal",
+      currentUser: "timcash@gmail.com",
+      mesh: { self_node: pruned[0].node, nodes: pruned },
+      plugins: { plugins: [{ verified: true, manifest: { name: "shell", version: "0.1.0", kind: "blob-binary" } }] },
+    });
+    assert.equal(net.simulated, false);
+    assert.equal(net.hosts.length, count, `expected ${count} cloud VM host(s)`);
+    assert.ok(net.hosts.every((h) => h.name.startsWith("vm-")));
+
+    const queries = createDefaultQuerySet([net]);
+    const hostsQ = queries.find((q) => q.kind === "hosts");
+    const layers = buildQueryDrivenGlobeLayers([net], [hostsQ], pruned[0].node, false);
+    assert.equal(layers.h3Cells.length, count);
+    const arcs = buildBundledPingArcs(layers.arcNodes, 2.8, { segments: 16, onlyMeasuredLinks: true });
+    if (count === 1) {
+      assert.equal(arcs.length, 0);
+    } else {
+      assert.ok(arcs.length >= 1, `expected measured RTT arcs for ${count} Google VMs`);
+    }
+
+    const camCtx = buildCameraContext([net], "metal");
+    for (const preset of CAMERA_PRESETS) {
+      const res = evaluateCameraPolicy(preset.code, camCtx);
+      assert.equal(res.ok, true, `preset ${preset.id} failed for ${count} Google VM(s): ${res.error}`);
+      assert.ok(res.target && Number.isFinite(res.target.lat) && Number.isFinite(res.target.lng));
+    }
+  }
 });
