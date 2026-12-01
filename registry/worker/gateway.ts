@@ -443,13 +443,13 @@ export async function handleGatewayRequest(
               origins,
               "/api/shell/sessions",
               env.MESH_ORIGIN_TOKEN,
-              fetchImpl,
+              effectiveOriginFetch,
             ),
             fetchJsonFromOrigins(
               origins,
               "/api/state",
               env.MESH_ORIGIN_TOKEN,
-              fetchImpl,
+              effectiveOriginFetch,
             ),
           ])
         : [null, null];

@@ -14,8 +14,8 @@
     { "binding": "DIALTONE_REGISTRY", "bucket_name": "dialtone-earth-test-registry" }
   ],
   "send_email": [ { "name": "SEND_EMAIL" } ],
-  // Private path to the dashboard origin on legion: tunnel dialtone-earth-test-origin -> 127.0.0.1:8790 (origin bridge).
-  "vpc_services": [ { "binding": "STAGING_ORIGIN", "service_id": "01a224ee-3275-7f92-9005-0de36c54d7a4", "remote": true } ],
+  // test.dialtone.earth runs 100% on Cloudflare Edge (KV + R2 + */10 cron + POST /api/tests/run)
+  // and optional GCP VM cloud origins in MESH_ORIGINS_MAP — zero Legion/Rosie/Build-1 VPC tunnel dependency.
   "triggers": { "crons": ["*/10 * * * *"] },
   "vars": {
     "AGENT_LOGIN_KEYS": "{\"legion\":\"e6lpN9L6+OFtT1Yd4eDWZndA1R25Dj4nNoU5f2G8Rls=\",\"rosie\":\"761mOPk5JltLwm89InvgTdyM3k+KqQmK5srX+CFk8hA=\"}"

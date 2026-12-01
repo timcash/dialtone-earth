@@ -147,3 +147,20 @@ func TestZeroGitHubDevWorkflow(t *testing.T) {
 		}
 	}
 }
+
+func TestNoWorkstationDependenciesInDeployConfig(t *testing.T) {
+	if dirExists(filepath.Join("scripts", "legion")) {
+		t.Errorf("scripts/legion must not exist; deployment and test origins must not depend on Legion, Rosie, or build-1")
+	}
+	testWrangler := readFileString(t, filepath.Join("registry", "wrangler.test.jsonc"))
+	for _, forbidden := range []string{
+		"01a224ee-3275-7f92-9005-0de36c54d7a4",
+		"dialtone-earth-test-origin",
+		"STAGING_ORIGIN",
+		"127.0.0.1:8790",
+	} {
+		if strings.Contains(testWrangler, forbidden) {
+			t.Errorf("registry/wrangler.test.jsonc must not contain Legion tunnel dependency %q", forbidden)
+		}
+	}
+}
