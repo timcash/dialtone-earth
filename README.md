@@ -153,6 +153,10 @@ go run . diag run                                       # run one diagnostic DAG
 go run . diag run --cloud-only                          # run Cloudflare + Google VMs only diagnostics (passes with any >= 1 online GCP VM)
 go run . diag watch --interval 10m                      # repeat diagnostic DAG loops every 10 minutes
 go run . cloud serve --listen 127.0.0.1:8795            # run lightweight pure-Go GCP VM origin bridge + cloud test runner (zero Node.js)
+go run . tunnel status                                   # which nodes (legion, vm-us, vm-eu, vm-asia) serve metal.dialtone.earth (Cloudflare connectors)
+go run . tunnel on --node vm-us                          # install mesh origin + tunnel replica on a node over the mesh (verifies origin before connecting)
+go run . tunnel off --node vm-us [--all] [--purge]       # remove the node from the pool (--purge = full rollback); --dry-run to preview
+go run . tunnel verify --count 10                        # tally which node answers /api/channels/metal/mesh/state
 go run . clean                                          # remove generated artifacts; retain archived run logs
 ```
 

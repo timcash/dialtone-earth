@@ -40,6 +40,7 @@ Actions:
   screenshots Capture annotated test UI screenshots and build stable gallery
   diag        Run or watch automated diagnostic DAG loops across earth, metal, and plugins
   cloud       Run lightweight pure-Go cloud origin and test runner for GCP VMs
+  tunnel      Turn the metal origin + tunnel replica on/off per node, status, verify
   dev         Start the test dashboard without running tests
   help        Show this help
 
@@ -55,6 +56,9 @@ Flags:
   screenshots [--publish-live]  Capture annotated screenshots (dry-run by default)
   diag <run|watch> [--interval 10m]         Run or loop diagnostic DAG checks and publish results
   cloud serve [--listen 127.0.0.1:8795]     Run GCP VM origin bridge + cloud-only diagnostic runner
+  tunnel status [--node <n>] [--json]       Which nodes serve metal.dialtone.earth (Cloudflare connectors)
+  tunnel on|off --node <n> [--dry-run]      Add/remove a node's origin + tunnel replica (off: --all, --purge)
+  tunnel verify [--count 10]                Tally which node answers /api/channels/metal/mesh/state
   deploy --dry-run [--target prod|test]     Preview the pure-Go Cloudflare API deploy (no changes)
   deploy --live [--target prod|test] [--require-pass]
                            Publish via pure-Go Cloudflare API (no Wrangler fallback; needs CLOUDFLARE_API_TOKEN/ACCOUNT_ID)
@@ -126,6 +130,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runDiag(args[1:], stdout, stderr)
 	case "cloud":
 		err = runCloud(args[1:], stdout, stderr)
+	case "tunnel":
+		err = runTunnel(args[1:], stdout, stderr)
 	case "dev":
 		err = runDev(args[1:], stdout, stderr)
 	default:
