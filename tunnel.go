@@ -643,7 +643,12 @@ func installScriptCommand(env map[string]string) string {
 	sort.Strings(keys)
 	var envs []string
 	for _, k := range keys {
-		envs = append(envs, k+"="+shellQuote(env[k]))
+		v := env[k]
+		if strings.HasPrefix(v, "$HOME/") {
+			envs = append(envs, k+"=\"$HOME\""+shellQuote(strings.TrimPrefix(v, "$HOME")))
+			continue
+		}
+		envs = append(envs, k+"="+shellQuote(v))
 	}
 	enc := base64.StdEncoding.EncodeToString([]byte(embeddedInstallCloudOriginScript))
 	return "set -e; T=$(mktemp); trap 'rm -f \"$T\"' EXIT; printf '%s' '" + enc + "' | base64 -d > \"$T\"; " +

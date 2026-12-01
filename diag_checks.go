@@ -202,7 +202,7 @@ func runDialtoneExec(ctx context.Context, bin, node string, win bool, timeout ti
 		"exec",
 		"--node", node,
 		shellFlag,
-		"--timeout", timeout.String(),
+		"--timeout", fmt.Sprintf("%ds", int(timeout.Seconds())),
 		"--json",
 		"--",
 		command,
