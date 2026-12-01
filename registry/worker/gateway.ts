@@ -5,6 +5,8 @@ import {
   type MagicLinkDeps,
   type MagicLinkEnv,
 } from "./auth.ts";
+import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
+import { handleEnrollRoute } from "./enroll.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
 import { handlePlatformRoute } from "./platform.ts";
@@ -25,7 +27,7 @@ export interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
 }
 
-export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv {
+export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
@@ -133,6 +135,20 @@ export async function handleGatewayRequest(
     if (stagingResp) {
       return stagingResp;
     }
+  }
+
+  const enrollResponse = handleEnrollRoute(request, SECURITY_HEADERS);
+  if (enrollResponse) {
+    return enrollResponse;
+  }
+
+  const bootstrapResponse = await handleBootstrapRoute(
+    request,
+    env,
+    SECURITY_HEADERS,
+  );
+  if (bootstrapResponse) {
+    return bootstrapResponse;
   }
 
   // LoopClimber-adapted platform routes: /dialtone/admin, /<channel>/admin, /<channel> (e.g. /metal),

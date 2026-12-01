@@ -77,6 +77,7 @@ const RESERVED_TOP_SLUGS = new Set([
   "auth",
   "code",
   "diagnostics",
+  "enroll",
   "favicon.ico",
   "favicon.svg",
   "install.ps1",

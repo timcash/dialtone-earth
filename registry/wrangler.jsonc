@@ -9,6 +9,10 @@
     {
       "binding": "DIALTONE_AUTH_TOKENS",
       "id": "d806e1d9d36347cc9e4523e62dd6c761"
+    },
+    {
+      "binding": "BOOTSTRAP_KV",
+      "id": "3ef98ed890a141eda9edabba7e246b19"
     }
   ],
   "r2_buckets": [
@@ -22,8 +26,16 @@
       "name": "SEND_EMAIL"
     }
   ],
+  "vpc_services": [
+    {
+      "binding": "METAL_ORIGIN",
+      "service_id": "01a2258b-fc2a-78b0-b59b-dde74cb6642a",
+      "remote": true
+    }
+  ],
   "vars": {
-    "AGENT_LOGIN_KEYS": "{\"legion\":\"e6lpN9L6+OFtT1Yd4eDWZndA1R25Dj4nNoU5f2G8Rls=\",\"rosie\":\"761mOPk5JltLwm89InvgTdyM3k+KqQmK5srX+CFk8hA=\"}"
+    "AGENT_LOGIN_KEYS": "{\"legion\":\"e6lpN9L6+OFtT1Yd4eDWZndA1R25Dj4nNoU5f2G8Rls=\",\"rosie\":\"761mOPk5JltLwm89InvgTdyM3k+KqQmK5srX+CFk8hA=\"}",
+    "METAL_ORIGIN_URL": "http://127.0.0.1:8795"
   },
   "assets": {
     "directory": "./dist",
