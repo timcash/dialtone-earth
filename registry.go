@@ -106,7 +106,7 @@ func runCode(args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "list":
 		return runCodeList(args[1:], stdout, stderr)
-	case "status":
+	case "status", "info":
 		return runCodeStatus(args[1:], stdout, stderr)
 	case "push":
 		return runCodePush(args[1:], stdout, stderr)

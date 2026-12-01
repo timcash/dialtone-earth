@@ -54,6 +54,8 @@ type SessionInfo = {
   subject?: string;
   origin_count?: number;
   gateway?: string;
+  api_prefix?: string | null;
+  channel?: string | null;
   login_url?: string | null;
   logout_url?: string | null;
 };
@@ -192,13 +194,43 @@ function currentEffectiveLayout(): SplitLayout {
   return resolveEffectiveLayout(state.layoutPref, window.innerWidth);
 }
 
+const RESERVED_PATH_SEGMENTS = new Set([
+  "api",
+  "assets",
+  "auth",
+  "code",
+  "diagnostics",
+  "login",
+  "logs",
+  "networks",
+  "releases",
+  "screenshots",
+]);
+
+function detectPathChannel(): string | null {
+  const m = /^\/([a-z0-9][a-z0-9-]{0,31})\/?$/.exec(window.location.pathname);
+  if (!m) return null;
+  const slug = m[1];
+  if (RESERVED_PATH_SEGMENTS.has(slug)) return null;
+  return slug;
+}
+
+function resolveLiveEndpoint(canonicalPath: string): string {
+  const prefix = (state.session.api_prefix || "/api/mesh").replace(/\/+$/, "");
+  if (canonicalPath.startsWith("/api/mesh/")) {
+    return `${prefix}/${canonicalPath.slice("/api/mesh/".length)}`;
+  }
+  return canonicalPath;
+}
+
 async function boot(): Promise<void> {
-  if (window.location.pathname !== "/") {
+  const pathChannel = detectPathChannel();
+  if (window.location.pathname !== "/" && !pathChannel) {
     renderNotFound();
     return;
   }
 
-  state.session = await detectSession();
+  state.session = await detectSession(pathChannel);
   if (state.session.authenticated && state.session.mode === "live") {
     state.tourPlaying = false;
     state.tourCaptionsVisible = false;
@@ -583,9 +615,12 @@ function startBestEffortQueryScheduler(): void {
 
 /* ===== Session, Live Mesh & Public Live-Control Sync ===== */
 
-async function detectSession(): Promise<SessionInfo> {
+async function detectSession(pathChannel: string | null = null): Promise<SessionInfo> {
   try {
-    const response = await fetch("/api/session", {
+    const sessionUrl = pathChannel
+      ? `/api/session?channel=${encodeURIComponent(pathChannel)}`
+      : "/api/session";
+    const response = await fetch(sessionUrl, {
       cache: "no-store",
       signal: AbortSignal.timeout(4_000),
     });
@@ -595,7 +630,9 @@ async function detectSession(): Promise<SessionInfo> {
         return {
           authenticated: payload.authenticated,
           mode: payload.authenticated ? "live" : "simulated",
-          network: payload.network ?? null,
+          network: payload.network ?? pathChannel ?? null,
+          channel: payload.channel ?? pathChannel ?? null,
+          api_prefix: payload.api_prefix ?? null,
           hostname: payload.hostname,
           subject: payload.subject,
           origin_count: payload.origin_count,
@@ -683,7 +720,7 @@ async function syncLiveEndpointForKind(
 
   if (kind === "log" && state.testId && /^[a-f0-9]{32}$/.test(state.testId)) {
     if (state.loadedLogCache[state.testId]) return false;
-    const payload = await fetchOptionalJson(`/api/mesh/test-runs/${state.testId}`);
+    const payload = await fetchOptionalJson(resolveLiveEndpoint(`/api/mesh/test-runs/${state.testId}`));
     const run =
       payload?.run && typeof payload.run === "object"
         ? (payload.run as Record<string, unknown>)
@@ -720,12 +757,12 @@ async function syncLiveEndpointForKind(
   const endpoint = liveEndpointForQuery(kind, state.testId);
   if (!endpoint) return false;
   if (endpoint !== "/api/mesh/state" && !state.liveRawCache["/api/mesh/state"]) {
-    const meshBootstrap = await fetchOptionalJson("/api/mesh/state");
+    const meshBootstrap = await fetchOptionalJson(resolveLiveEndpoint("/api/mesh/state"));
     if (meshBootstrap) {
       state.liveRawCache["/api/mesh/state"] = meshBootstrap;
     }
   }
-  const payload = await fetchOptionalJson(endpoint);
+  const payload = await fetchOptionalJson(resolveLiveEndpoint(endpoint));
   if (!payload) {
     if (initial && !state.liveRawCache["/api/mesh/state"]) {
       state.liveError = `Authenticated session active, but ${endpoint} did not respond.`;

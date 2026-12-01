@@ -978,7 +978,7 @@ pre{background:#090909;border:1px solid var(--line);padding:12px;overflow:auto;w
         const last = parseFloat(tr.getAttribute('data-last-elapsed') || '0.5') || 0.5;
         const fill = tr.querySelector('.prog-fill');
         if (fill) fill.style.width = Math.min(100, Math.round((s / Math.max(0.05, last)) * 100)) + '%%';
-        if (s > last) tr.classList.add('is-overtime');
+        if (s > last * 1.25 + 0.25) tr.classList.add('is-overtime');
       });
     }, 200);
   };

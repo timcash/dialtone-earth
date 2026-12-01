@@ -872,7 +872,7 @@ function renderCloudDashboardHtml(
           const pct = Math.min(100, Math.round((elapsed / Math.max(0.05, last)) * 100));
           const fill = tr.querySelector('.prog-fill');
           if (fill) fill.style.width = pct + '%';
-          if (elapsed > last) tr.classList.add('is-overtime');
+          if (elapsed > last * 1.25 + 0.25) tr.classList.add('is-overtime');
         });
       }, 200);
     };

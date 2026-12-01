@@ -124,10 +124,16 @@ go run . live set --banner "Hello!"                     # update https://dialton
 go run . live reset                                     # clear live overrides back to stock defaults
 go run . live watch                                     # watch local edits -> rebuild & run staging tests (no auto-deploy)
 go run . code list                                      # list private repos stored on Cloudflare R2 (owner auth)
+go run . code info --repo dialtone-earth                # inspect latest code revision and bundle URL on dialtone.earth/dialtone/code
 go run . code status --repo dialtone-earth              # inspect branches, HEAD SHA, tags, and archives on R2
 go run . code push                                      # push git bundle + source archives to private Cloudflare R2
 go run . code pull                                      # fetch and fast-forward local git from Cloudflare R2
 go run . code clone dialtone-earth                      # clone a repository directly from Cloudflare R2 (zero GitHub)
+go run . pull                                           # pull latest trunk from dialtone.earth/dialtone/code
+go run . push --test "WIP preview"                      # upload changed content-addressed blobs to isolated TEST lane (MAIN untouched)
+go run . watch                                          # live-edit file watcher pushing changed blobs to TEST lane (~1s)
+go run . promote "Short summary"                        # atomically promote tested TEST preview lane to MAIN (or --discard)
+go run . rollback --rev 1                               # instant rollback or roll-forward of MAIN to revision N
 go run . release list                                   # list tagged releases on Cloudflare R2
 go run . release tag v0.6.0 --build                     # tag HEAD, cross-compile 6 binaries + .sha256 to R2
 go run . release channel list --repo dialtone           # show active auto-update channels (test, latest)

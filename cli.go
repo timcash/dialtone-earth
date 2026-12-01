@@ -30,6 +30,11 @@ Actions:
   deploy    Build local bundle (deploy/local) or publish live (--live)
   live      Modify public https://dialtone.earth/ live or watch-deploy
   code      Store, push, pull, and clone git code on Cloudflare R2
+  pull      Pull latest linear trunk from dialtone.earth/dialtone/code
+  push      Upload changed content-addressed blobs to isolated TEST preview lane
+  watch     Watch frontend edits and live-update TEST preview lane (~1s, MAIN untouched)
+  promote   Atomically promote tested TEST preview lane to MAIN (or --discard)
+  rollback  Instant rollback or roll-forward of MAIN to any revision (--rev <N>)
   release   Tag and publish SHA-256-verified releases on Cloudflare R2
   plugins     List and publish public Dialtone plugins (e.g. dialtone-shell)
   screenshots Capture annotated test UI screenshots and build stable gallery
@@ -99,6 +104,16 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runLive(args[1:], stdout, stderr)
 	case "code":
 		err = runCode(args[1:], stdout, stderr)
+	case "pull":
+		err = runPull(args[1:], stdout, stderr)
+	case "push":
+		err = runPush(args[1:], stdout, stderr)
+	case "watch":
+		err = runWatch(args[1:], stdout, stderr)
+	case "promote":
+		err = runPromote(args[1:], stdout, stderr)
+	case "rollback":
+		err = runRollback(args[1:], stdout, stderr)
 	case "release":
 		err = runRelease(args[1:], stdout, stderr)
 	case "plugins":
@@ -565,12 +580,22 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("deploy", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	live := flags.Bool("live", false, "Build registry/ and publish live to Cloudflare Workers (https://dialtone.earth/)")
+	dryRun := flags.Bool("dry-run", false, "Preview deploy plan without mutating Cloudflare")
 	requirePass := flags.Bool("require-pass", false, "Enforce staging test gate: refuse deploy unless all recorded tests pass")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return errors.New("deploy accepts no positional arguments; use --live to publish to Cloudflare")
+	}
+	if *dryRun {
+		root, err := projectRoot()
+		if err != nil {
+			return err
+		}
+		branch, sha := diagGitInfo(root)
+		fmt.Fprintf(stdout, "deploy --dry-run plan:\n  branch: %s\n  commit: %s\n  target: dialtone-earth (registry/wrangler.jsonc) & dialtone-earth-test (registry/wrangler.test.jsonc)\n  action: build registry/dist -> verify tests -> wrangler deploy (keep_vars: true)\n", branch, sha)
+		return nil
 	}
 	if *live {
 		root, err := projectRoot()
@@ -815,11 +840,12 @@ func authenticationStatus() AuthStatus {
 }
 
 const authUsage = `usage: dialtone-earth auth status [--json]
+       dialtone-earth auth login <email> [--url https://dialtone.earth] [--channel dialtone]
+       dialtone-earth auth whoami [--url https://dialtone.earth] [--json]
+       dialtone-earth auth logout [--url https://dialtone.earth]
        dialtone-earth auth help
 
-Report nonsecret authentication state. No live provider is configured by default.
-This command does not read credentials, log in, open a browser, or change access.
-Exit 0: verified (or help); 1: not configured/unverified/unavailable; 2: usage.
+Report nonsecret authentication state (` + "`auth status`" + `) or manage scoped PKCE CLI device tokens.
 `
 
 func runAuth(args []string, stdout, stderr io.Writer) int {
@@ -827,6 +853,14 @@ func runAuth(args []string, stdout, stderr io.Writer) int {
 		(len(args) == 2 && args[0] == "status" && isHelp(args[1])) {
 		fmt.Fprint(stdout, authUsage)
 		return 0
+	}
+	switch args[0] {
+	case "login":
+		return runAuthLogin(args[1:], stdout, stderr)
+	case "whoami":
+		return runAuthWhoami(args[1:], stdout, stderr)
+	case "logout":
+		return runAuthLogout(args[1:], stdout, stderr)
 	}
 	jsonOutput := len(args) == 2 && args[1] == "--json"
 	if args[0] != "status" || (len(args) != 1 && !jsonOutput) {

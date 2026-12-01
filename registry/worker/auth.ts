@@ -1,4 +1,5 @@
 import { clearUserPresence } from "./presence.ts";
+import { isEmailAllowedForHostViaRbac } from "./rbac.ts";
 
 export interface KvNamespaceBinding {
   get(key: string): Promise<string | null>;
@@ -188,7 +189,8 @@ export async function verifySessionCookie(
 
   const allowlist = parseAllowlistMap(env.MAGIC_LINK_ALLOWLIST);
   const allowed = allowlist[host.toLowerCase()] ?? [];
-  if (!allowed.includes(payload.sub.toLowerCase())) {
+  const subLower = payload.sub.toLowerCase();
+  if (!allowed.includes(subLower) && !(await isEmailAllowedForHostViaRbac(env, host, subLower))) {
     return { valid: false, reason: "subject_not_allowlisted" };
   }
 
@@ -473,7 +475,9 @@ async function handleRequestMagicLink(
   const secret = (env.SESSION_SIGNING_KEY ?? "").trim();
   const allowlist = parseAllowlistMap(env.MAGIC_LINK_ALLOWLIST);
   const allowedEmails = allowlist[host] ?? [];
-  const isAuthorized = secret.length >= 16 && allowedEmails.includes(email);
+  const isAuthorized =
+    secret.length >= 16 &&
+    (allowedEmails.includes(email) || (await isEmailAllowedForHostViaRbac(env, host, email)));
 
   if (isAuthorized) {
     const rateLimited = await checkAndIncrementRateLimit(
@@ -592,7 +596,8 @@ async function validateMagicToken(
 
   const allowlist = parseAllowlistMap(env.MAGIC_LINK_ALLOWLIST);
   const allowed = allowlist[host.toLowerCase()] ?? [];
-  if (!allowed.includes(payload.sub.toLowerCase())) {
+  const subLower = payload.sub.toLowerCase();
+  if (!allowed.includes(subLower) && !(await isEmailAllowedForHostViaRbac(env, host, subLower))) {
     return { valid: false, reason: "subject_not_allowlisted" };
   }
 

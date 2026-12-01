@@ -1,5 +1,6 @@
 import { verifySessionCookie } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
+import { hasTestWorkbenchAccess, loadRbacState, verifyCliBearerToken } from "./rbac.ts";
 import { handleRegistryRoute, renderOwnerCodePortal } from "./registry.ts";
 import { handleScreenshotsRoute } from "./screenshots.ts";
 import { handleDiagnosticsRoute, handleStagingEdgeFallback } from "./diagnostics.ts";
@@ -118,32 +119,45 @@ export async function handleStagingRoute({
   }
 
   const ownerEmail = getOwnerEmail(env);
+  const rbacState = await loadRbacState(env);
   let authorizedOwner = false;
+  let actorEmail = ownerEmail;
   let forbiddenSubject: string | null = null;
 
-  // 1. Owner Bearer token (for CLI / automated staging checks)
+  // 1. Owner LIVE_CONTROL_TOKEN or scoped PKCE CLI token with test.dialtone.earth access
   const expectedBearer = (env.LIVE_CONTROL_TOKEN ?? "").trim();
   const authHeader = (request.headers.get("Authorization") ?? "").trim();
   if (authHeader.toLowerCase().startsWith("bearer ")) {
     const provided = authHeader.slice(7).trim();
     if (expectedBearer && provided && constantTimeEqual(provided, expectedBearer)) {
       authorizedOwner = true;
+      actorEmail = ownerEmail;
     } else {
-      return new Response(JSON.stringify({ error: "Invalid owner Bearer token" }), {
-        status: 401,
-        headers: stagingHeaders(securityHeaders, "application/json; charset=utf-8"),
-      });
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid && cli.testAccess) {
+        authorizedOwner = true;
+        actorEmail = cli.email;
+      } else if (cli.valid) {
+        forbiddenSubject = cli.email;
+      } else {
+        return new Response(JSON.stringify({ error: "Invalid owner Bearer token" }), {
+          status: 401,
+          headers: stagingHeaders(securityHeaders, "application/json; charset=utf-8"),
+        });
+      }
     }
   }
 
   // 2. Magic-link HMAC session cookie minted specifically for test.dialtone.earth
-  if (!authorizedOwner) {
+  if (!authorizedOwner && !forbiddenSubject) {
     const session = await verifySessionCookie(request, env, host, nowSec);
     if (session.valid && session.subject) {
-      if (session.subject.toLowerCase() === ownerEmail) {
+      const sub = session.subject.toLowerCase();
+      if (sub === ownerEmail || hasTestWorkbenchAccess(env, rbacState, sub)) {
         authorizedOwner = true;
+        actorEmail = sub;
       } else {
-        forbiddenSubject = session.subject.toLowerCase();
+        forbiddenSubject = sub;
       }
     }
   }
@@ -156,10 +170,12 @@ export async function handleStagingRoute({
     if (jwt && aud && teamDomain) {
       const cfAuth = await verifyJwt(jwt, aud, teamDomain, fetchImpl);
       if (cfAuth.valid && cfAuth.subject) {
-        if (cfAuth.subject.toLowerCase() === ownerEmail) {
+        const sub = cfAuth.subject.toLowerCase();
+        if (sub === ownerEmail || hasTestWorkbenchAccess(env, rbacState, sub)) {
           authorizedOwner = true;
+          actorEmail = sub;
         } else {
-          forbiddenSubject = cfAuth.subject.toLowerCase();
+          forbiddenSubject = sub;
         }
       }
     }
@@ -195,12 +211,12 @@ export async function handleStagingRoute({
     return new Response(null, { status: 302, headers });
   }
 
-  // Owner verified: serve Private Cloudflare R2 Code Portal (/code) & private /api/code/* directly from Edge!
+  // Owner/editor verified: serve Private Cloudflare R2 Code Portal (/code) & private /api/code/* directly from Edge!
   if (
     (url.pathname === "/code" || url.pathname === "/code/") &&
     (request.method === "GET" || request.method === "HEAD")
   ) {
-    return renderOwnerCodePortal(env, host, ownerEmail, securityHeaders);
+    return renderOwnerCodePortal(env, host, actorEmail, securityHeaders);
   }
   if (url.pathname === "/api/code" || url.pathname.startsWith("/api/code/")) {
     const codeResp = await handleRegistryRoute(request, env, securityHeaders, nowSec);
@@ -245,7 +261,7 @@ export async function handleStagingRoute({
     const edgeRun = await handleStagingEdgeFallback(request, env, securityHeaders, {
       fetchImpl,
       nowMs: () => nowSec * 1000,
-      ownerEmail,
+      ownerEmail: actorEmail,
     });
     if (edgeRun) {
       return edgeRun;
@@ -258,7 +274,7 @@ export async function handleStagingRoute({
     const edgeFallback = await handleStagingEdgeFallback(request, env, securityHeaders, {
       fetchImpl,
       nowMs: () => nowSec * 1000,
-      ownerEmail,
+      ownerEmail: actorEmail,
     });
     if (edgeFallback) {
       return edgeFallback;
@@ -279,7 +295,7 @@ export async function handleStagingRoute({
   if (originToken) {
     upstreamHeaders.set("Authorization", `Bearer ${originToken}`);
   }
-  upstreamHeaders.set("X-Dialtone-Staging-Owner", ownerEmail);
+  upstreamHeaders.set("X-Dialtone-Staging-Owner", actorEmail);
   const accept = request.headers.get("Accept");
   if (accept) upstreamHeaders.set("Accept", accept);
   const contentType = request.headers.get("Content-Type");

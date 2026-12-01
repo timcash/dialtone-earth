@@ -6,6 +6,9 @@ import {
   type MagicLinkEnv,
 } from "./auth.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
+import { tryServeLaneAsset } from "./lanes.ts";
+import { handlePlatformRoute } from "./platform.ts";
+import { canViewChannel, loadRbacState, verifyCliBearerToken } from "./rbac.ts";
 import { handleRegistryRoute, type RegistryEnv } from "./registry.ts";
 import { handleStagingRoute } from "./staging.ts";
 import { handleUserUiConfigRoute } from "./user-config.ts";
@@ -26,6 +29,10 @@ export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
+  /** Optional Workers VPC service binding for metal.dialtone.earth origin. */
+  METAL_ORIGIN?: { fetch: typeof fetch };
+  /** Optional loopback URL for METAL_ORIGIN VPC service (default: http://127.0.0.1:8795). */
+  METAL_ORIGIN_URL?: string;
   /** Cloudflare Access team domain, e.g. "https://myteam.cloudflareaccess.com" */
   ACCESS_TEAM_DOMAIN?: string;
   /** JSON map of exact hostname -> Cloudflare Access application audience ID */
@@ -128,6 +135,23 @@ export async function handleGatewayRequest(
     }
   }
 
+  // LoopClimber-adapted platform routes: /dialtone/admin, /<channel>/admin, /<channel> (e.g. /metal),
+  // /dialtone/code*, /dialtone/deployments, /<channel>/logs*, /api/cli/auth/*, /api/lanes/*, /api/admin/*, /api/channels/<ch>/mesh/*.
+  {
+    const platformNowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+    const platformResp = await handlePlatformRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      deps,
+      fetchImpl,
+      nowSec: platformNowSec,
+    });
+    if (platformResp) {
+      return platformResp;
+    }
+  }
+
   if (url.pathname === "/api/live") {
     const liveNowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
     const liveResponse = await handleLiveRoute(
@@ -163,6 +187,10 @@ export async function handleGatewayRequest(
   }
 
   if (!url.pathname.startsWith("/api/")) {
+    const laneResp = await tryServeLaneAsset(request, env, "main", null, SECURITY_HEADERS);
+    if (laneResp) {
+      return laneResp;
+    }
     if (env.ASSETS) {
       const assetResponse = await env.ASSETS.fetch(request);
       return withSecurityHeaders(assetResponse);
@@ -188,7 +216,20 @@ export async function handleGatewayRequest(
   const audMap = parseStringMap(env.ACCESS_AUD_MAP);
   const originsMap = parseOriginsMap(env.MESH_ORIGINS_MAP);
   const expectedAud = audMap[host] ?? "";
-  const origins = originsMap[host] ?? [];
+  let origins = originsMap[host] ?? [];
+  const usesMetalVpc = host === "metal.dialtone.earth" && Boolean(env.METAL_ORIGIN);
+  if (usesMetalVpc && origins.length === 0) {
+    origins = [(env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "")];
+  }
+  const effectiveOriginFetch: typeof fetch = usesMetalVpc
+    ? async (input, init) => {
+        try {
+          return await env.METAL_ORIGIN!.fetch(input, init);
+        } catch {
+          return fetchImpl(input, init);
+        }
+      }
+    : fetchImpl;
   const teamDomain = (env.ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
   const assertion = extractAccessAssertion(request);
   const magicLinkEnabled = isMagicLinkEnabledForHost(env, host);
@@ -221,6 +262,32 @@ export async function handleGatewayRequest(
       : "/cdn-cgi/access/logout");
 
   if (url.pathname === "/api/session") {
+    const requestedChannel = (url.searchParams.get("channel") || "").trim().toLowerCase();
+    if (requestedChannel) {
+      const rbac = await loadRbacState(env);
+      let email = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
+      if (!email) {
+        const cli = await verifyCliBearerToken(request, env);
+        if (cli.valid) email = cli.email;
+      }
+      if (email && canViewChannel(env, rbac, email, requestedChannel)) {
+        return jsonResponse(
+          {
+            authenticated: true,
+            mode: "live",
+            network: requestedChannel,
+            channel: requestedChannel,
+            api_prefix: `/api/channels/${encodeURIComponent(requestedChannel)}/mesh`,
+            hostname: host,
+            subject: email,
+            gateway: gatewayMode,
+            login_url: loginUrl,
+            logout_url: logoutUrl,
+          },
+          200,
+        );
+      }
+    }
     if (auth.valid && origins.length > 0) {
       const subject = auth.subject ?? "verified-user";
       const sessionId = auth.sessionId ?? `sess-${subject}`;
@@ -441,7 +508,7 @@ export async function handleGatewayRequest(
     targetOrigins,
     upstreamPath,
     env.MESH_ORIGIN_TOKEN,
-    fetchImpl,
+    effectiveOriginFetch,
   );
 }
 
