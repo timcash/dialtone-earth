@@ -400,7 +400,7 @@ func typecheckTypeScript(root string, stdout, stderr io.Writer) error {
   "extends": "../registry/tsconfig.json",
   "compilerOptions": {
     "paths": {
-      "*": ["./vendor/node_modules/*", "./vendor/node_modules/@types/*"]
+      "*": ["./vendor/node_modules/@types/*", "./vendor/node_modules/*"]
     }
   },
   "include": ["assets.d.ts", "../registry/src", "../registry/worker"]
