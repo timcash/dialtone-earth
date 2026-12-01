@@ -22,12 +22,18 @@ import {
   recordUserPresence,
 } from "./presence.ts";
 import { redactText } from "./redact.ts";
+import {
+  readMeshJson,
+  serveMeshRead,
+  snapshotKeyForGatewayPath,
+  type MeshSnapshotEnv,
+} from "./mesh-snapshots.ts";
 
 export interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
 }
 
-export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv {
+export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv, MeshSnapshotEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
@@ -436,23 +442,39 @@ export async function handleGatewayRequest(
       nowSec,
       preserveExistingView: true,
     });
-    const [sessionsPayload, fullStatePayload] =
-      origins.length > 0
-        ? await Promise.all([
-            fetchJsonFromOrigins(
-              origins,
-              "/api/shell/sessions",
-              env.MESH_ORIGIN_TOKEN,
-              effectiveOriginFetch,
-            ),
-            fetchJsonFromOrigins(
-              origins,
-              "/api/state",
-              env.MESH_ORIGIN_TOKEN,
-              effectiveOriginFetch,
-            ),
-          ])
-        : [null, null];
+    const meshChannel = networkLabelForHost(host);
+    const [sessionsPayload, fullStatePayload] = await Promise.all([
+      readMeshJson(
+        env,
+        meshChannel,
+        "shell/sessions",
+        nowSec * 1000,
+        origins.length > 0
+          ? () =>
+              fetchJsonFromOrigins(
+                origins,
+                "/api/shell/sessions",
+                env.MESH_ORIGIN_TOKEN,
+                effectiveOriginFetch,
+              )
+          : null,
+      ),
+      readMeshJson(
+        env,
+        meshChannel,
+        "full-state",
+        nowSec * 1000,
+        origins.length > 0
+          ? () =>
+              fetchJsonFromOrigins(
+                origins,
+                "/api/state",
+                env.MESH_ORIGIN_TOKEN,
+                effectiveOriginFetch,
+              )
+          : null,
+      ),
+    ]);
 
     const defaultNode =
       typeof fullStatePayload?.node === "string" && fullStatePayload.node
@@ -503,15 +525,6 @@ export async function handleGatewayRequest(
     );
   }
 
-  if (origins.length === 0) {
-    return jsonResponse(
-      {
-        error: "No Dialtone mesh origin enrolled for this hostname",
-      },
-      503,
-    );
-  }
-
   const isTestRoute =
     url.pathname === "/api/mesh/tests" ||
     url.pathname.startsWith("/api/mesh/test-runs/");
@@ -520,12 +533,31 @@ export async function handleGatewayRequest(
       ? [env.TEST_DASHBOARD_ORIGIN.trim(), ...origins]
       : origins;
 
-  return proxyToEnrolledOrigins(
-    targetOrigins,
-    upstreamPath,
-    env.MESH_ORIGIN_TOKEN,
-    effectiveOriginFetch,
-  );
+  // DO snapshot first (fresh <= 30s), then the tunnel/origin, then a stale snapshot.
+  return serveMeshRead({
+    env,
+    channel: networkLabelForHost(host),
+    key: snapshotKeyForGatewayPath(url.pathname, url.searchParams),
+    nowMs: nowSec * 1000,
+    securityHeaders: SECURITY_HEADERS,
+    viaOrigin:
+      origins.length === 0
+        ? null
+        : () =>
+            proxyToEnrolledOrigins(
+              targetOrigins,
+              upstreamPath,
+              env.MESH_ORIGIN_TOKEN,
+              effectiveOriginFetch,
+            ),
+    noOrigin: () =>
+      jsonResponse(
+        {
+          error: "No Dialtone mesh origin enrolled for this hostname",
+        },
+        503,
+      ),
+  });
 }
 
 export function resolveAllowedUpstreamPath(

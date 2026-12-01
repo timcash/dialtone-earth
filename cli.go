@@ -41,6 +41,7 @@ Actions:
   diag        Run or watch automated diagnostic DAG loops across earth, metal, and plugins
   cloud       Run lightweight pure-Go cloud origin and test runner for GCP VMs
   tunnel      Turn the metal origin + tunnel replica on/off per node, status, verify
+  mesh        Durable Object mesh snapshots: per-node ingest keys, publisher on/off/status/preview
   dev         Start the test dashboard without running tests
   help        Show this help
 
@@ -132,6 +133,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runCloud(args[1:], stdout, stderr)
 	case "tunnel":
 		err = runTunnel(args[1:], stdout, stderr)
+	case "mesh":
+		err = runMesh(args[1:], stdout, stderr)
 	case "dev":
 		err = runDev(args[1:], stdout, stderr)
 	default:
