@@ -346,8 +346,11 @@ func pushDistToTestLane(
 	start := time.Now()
 	regDir := filepath.Join(root, "registry")
 	if !noBuild {
-		if err := runExternal(regDir, stdout, stderr, "pnpm", "run", "build"); err != nil {
-			return fmt.Errorf("build registry/dist: %w", err)
+		if err := typecheckTypeScript(root, stdout, stderr); err != nil {
+			return fmt.Errorf("typecheck TypeScript (tsgo): %w", err)
+		}
+		if err := buildRegistryFrontend(root, stdout, stderr); err != nil {
+			return fmt.Errorf("build registry/dist (esbuild): %w", err)
 		}
 	}
 	distDir := filepath.Join(regDir, "dist")

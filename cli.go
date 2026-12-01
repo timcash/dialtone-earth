@@ -142,27 +142,8 @@ func runInstall(stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	uiInstall := "ci"
-	if runtime.GOOS == "windows" || !fileExists(filepath.Join(root, "ui", "package-lock.json")) {
-		// Keep the native Vite bindings available to an open dashboard.
-		uiInstall = "install"
-	}
-	steps := []struct {
-		label string
-		dir   string
-		name  string
-		args  []string
-	}{
-		{"Go modules", root, "go", []string{"mod", "download"}},
-		{"UI packages", filepath.Join(root, "ui"), "npm", []string{uiInstall}},
-	}
-	for _, step := range steps {
-		fmt.Fprintf(stdout, "install: %s\n", step.label)
-		if err := runExternal(step.dir, stdout, stderr, step.name, step.args...); err != nil {
-			return err
-		}
-	}
-	return nil
+	fmt.Fprintln(stdout, "install: bootstrapping pure Go + TypeScript toolchain into .tools/ (zero npm/pnpm/node)")
+	return installLocalToolchain(root, stdout, stderr)
 }
 
 func runLint(stdout, stderr io.Writer) error {
@@ -170,22 +151,12 @@ func runLint(stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	steps := []struct {
-		label string
-		dir   string
-		name  string
-		args  []string
-	}{
-		{"Go vet (CLI & internal)", root, "go", []string{"vet", "./..."}},
-		{"TypeScript check", root, "npm", []string{"--prefix", "ui", "run", "lint"}},
+	fmt.Fprintln(stdout, "lint: Go vet (CLI & internal)")
+	if err := runExternal(root, stdout, stderr, "go", "vet", "./..."); err != nil {
+		return err
 	}
-	for _, step := range steps {
-		fmt.Fprintf(stdout, "lint: %s\n", step.label)
-		if err := runExternal(step.dir, stdout, stderr, step.name, step.args...); err != nil {
-			return err
-		}
-	}
-	return nil
+	fmt.Fprintln(stdout, "lint: TypeScript check (tsgo)")
+	return typecheckTypeScript(root, stdout, stderr)
 }
 
 func runFormat(stdout, stderr io.Writer) error {
@@ -206,21 +177,16 @@ func runBuild(stdout, stderr io.Writer) error {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return err
 	}
-	steps := []struct {
-		label string
-		name  string
-		args  []string
-	}{
-		{"Go binary", "go", []string{"build", "-o", filepath.Join(binDir, binaryName()), "."}},
-		{"web UI", "npm", []string{"--prefix", "ui", "run", "build"}},
+	fmt.Fprintln(stdout, "build: Go binary")
+	if err := runExternal(root, stdout, stderr, "go", "build", "-o", filepath.Join(binDir, binaryName()), "."); err != nil {
+		return err
 	}
-	for _, step := range steps {
-		fmt.Fprintf(stdout, "build: %s\n", step.label)
-		if err := runExternal(root, stdout, stderr, step.name, step.args...); err != nil {
-			return err
-		}
+	fmt.Fprintln(stdout, "build: TypeScript web app (esbuild -> registry/dist)")
+	if err := buildRegistryFrontend(root, stdout, stderr); err != nil {
+		return err
 	}
-	return nil
+	fmt.Fprintln(stdout, "build: test dashboard UI (esbuild -> ui/dist)")
+	return buildDashboardUI(root, stdout, stderr)
 }
 
 // runTest is the whole test system: Go lists the tests in cli_test.go, Go runs
@@ -580,7 +546,8 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("deploy", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	live := flags.Bool("live", false, "Build registry/ and publish live to Cloudflare Workers (https://dialtone.earth/)")
-	dryRun := flags.Bool("dry-run", false, "Preview deploy plan without mutating Cloudflare")
+	dryRun := flags.Bool("dry-run", false, "Preview pure-Go Cloudflare API deploy plan without mutating Cloudflare")
+	deployTarget := flags.String("target", "prod", "Worker target for pure-Go deploy: prod (dialtone-earth) or test (dialtone-earth-test)")
 	requirePass := flags.Bool("require-pass", false, "Enforce staging test gate: refuse deploy unless all recorded tests pass")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -588,19 +555,24 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 	if flags.NArg() != 0 {
 		return errors.New("deploy accepts no positional arguments; use --live to publish to Cloudflare")
 	}
+	scriptName := "dialtone-earth"
+	if strings.EqualFold(strings.TrimSpace(*deployTarget), "test") {
+		scriptName = "dialtone-earth-test"
+	}
 	if *dryRun {
 		root, err := projectRoot()
 		if err != nil {
 			return err
 		}
-		branch, sha := diagGitInfo(root)
-		fmt.Fprintf(stdout, "deploy --dry-run plan:\n  branch: %s\n  commit: %s\n  target: dialtone-earth (registry/wrangler.jsonc) & dialtone-earth-test (registry/wrangler.test.jsonc)\n  action: build registry/dist -> verify tests -> wrangler deploy (keep_vars: true)\n", branch, sha)
-		return nil
+		return deployWorkerPureGo(root, scriptName, true, stdout, stderr)
 	}
 	if *live {
 		root, err := projectRoot()
 		if err != nil {
 			return err
+		}
+		if apiTok, accID := loadCloudflareDeployEnv(root); apiTok != "" && accID != "" && !*requirePass {
+			return deployWorkerPureGo(root, scriptName, false, stdout, stderr)
 		}
 		var passed, total int
 		if *requirePass {
@@ -676,8 +648,8 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 func runDev(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("dev", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	host := flags.String("listen-host", "127.0.0.1", "Vite listen host")
-	port := flags.Int("port", 5174, "Vite listen port")
+	host := flags.String("listen-host", "127.0.0.1", "Local dev listen host")
+	port := flags.Int("port", 5174, "Local dev listen port")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -687,12 +659,6 @@ func runDev(args []string, stdout, stderr io.Writer) error {
 	root, err := projectRoot()
 	if err != nil {
 		return err
-	}
-	if !dirExists(filepath.Join(root, "ui", "node_modules")) {
-		fmt.Fprintln(stdout, "dev: installing UI packages")
-		if err := runExternal(root, stdout, stderr, "npm", "--prefix", "ui", "install"); err != nil {
-			return err
-		}
 	}
 	names, err := listTestNames(root, "")
 	if err != nil {
@@ -705,10 +671,8 @@ func runDev(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
-	url := fmt.Sprintf("http://%s:%d/", *host, *port)
-	fmt.Fprintf(stdout, "dev: %s\n", url)
 	fmt.Fprintf(stdout, "dev: %d tests available; use the Start tests button to run them\n", len(names))
-	return runExternal(root, stdout, stderr, "npm", "--prefix", "ui", "run", "dev", "--", "--host", *host, "--port", strconv.Itoa(*port))
+	return runPureGoDevServer(root, *host, *port, stdout, stderr)
 }
 
 func runExternal(dir string, stdout, stderr io.Writer, name string, args ...string) error {

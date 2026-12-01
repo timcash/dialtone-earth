@@ -101,23 +101,29 @@ Production **`https://dialtone.earth/`** never auto-deploys on file saves. All d
 
 ## 4. CLI Reference (`dialtone-earth help`)
 
-Run from the repository root with `./dialtone-earth.sh <action>`, `.\dialtone-earth.ps1 <action>`, `go run . <action>`, or `bin/dialtone-earth <action>`:
+**100% Go + TypeScript — zero Node.js, npm, pnpm, Vite, or Wrangler required.**
+Run from the repository root with `./dialtone-earth.sh <action>` (macOS/Linux) or `.\dialtone-earth.ps1 <action>` (Windows). On a brand-new machine, the wrapper automatically bootstraps Go into `<repo>/.tools/go/`, builds `bin/dialtone-earth`, and `install`/`lint`/`build`/`dev`/`deploy` automatically fetch Go-native `esbuild` and `tsgo` into `<repo>/.tools/` without modifying global `PATH`:
 
 ```sh
 go run . help                                           # commands, flags, and workflow overview
-go run . install                                        # download Go modules and test dashboard UI packages
-go run . lint                                           # Go vet and test dashboard TypeScript checks
+go run . install                                        # bootstrap Go-native esbuild + tsgo + pure-ESM libs into .tools/ (zero npm/pnpm/node)
+go run . lint                                           # Go vet and native Go tsgo TypeScript checks
 go run . format                                         # format Go sources
-go run . build                                          # build Go CLI binary and test dashboard web UI
+go run . build                                          # build Go CLI binary, registry/dist, and ui/dist via Go esbuild (zero Vite)
 go run . auth status --json                             # provider-neutral auth state without network calls
+go run . auth login <email>                             # one-click browser PKCE CLI sign-in
+go run . auth whoami                                    # show active CLI identity, scopes, and token expiry
+go run . auth logout                                    # revoke active CLI session and clear local token
 go run . test                                           # run and record all offline Go & registry tests
 go run . test --list                                    # list discovered tests without running them
 go run . test --filter TestDialtoneEarth                # run only tests matching a regexp
 go run . test --browser --keep-signed-in                # rebuild staging preview & run dual-format CDP tests on test channel
 go run . test --prod                                    # run the full tracked 11-test live production verification suite
 go run . test --close-browser                           # close the persistent CDP Chrome browser
-go run . dev --port 5174                                # start loopback test dashboard (http://127.0.0.1:5174/)
+go run . dev --port 5174                                # start pure-Go loopback test dashboard (http://127.0.0.1:5174/, zero Node/Vite)
 go run . deploy                                         # build local bundle in deploy/local
+go run . deploy --dry-run                               # bundle worker/index.ts with Go esbuild and preview Cloudflare API deploy (zero Wrangler)
+go run . deploy --target prod                           # deploy directly via Cloudflare Workers REST API (zero Wrangler)
 go run . deploy --live --require-pass                   # enforce staging gate -> deploy to dialtone.earth -> run 5.PROD VERIFY
 go run . live status                                    # inspect live overrides on https://dialtone.earth/
 go run . live set --banner "Hello!"                     # update https://dialtone.earth/ live (~1.5s, no redeploy)

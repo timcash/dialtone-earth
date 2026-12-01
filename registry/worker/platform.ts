@@ -239,7 +239,9 @@ git clone "$TMP_BUNDLE" "$TARGET_DIR"
 mkdir -p "$TARGET_DIR/.dialtone-earth"
 printf "%s\\n" "$TOKEN" > "$TARGET_DIR/.dialtone-earth/token"
 chmod 600 "$TARGET_DIR/.dialtone-earth/token"
-echo "Ready in ./$TARGET_DIR — run: cd $TARGET_DIR && ./dialtone-earth.sh auth whoami"
+echo "Bootstrapping Go + tsgo + esbuild inside ./$TARGET_DIR/.tools/ (zero Node/npm/pnpm/Wrangler)..."
+(cd "$TARGET_DIR" && ./dialtone-earth.sh install)
+echo "Ready in ./$TARGET_DIR - run: cd $TARGET_DIR && ./dialtone-earth.sh auth whoami"
 `;
 }
 

@@ -18,7 +18,9 @@ bin/
 .env
 .env.local
 
-# Generated local deploy bundles & run state
+# Generated local deploy bundles, local .tools toolchains & run state
+.tools/
+.dialtone-earth/
 deploy/
 logs/
 
