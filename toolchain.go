@@ -1014,5 +1014,16 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 		return fmt.Errorf("Cloudflare Workers API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
 	}
 	fmt.Fprintf(stdout, "deploy: uploaded %s (%d bytes) + static assets directly to Cloudflare Workers API (zero Wrangler, zero GitHub)\n", scriptName, len(bundleBytes))
+	var uploadResp struct {
+		Result struct {
+			DeploymentID string `json:"deployment_id"`
+			Etag         string `json:"etag"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(respRaw, &uploadResp) == nil {
+		if id := firstNonEmpty(uploadResp.Result.DeploymentID, uploadResp.Result.Etag); id != "" {
+			fmt.Fprintf(stdout, "Current Version ID: %s\n", id)
+		}
+	}
 	return nil
 }

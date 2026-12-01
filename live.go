@@ -483,7 +483,7 @@ func runLiveWatch(args []string, stdout, stderr io.Writer) error {
 				continue
 			}
 		} else if *deployOnPass {
-			if err := runDeployLive(stdout, stderr); err != nil {
+			if err := runDeployLive("prod", stdout, stderr); err != nil {
 				fmt.Fprintf(stderr, "live watch deploy error: %v\n", err)
 				continue
 			}
@@ -548,56 +548,98 @@ func runLiveInitToken(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	regDir := filepath.Join(root, "registry")
-	cmd := exec.Command("pnpm", "exec", "wrangler", "secret", "put", "LIVE_CONTROL_TOKEN", "--name", *workerName)
-	cmd.Dir = regDir
-	cmd.Env = cloudflareWranglerEnv()
-	cmd.Stdin = strings.NewReader(token + "\n")
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	if err := putWorkerSecretPureGo(root, *workerName, "LIVE_CONTROL_TOKEN", token); err != nil {
 		return fmt.Errorf("upload LIVE_CONTROL_TOKEN to Cloudflare Worker %q: %w", *workerName, err)
 	}
 	fmt.Fprintf(stdout, "live: uploaded LIVE_CONTROL_TOKEN secret to Cloudflare Worker %s\n", *workerName)
 	return nil
 }
 
-func runDeployLive(stdout, stderr io.Writer) error {
+// errMissingCloudflareCreds is returned by every live deploy path when Cloudflare API
+// credentials are absent. There is intentionally NO Node/pnpm/Wrangler fallback.
+var errMissingCloudflareCreds = errors.New("deploy --live: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required (set them in the environment or <repo>/.dialtone-earth/cloudflare-token.env); there is no Wrangler fallback")
+
+// workerScriptForTarget maps a deploy target to its Cloudflare Worker script name.
+func workerScriptForTarget(target string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "", "prod", "production", "main":
+		return defaultWorkerName, nil
+	case "test", "staging":
+		return defaultWorkerName + "-test", nil
+	}
+	return "", fmt.Errorf("unknown deploy target %q (want prod or test)", target)
+}
+
+// siteURLForTarget returns the public origin served by the target Worker.
+func siteURLForTarget(target string) string {
+	if script, _ := workerScriptForTarget(target); script == defaultWorkerName+"-test" {
+		return "https://test.dialtone.earth"
+	}
+	return defaultLiveSiteURL
+}
+
+// runDeployLive publishes the Worker for target ("prod" -> dialtone-earth,
+// "test" -> dialtone-earth-test) through the pure-Go Cloudflare API deployer
+// (deployWorkerPureGo). Missing credentials are a hard error; nothing shells out
+// to pnpm or Wrangler.
+func runDeployLive(target string, stdout, stderr io.Writer) error {
 	root, err := projectRoot()
 	if err != nil {
 		return err
+	}
+	scriptName, err := workerScriptForTarget(target)
+	if err != nil {
+		return err
+	}
+	if apiTok, accID := loadCloudflareDeployEnv(root); apiTok == "" || accID == "" {
+		return errMissingCloudflareCreds
 	}
 	regDir := filepath.Join(root, "registry")
 	if !dirExists(regDir) {
 		return fmt.Errorf("registry directory not found at %s", regDir)
 	}
-	// Sync root install.sh & install.ps1 into registry/public so https://dialtone.earth/install.{sh,ps1} stay current.
+	// Sync root install.sh & install.ps1 into registry/public so /install.{sh,ps1} stay current.
 	for _, script := range []string{"install.sh", "install.ps1"} {
 		src := filepath.Join(root, script)
 		if fileExists(src) {
 			_ = copyFile(src, filepath.Join(regDir, "public", script))
 		}
 	}
-	fmt.Fprintln(stdout, "deploy --live: building registry frontend + Worker")
-	buildCmd := exec.Command("pnpm", "run", "build")
-	buildCmd.Dir = regDir
-	buildCmd.Env = cloudflareWranglerEnv()
-	buildCmd.Stdout = stdout
-	buildCmd.Stderr = stderr
-	if err := buildCmd.Run(); err != nil {
-		return fmt.Errorf("pnpm run build in registry: %w", err)
+	fmt.Fprintf(stdout, "deploy --live: publishing Worker %s (%s/) via pure-Go Cloudflare API\n", scriptName, siteURLForTarget(target))
+	if err := deployWorkerPureGo(root, scriptName, false, stdout, stderr); err != nil {
+		return err
 	}
+	fmt.Fprintf(stdout, "deploy --live: published live to %s/\n", siteURLForTarget(target))
+	return nil
+}
 
-	fmt.Fprintln(stdout, "deploy --live: publishing to Cloudflare Workers (https://dialtone.earth/)")
-	deployCmd := exec.Command("pnpm", "exec", "wrangler", "deploy")
-	deployCmd.Dir = regDir
-	deployCmd.Env = cloudflareWranglerEnv()
-	deployCmd.Stdout = stdout
-	deployCmd.Stderr = stderr
-	if err := deployCmd.Run(); err != nil {
-		return fmt.Errorf("wrangler deploy: %w", err)
+// putWorkerSecretPureGo sets a secret_text binding on a Worker via the Cloudflare API
+// (replaces `wrangler secret put`). The value is sent in the request body only and never printed.
+func putWorkerSecretPureGo(root, scriptName, name, value string) error {
+	apiToken, accountID := loadCloudflareDeployEnv(root)
+	if apiToken == "" || accountID == "" {
+		return errMissingCloudflareCreds
 	}
-	fmt.Fprintln(stdout, "deploy --live: published live to https://dialtone.earth/")
+	body, err := json.Marshal(map[string]string{"name": name, "text": value, "type": "secret_text"})
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/workers/scripts/%s/secrets", accountID, scriptName)
+	req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
+		return fmt.Errorf("Cloudflare secrets API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
 	return nil
 }
 
@@ -622,32 +664,6 @@ func runProductionSmokeVerification(root string, stdout, stderr io.Writer) error
 	}
 	fmt.Fprintln(stdout, "prod-verify: live production https://dialtone.earth/ verified (4/4 checks passed)")
 	return nil
-}
-
-func cloudflareWranglerEnv() []string {
-	env := os.Environ()
-	hasAccount := false
-	hasXDG := false
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "CLOUDFLARE_ACCOUNT_ID=") {
-			hasAccount = true
-		}
-		if strings.HasPrefix(kv, "XDG_CONFIG_HOME=") {
-			hasXDG = true
-		}
-	}
-	if !hasAccount {
-		env = append(env, "CLOUDFLARE_ACCOUNT_ID="+defaultCloudflareAccount)
-	}
-	if !hasXDG {
-		if home, err := os.UserHomeDir(); err == nil {
-			cfgDir := filepath.Join(home, ".config-dialtone-earth")
-			if dirExists(cfgDir) {
-				env = append(env, "XDG_CONFIG_HOME="+cfgDir)
-			}
-		}
-	}
-	return env
 }
 
 func printLiveStateSummary(w io.Writer, endpoint string, st liveSiteState) {

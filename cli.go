@@ -55,7 +55,9 @@ Flags:
   screenshots [--publish-live]  Capture annotated screenshots (dry-run by default)
   diag <run|watch> [--interval 10m]         Run or loop diagnostic DAG checks and publish results
   cloud serve [--listen 127.0.0.1:8795]     Run GCP VM origin bridge + cloud-only diagnostic runner
-  deploy --live            Build registry/ and deploy live to Cloudflare Workers
+  deploy --dry-run [--target prod|test]     Preview the pure-Go Cloudflare API deploy (no changes)
+  deploy --live [--target prod|test] [--require-pass]
+                           Publish via pure-Go Cloudflare API (no Wrangler fallback; needs CLOUDFLARE_API_TOKEN/ACCOUNT_ID)
   live <status|set|reset|watch|init-token>  Control or watch-deploy dialtone.earth live
   code <list|status|push|pull|clone>        Store/sync git bundles directly on Cloudflare R2
   release <list|tag vX.Y.Z [--build]>       Tag releases & upload SHA-256 binaries to R2
@@ -63,9 +65,9 @@ Flags:
   dev --port <port>        Serve the dashboard on another port
 
 How the Cloudflare + Iroh workflow works (zero GitHub, zero Tailscale):
-  code push [--live]                      Pack git bundle + archives to Cloudflare R2 (and deploy live)
+  code push [--live] [--no-mirror]        Pack git bundle + archives to Cloudflare R2, then best-effort mirror main -> GitHub
   code pull / code clone <repo> [dir]     Sync or clone a repository directly from dialtone.earth R2
-  release tag v0.6.0 --build --live       Tag HEAD, cross-compile 6 binaries + .sha256 to R2, deploy live
+  release tag v0.6.0 --build [--live --target prod|test]  Tag HEAD, cross-compile 6 binaries + .sha256 to R2, deploy
   plugins list / plugins info <name>      Discover public Dialtone plugins & live iroh-blobs:// tickets
   plugins publish <name> --from-local     Publish an installed local Dialtone plugin to dialtone.earth
   live watch                              Watch edits -> run synced CDP browser tests -> deploy on pass
@@ -347,7 +349,7 @@ func runTest(args []string, stdout, stderr io.Writer) error {
 	})
 	var deployBuf bytes.Buffer
 	deployOut := io.MultiWriter(stdout, &deployBuf)
-	if err := runDeployLive(deployOut, stderr); err != nil {
+	if err := runDeployLive("prod", deployOut, stderr); err != nil {
 		writePipelineState(root, pipelineState{
 			Stage:   "failed",
 			Message: fmt.Sprintf("Tests passed, but live deploy failed: %v", err),
@@ -480,6 +482,8 @@ func runTrackedProductionSuite(
 	return nil
 }
 
+// extractWranglerVersionID reads the "Current Version ID:" line printed by deployWorkerPureGo
+// (name kept for the dashboard pipeline record; no Wrangler is involved).
 func extractWranglerVersionID(output string) string {
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
@@ -555,9 +559,9 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 	if flags.NArg() != 0 {
 		return errors.New("deploy accepts no positional arguments; use --live to publish to Cloudflare")
 	}
-	scriptName := "dialtone-earth"
-	if strings.EqualFold(strings.TrimSpace(*deployTarget), "test") {
-		scriptName = "dialtone-earth-test"
+	scriptName, err := workerScriptForTarget(*deployTarget)
+	if err != nil {
+		return err
 	}
 	if *dryRun {
 		root, err := projectRoot()
@@ -571,40 +575,50 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if apiTok, accID := loadCloudflareDeployEnv(root); apiTok != "" && accID != "" && !*requirePass {
-			return deployWorkerPureGo(root, scriptName, false, stdout, stderr)
+		// Pure-Go Cloudflare API only. No pnpm/Wrangler fallback: missing creds is a hard error.
+		if apiTok, accID := loadCloudflareDeployEnv(root); apiTok == "" || accID == "" {
+			return errMissingCloudflareCreds
 		}
-		var passed, total int
-		if *requirePass {
-			passed, total, err = verifyStagingGate(root)
-			if err != nil {
-				writePipelineState(root, pipelineState{
-					Stage:   "failed",
-					Message: err.Error(),
-					Passed:  passed,
-					Total:   total,
-				})
-				return err
-			}
+		if !*requirePass {
+			return runDeployLive(*deployTarget, stdout, stderr)
+		}
+		siteURL := siteURLForTarget(*deployTarget)
+		passed, total, err := verifyStagingGate(root)
+		if err != nil {
 			writePipelineState(root, pipelineState{
-				Stage:     "deploying",
-				Message:   fmt.Sprintf("Staging gate passed (%d/%d) — promoting to https://dialtone.earth/...", passed, total),
-				DeployURL: defaultLiveSiteURL + "/",
+				Stage:   "failed",
+				Message: err.Error(),
+				Passed:  passed,
+				Total:   total,
+			})
+			return err
+		}
+		writePipelineState(root, pipelineState{
+			Stage:     "deploying",
+			Message:   fmt.Sprintf("Staging gate passed (%d/%d) — promoting to %s/...", passed, total, siteURL),
+			DeployURL: siteURL + "/",
+			Passed:    passed,
+			Total:     total,
+		})
+		var deployBuf bytes.Buffer
+		if err := runDeployLive(*deployTarget, io.MultiWriter(stdout, &deployBuf), stderr); err != nil {
+			writePipelineState(root, pipelineState{
+				Stage:   "failed",
+				Message: fmt.Sprintf("Staging promotion failed: %v", err),
+				Passed:  passed,
+				Total:   total,
+			})
+			return err
+		}
+		if scriptName != defaultWorkerName {
+			writePipelineState(root, pipelineState{
+				Stage:     "deployed",
+				Message:   fmt.Sprintf("Staging gate passed (%d/%d) & deployed to %s/", passed, total, siteURL),
+				DeployURL: siteURL + "/",
 				Passed:    passed,
 				Total:     total,
 			})
-		}
-		var deployBuf bytes.Buffer
-		if err := runDeployLive(io.MultiWriter(stdout, &deployBuf), stderr); err != nil {
-			if *requirePass {
-				writePipelineState(root, pipelineState{
-					Stage:   "failed",
-					Message: fmt.Sprintf("Staging promotion failed: %v", err),
-					Passed:  passed,
-					Total:   total,
-				})
-			}
-			return err
+			return nil
 		}
 		promotedRel := promoteTestReleaseChannelToLatest(defaultLiveSiteURL, "", stdout)
 		deployedHash := computeStagingFingerprint(root)

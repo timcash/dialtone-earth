@@ -32,11 +32,22 @@ Flags:
   --repo <name>        Repository slug (default: current directory name, e.g. dialtone-earth)
   --branch <name>      Git branch to push/pull (default: current branch or main)
   --tag <vX.Y.Z>       Optional release tag to attach on push
-  --live               After pushing, immediately deploy live to https://dialtone.earth/
+  --live               After pushing, deploy via pure-Go Cloudflare API (no Wrangler fallback)
+  --target <prod|test> Worker for --live: prod = dialtone-earth, test = dialtone-earth-test
+  --no-mirror          Skip the best-effort one-way mirror of main to GitHub (see below)
   --no-archive         Skip uploading main.tar.gz and main.zip source archives on push
   --url <url>          Registry base URL (default: https://dialtone.earth)
   --token-file <path>  Path to LIVE_CONTROL_TOKEN file (or set DIALTONE_LIVE_TOKEN)
   --json               Emit raw JSON response
+
+GitHub mirror (downstream copy only; Cloudflare R2 is the source of truth):
+  After a successful push of branch main, the CLI runs
+  "git push --force <mirror> <sha>:refs/heads/main" with a short timeout. Failure only
+  prints a warning and never changes the exit code. Configure with:
+    git config dialtone.mirror <url>        (or env DIALTONE_MIRROR; "off" disables)
+    git config dialtone.mirrorKey <path>    (or env DIALTONE_MIRROR_KEY; default
+                                             ~/.config/timcash-auth/github-mirror-<repo>.key)
+    env DIALTONE_MIRROR_TIMEOUT=60s
 `
 
 const releaseUsage = `usage: dialtone-earth release <subcommand> [flags]
@@ -54,7 +65,8 @@ Flags:
   --repo <name>        Repository slug (default: current directory name, or dialtone)
   --notes <text>       Release notes stored in Cloudflare KV
   --build              Cross-compile dialtone-earth binaries (win/linux/darwin) & upload to R2
-  --live               After tagging, immediately deploy live to https://dialtone.earth/
+  --live               After tagging, deploy via pure-Go Cloudflare API (no Wrangler fallback)
+  --target <prod|test> Worker for --live: prod = dialtone-earth, test = dialtone-earth-test
   --from <channel>     Source channel for 'channel promote' (default: test)
   --to <channel>       Target channel for 'channel promote' (default: latest)
   --url <url>          Registry base URL (default: https://dialtone.earth)
@@ -401,7 +413,9 @@ func runCodePush(args []string, stdout, stderr io.Writer) error {
 	repo := fs.String("repo", defaultRepoSlug(), "Repository slug")
 	branch := fs.String("branch", "", "Git branch name (default: current branch)")
 	tag := fs.String("tag", "", "Optional release tag (e.g. v0.6.0)")
-	live := fs.Bool("live", false, "Deploy live to https://dialtone.earth/ immediately after pushing")
+	live := fs.Bool("live", false, "Deploy live (pure-Go Cloudflare API) immediately after pushing")
+	target := fs.String("target", "prod", "Worker target for --live: prod (dialtone-earth) or test (dialtone-earth-test)")
+	noMirror := fs.Bool("no-mirror", false, "Skip the best-effort one-way mirror of main to GitHub")
 	noArchive := fs.Bool("no-archive", false, "Skip uploading source tar.gz and zip archives")
 	baseURL := fs.String("url", defaultLiveSiteURL, "Registry base URL")
 	tokenFile := fs.String("token-file", "", "Path to LIVE_CONTROL_TOKEN file")
@@ -416,11 +430,21 @@ func runCodePush(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := pushCodeBundle(wd, *repo, *branch, *tag, *baseURL, token, !*noArchive, stdout); err != nil {
+	if *live {
+		if _, err := workerScriptForTarget(*target); err != nil {
+			return err
+		}
+	}
+	pushedBranch := resolvePushBranch(wd, *branch)
+	sha, err := pushCodeBundle(wd, *repo, pushedBranch, *tag, *baseURL, token, !*noArchive, stdout)
+	if err != nil {
 		return err
 	}
+	// Cloudflare R2 is canonical and already has the push. GitHub is a downstream
+	// copy only: mirror best-effort; this never changes the exit code.
+	mirrorToGitHub(wd, *repo, pushedBranch, sha, *noMirror, stdout)
 	if *live {
-		return runDeployLive(stdout, stderr)
+		return runDeployLive(*target, stdout, stderr)
 	}
 	return nil
 }
@@ -617,6 +641,7 @@ func runReleaseTag(args []string, stdout, stderr io.Writer) error {
 		if strings.HasPrefix(args[i], "-") && !strings.Contains(args[i], "=") &&
 			args[i] != "--build" && args[i] != "-build" &&
 			args[i] != "--live" && args[i] != "-live" &&
+			args[i] != "--no-mirror" && args[i] != "-no-mirror" &&
 			args[i] != "--json" && args[i] != "-json" &&
 			i+1 < len(args) {
 			i++
@@ -629,7 +654,8 @@ func runReleaseTag(args []string, stdout, stderr io.Writer) error {
 	repo := fs.String("repo", defaultRepoSlug(), "Repository slug")
 	notes := fs.String("notes", "", "Release notes")
 	build := fs.Bool("build", false, "Cross-compile and upload platform binaries to Cloudflare R2")
-	live := fs.Bool("live", false, "Deploy live to https://dialtone.earth/ after tagging")
+	live := fs.Bool("live", false, "Deploy live (pure-Go Cloudflare API) after tagging")
+	target := fs.String("target", "prod", "Worker target for --live: prod (dialtone-earth) or test (dialtone-earth-test)")
 	baseURL := fs.String("url", defaultLiveSiteURL, "Registry base URL")
 	tokenFile := fs.String("token-file", "", "Path to LIVE_CONTROL_TOKEN file")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -639,7 +665,7 @@ func runReleaseTag(args []string, stdout, stderr io.Writer) error {
 		tag = fs.Arg(0)
 	}
 	if tag == "" {
-		return errors.New("usage: dialtone-earth release tag <vX.Y.Z> [--notes ...] [--build] [--live]")
+		return errors.New("usage: dialtone-earth release tag <vX.Y.Z> [--notes ...] [--build] [--live [--target prod|test]]")
 	}
 	token, err := loadLiveControlToken(*tokenFile)
 	if err != nil {
@@ -729,7 +755,7 @@ func runReleaseTag(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if *live {
-		return runDeployLive(stdout, stderr)
+		return runDeployLive(*target, stdout, stderr)
 	}
 	return nil
 }
