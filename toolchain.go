@@ -399,9 +399,8 @@ func typecheckTypeScript(root string, stdout, stderr io.Writer) error {
 			cfg := `{
   "extends": "../registry/tsconfig.json",
   "compilerOptions": {
-    "baseUrl": ".",
     "paths": {
-      "*": ["vendor/node_modules/*", "vendor/node_modules/@types/*"]
+      "*": ["./vendor/node_modules/*", "./vendor/node_modules/@types/*"]
     }
   },
   "include": ["assets.d.ts", "../registry/src", "../registry/worker"]
