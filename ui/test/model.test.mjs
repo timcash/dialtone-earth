@@ -7,9 +7,11 @@ import {
   diagStatusMeta,
   elapsedSeconds,
   formatDiagSummaryLine,
+  formatRfc3339MsOffset,
   groupDiagChecksByCategory,
   groupTestsBySection,
   normalizeStatus,
+  normalizeStepLogLine,
   parseStructuredLogLine,
   statusLabel,
   testLogHref,
@@ -159,4 +161,18 @@ test("diagStatusMeta and groupDiagChecksByCategory render pending-migration dist
 
 test("TestDiag tests classify into Diagnostic Loop & Coverage section", () => {
   assert.equal(classifyTestSection({ name: "TestDiagCoverageDAGWiringAndDefaultNodes" }), "Diagnostic Loop & Coverage");
+});
+
+test("RFC3339 ms+offset log lines parse and normalize cleanly", () => {
+  const line = "2026-12-06T23:30:12.450-08:00 PASS capture.go:530 captured test.png (120ms)";
+  const parsed = parseStructuredLogLine(line);
+  assert.equal(parsed.structured, true);
+  assert.equal(parsed.timestamp, "2026-12-06T23:30:12.450-08:00");
+  assert.equal(parsed.level, "PASS");
+  assert.equal(parsed.source, "capture.go:530");
+  assert.equal(parsed.message, "captured test.png (120ms)");
+
+  assert.equal(formatRfc3339MsOffset("2026-12-06T23:30:12.450Z"), "2026-12-06T23:30:12.450+00:00");
+  const norm = normalizeStepLogLine("2026-11-23T18:30:01.245Z [ERROR] cli_test.go:290 | boom");
+  assert.equal(norm, "2026-11-23T18:30:01.245+00:00 ERROR cli_test.go:290 boom");
 });

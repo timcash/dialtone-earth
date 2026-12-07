@@ -1,6 +1,7 @@
 import type { KvNamespaceBinding } from "./auth.ts";
 import type { R2BucketBinding } from "./registry.ts";
 import { redactText } from "./redact.ts";
+import { readLatestScreenshotManifest, type PublishedScreenshotManifest } from "./screenshots.ts";
 
 export interface DiagnosticsEnv {
   DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
@@ -708,83 +709,346 @@ export async function handleDiagnosticsRoute(
   return null;
 }
 
+interface PreviewRegion {
+  selector?: string;
+  label?: string;
+  color?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+interface PreviewStep {
+  step_index?: number;
+  name?: string;
+  label?: string;
+  page_path?: string;
+  selector?: string;
+  action?: string;
+  status?: string;
+  elapsed?: string;
+  duration_ms?: number;
+  filename?: string;
+  matched_regions?: PreviewRegion[];
+  annotated?: boolean;
+  logs?: string[];
+}
+
+interface PreviewShotItem {
+  id?: string;
+  kind?: string;
+  test_name?: string;
+  title?: string;
+  status?: string;
+  elapsed?: string;
+  duration_ms?: number;
+  test_id?: string;
+  page_path?: string;
+  action?: string;
+  filename?: string;
+  matched_regions?: PreviewRegion[];
+  declared_regions?: PreviewRegion[];
+  annotated?: boolean;
+  logs?: string[];
+  steps?: PreviewStep[];
+  captured_at?: string;
+}
+
+function formatIsoMsOffset(isoOrMs: string | number | undefined): string {
+  if (typeof isoOrMs === "string") {
+    const trimmed = isoOrMs.trim();
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$/.test(trimmed)) {
+      return trimmed;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toISOString().replace(/Z$/, "+00:00");
+    }
+  } else if (typeof isoOrMs === "number" && Number.isFinite(isoOrMs)) {
+    return new Date(isoOrMs).toISOString().replace(/Z$/, "+00:00");
+  }
+  return new Date(0).toISOString().replace(/Z$/, "+00:00");
+}
+
+function extractTestShotsFromManifest(shotManifest: PublishedScreenshotManifest | null): PreviewShotItem[] {
+  const inner = shotManifest?.manifest as { shots?: unknown } | undefined;
+  if (!inner || !Array.isArray(inner.shots)) {
+    return [];
+  }
+  return (inner.shots as PreviewShotItem[]).filter(
+    (s) => Boolean(s) && s.kind === "test" && typeof s.test_name === "string" && s.test_name.length > 0,
+  );
+}
+
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 function renderCloudDashboardHtml(
   report: DiagLoopReport | null,
   modeLabel: string,
   ownerEmail: string,
+  shotManifest: PublishedScreenshotManifest | null = null,
 ): string {
   const checks = report?.checks || [];
-  const summary = report?.summary || { total: 0, passed: 0, failed: 0, skipped: 0, pending: 0 };
-  const runnerNode = report?.runner_node || "cloudflare-worker";
-  const statusText = report
-    ? `${report.status.toUpperCase()} (${summary.passed} pass / ${summary.failed} fail / ${summary.skipped} skip / ${summary.total} total) via ${runnerNode}`
-    : "No cloud test run recorded yet. Click Run End-to-End Tests to execute directly on Cloudflare + Google VMs.";
+  const testShots = extractTestShotsFromManifest(shotManifest);
+  const shotByName = new Map<string, PreviewShotItem>();
+  for (const s of testShots) {
+    if (s.test_name) shotByName.set(s.test_name, s);
+  }
 
-  const rowsHtml = checks
-    .map((c) => {
-      const st = c.status === "skipped" ? "skip" : c.status === "info" ? "pass" : c.status;
-      const elapsedSec = ((Number(c.duration_ms) || 0) / 1000).toFixed(2);
-      const safeId = SAFE_TEST_ID_RE.test(c.test_id || "") ? c.test_id : "";
-      const logCell = safeId
-        ? `<a class="link" href="/logs/?test-id=${encodeURIComponent(safeId)}">log</a>`
+  interface UnifiedTestRow {
+    name: string;
+    title: string;
+    status: string;
+    elapsedSec: string;
+    durationMs: number;
+    testId: string;
+    detail: string;
+    pagePath: string;
+    selector: string;
+    hasScreenshot: boolean;
+    steps: PreviewStep[];
+    logs: string[];
+  }
+
+  const unifiedRows: UnifiedTestRow[] = [];
+  const seenNames = new Set<string>();
+
+  for (const c of checks) {
+    seenNames.add(c.check_id);
+    const shot = shotByName.get(c.check_id);
+    const st = c.status === "skipped" ? "skip" : c.status === "info" ? "pass" : c.status;
+    const durMs = Number(c.duration_ms) || Number(shot?.duration_ms) || 0;
+    const elapsedSec = (durMs / 1000).toFixed(3);
+    const safeId = SAFE_TEST_ID_RE.test(c.test_id || "")
+      ? c.test_id
+      : SAFE_TEST_ID_RE.test(shot?.test_id || "")
+        ? (shot?.test_id || "")
+        : "";
+    const detail = c.error || c.skip_reason || c.summary || "";
+    const defaultLog = `${formatIsoMsOffset(c.started_at || report?.started_at)} ${st === "pass" ? "PASS" : st === "fail" ? "ERROR" : "INFO"} diagnostics.ts:1124 ${c.check_id}: ${detail || st}`;
+    const shotSteps: PreviewStep[] =
+      shot && Array.isArray(shot.steps) && shot.steps.length > 0
+        ? shot.steps
+        : shot
+          ? [
+              {
+                step_index: 0,
+                name: c.check_id,
+                label: c.title,
+                page_path: shot.page_path || "/",
+                selector: shot.matched_regions?.[0]?.selector || shot.declared_regions?.[0]?.selector || "",
+                action: shot.action || "verify",
+                status: st,
+                elapsed: elapsedSec,
+                duration_ms: durMs,
+                filename: shot.filename || "",
+                matched_regions: shot.matched_regions || [],
+                annotated: Boolean(shot.annotated),
+                logs: Array.isArray(shot.logs) && shot.logs.length > 0 ? shot.logs : [defaultLog],
+              },
+            ]
+          : [
+              {
+                step_index: 0,
+                name: c.check_id,
+                label: c.title,
+                page_path: "/",
+                selector: "",
+                action: "check",
+                status: st,
+                elapsed: elapsedSec,
+                duration_ms: durMs,
+                filename: "",
+                matched_regions: [],
+                annotated: false,
+                logs: [defaultLog],
+              },
+            ];
+    unifiedRows.push({
+      name: c.check_id,
+      title: c.title || c.check_id,
+      status: st,
+      elapsedSec,
+      durationMs: durMs,
+      testId: safeId,
+      detail,
+      pagePath: shot?.page_path || "/",
+      selector: shotSteps[0]?.selector || "",
+      hasScreenshot: shotSteps.some((s) => Boolean(s.filename)),
+      steps: shotSteps,
+      logs: Array.isArray(shot?.logs) && shot.logs.length > 0 ? shot.logs : [defaultLog],
+    });
+  }
+
+  for (const s of testShots) {
+    const name = s.test_name || "";
+    if (!name || seenNames.has(name)) continue;
+    seenNames.add(name);
+    const st = (s.status || "pass").toLowerCase();
+    const normSt = st === "skipped" ? "skip" : st === "pass" || st === "fail" ? st : "pending";
+    const durMs = Number(s.duration_ms) || Math.round((Number.parseFloat(s.elapsed || "0") || 0) * 1000);
+    const elapsedSec = s.elapsed && s.elapsed !== "0" ? s.elapsed : (durMs / 1000).toFixed(3);
+    const safeId = SAFE_TEST_ID_RE.test(s.test_id || "") ? (s.test_id || "") : "";
+    const defaultLog = `${formatIsoMsOffset(s.captured_at || shotManifest?.generated_at)} ${normSt === "pass" ? "PASS" : normSt === "fail" ? "ERROR" : "INFO"} capture.go:512 ${name}: captured ${s.filename || "shot"} (${durMs}ms)`;
+    const steps: PreviewStep[] =
+      Array.isArray(s.steps) && s.steps.length > 0
+        ? s.steps
+        : [
+            {
+              step_index: 0,
+              name,
+              label: s.title || name,
+              page_path: s.page_path || "/",
+              selector: s.matched_regions?.[0]?.selector || s.declared_regions?.[0]?.selector || "",
+              action: s.action || "capture",
+              status: normSt,
+              elapsed: elapsedSec,
+              duration_ms: durMs,
+              filename: s.filename || "",
+              matched_regions: s.matched_regions || [],
+              annotated: Boolean(s.annotated),
+              logs: Array.isArray(s.logs) && s.logs.length > 0 ? s.logs : [defaultLog],
+            },
+          ];
+    unifiedRows.push({
+      name,
+      title: s.title || name,
+      status: normSt,
+      elapsedSec,
+      durationMs: durMs,
+      testId: safeId,
+      detail: steps[0]?.selector ? `selector: ${steps[0].selector}` : s.page_path || "/",
+      pagePath: s.page_path || "/",
+      selector: steps[0]?.selector || "",
+      hasScreenshot: steps.some((stItem) => Boolean(stItem.filename)),
+      steps,
+      logs: Array.isArray(s.logs) && s.logs.length > 0 ? s.logs : [defaultLog],
+    });
+  }
+
+  const summary = report?.summary || {
+    total: unifiedRows.length,
+    passed: unifiedRows.filter((r) => r.status === "pass").length,
+    failed: unifiedRows.filter((r) => r.status === "fail").length,
+    skipped: unifiedRows.filter((r) => r.status === "skip").length,
+    pending: 0,
+  };
+  const runnerNode = report?.runner_node || (testShots.length > 0 ? "headless-chrome" : "cloudflare-worker");
+  const statusText =
+    report || testShots.length > 0
+      ? `${(report?.status || (summary.failed === 0 ? "pass" : "fail")).toUpperCase()} (${summary.passed} pass / ${summary.failed} fail / ${summary.skipped} skip / ${summary.total} total) via ${runnerNode}`
+      : "No test run recorded yet. Click Run End-to-End Tests or capture headless browser screenshots.";
+
+  const rowsHtml = unifiedRows
+    .map((r) => {
+      const logCell = r.testId
+        ? `<a class="link" href="/logs/?test-id=${encodeURIComponent(r.testId)}">log</a>`
         : `<span class="muted">n/a</span>`;
-      const detail = c.error || c.skip_reason || c.summary || "";
-      return `<tr class="test-row st-row-${escapeHtml(st)}" data-test-id="${escapeHtml(safeId)}" data-check-id="${escapeHtml(c.check_id)}" data-last-elapsed="${escapeHtml(elapsedSec)}">
-        <td><span class="badge st-${escapeHtml(st)}">${escapeHtml(st.toUpperCase())}</span></td>
+      const shotBadge = r.hasScreenshot ? `<span class="shot-pill">shot</span>` : "";
+      return `<tr class="test-row st-row-${escapeHtml(r.status)}" data-test-id="${escapeHtml(r.testId)}" data-check-id="${escapeHtml(r.name)}" data-test-name="${escapeHtml(r.name)}" data-last-elapsed="${escapeHtml(r.elapsedSec)}">
+        <td><span class="badge st-${escapeHtml(r.status)}">${escapeHtml(r.status.toUpperCase())}</span></td>
         <td class="prog-cell">
-          <div class="prog-track"><div class="prog-fill" style="width:${st === "pass" || st === "fail" ? "100%" : "0%"}"></div></div>
-          <div class="prog-label"><code>${escapeHtml(c.check_id)}</code> <span class="muted">${escapeHtml(c.title)}</span></div>
+          <div class="prog-track"><div class="prog-fill" style="width:${r.status === "pass" || r.status === "fail" ? "100%" : "0%"}"></div></div>
+          <div class="prog-label"><code>${escapeHtml(r.name)}</code> ${shotBadge}<div class="muted">${escapeHtml(r.title)}</div></div>
         </td>
-        <td class="num">${escapeHtml(elapsedSec)}s</td>
-        <td class="muted">${escapeHtml(detail)}</td>
+        <td class="num">${escapeHtml(r.elapsedSec)}s</td>
         <td>${logCell}</td>
       </tr>`;
     })
     .join("");
+
+  const hasAnyScreenshot = unifiedRows.some((r) => r.hasScreenshot);
+  const initialSelected = unifiedRows.find((r) => r.hasScreenshot) || unifiedRows[0] || null;
+  const initialPreviewHtml = !hasAnyScreenshot
+    ? `<div class="empty-box" data-testid="preview-empty">No headless browser screenshots captured yet. Run a test loop to capture real highlighted screenshots.</div>`
+    : initialSelected
+      ? `<div class="muted">Loading preview for <code>${escapeHtml(initialSelected.name)}</code>...</div>`
+      : `<div class="empty-box" data-testid="preview-empty">No headless browser screenshots captured yet.</div>`;
+
+  const previewBootstrapJson = safeInlineJson({
+    loop_id: shotManifest?.loop_id || report?.loop_id || "",
+    generated_at: shotManifest?.generated_at || report?.ended_at || "",
+    has_screenshots: hasAnyScreenshot,
+    tests: unifiedRows,
+  });
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Cloud Test Dashboard | test.dialtone.earth</title>
+  <title>Test Preview Dashboard | test.dialtone.earth</title>
   <style>
-    :root { --bg:#0c0c0c; --panel:#131313; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; }
+    :root { --bg:#0c0c0c; --panel:#131313; --panel-alt:#181818; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; --accent:#38bdf8; }
     * { box-sizing:border-box; }
-    body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); background:#080808; }
+    body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; min-height:100vh; display:flex; flex-direction:column; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding:12px 18px; border-bottom:1px solid var(--line); background:#080808; }
     nav { display:flex; flex-wrap:wrap; gap:14px; }
-    main { max-width:1440px; margin:0 auto; padding:18px 20px 40px; display:flex; flex-direction:column; gap:14px; }
-    .card { background:var(--panel); border:1px solid var(--line); padding:14px 16px; }
-    .bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+    .split-workspace { flex:1; display:grid; grid-template-columns:minmax(360px, 460px) minmax(0, 1fr); min-height:0; }
+    .left-pane { border-right:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; min-height:0; }
+    .right-pane { background:#090909; display:flex; flex-direction:column; min-width:0; min-height:0; }
+    .pane-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel-alt); }
+    .pane-body { flex:1; overflow:auto; padding:12px 14px; display:flex; flex-direction:column; gap:12px; }
+    .controls-bar { padding:10px 14px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:8px; background:#0f0f0f; }
     .actions { display:flex; flex-wrap:wrap; gap:8px; }
-    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:7px 14px; font:inherit; cursor:pointer; }
+    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:5px 11px; font:inherit; font-size:12px; cursor:pointer; }
     button:hover:not(:disabled) { background:#fff; color:#000; }
     button:disabled { opacity:0.5; cursor:default; }
     button.secondary { border-color:#555; color:#ddd; }
     .link { color:#fff; text-decoration:underline; }
-    .muted { color:var(--muted); }
-    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); }
+    .muted { color:var(--muted); font-size:11px; }
+    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); text-transform:uppercase; }
     .st-pass { color:var(--ok); border-color:var(--ok); }
     .st-fail { color:var(--err); border-color:var(--err); }
     .st-skip { color:var(--warn); border-color:var(--warn); }
     .st-pending, .st-running { color:var(--pending); border-color:var(--pending); }
-    .tbl-wrap { overflow-x:auto; }
+    .shot-pill { display:inline-block; margin-left:6px; padding:1px 5px; font-size:10px; border:1px solid var(--accent); color:var(--accent); }
+    .tbl-wrap { flex:1; overflow:auto; }
     table { width:100%; border-collapse:collapse; font-size:12px; }
     th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
-    th { color:var(--muted); background:#0f0f0f; }
+    th { color:var(--muted); background:#0f0f0f; position:sticky; top:0; z-index:2; }
     tr.test-row { cursor:pointer; }
     tr.test-row:hover { background:rgba(255,255,255,0.05); }
-    .prog-cell { position:relative; min-width:300px; }
+    tr.test-row.is-selected { background:rgba(56,189,248,0.12); box-shadow:inset 3px 0 0 var(--accent); }
+    .prog-cell { position:relative; min-width:180px; }
     .prog-track { position:absolute; inset:2px 4px; background:rgba(255,255,255,0.03); overflow:hidden; pointer-events:none; }
     .prog-fill { height:100%; background:rgba(255,255,255,0.10); transition:width 0.25s linear; }
     .st-row-fail .prog-fill, .is-overtime .prog-fill { background:rgba(239,65,54,0.32); }
     .st-row-pass .prog-fill { background:rgba(47,208,101,0.14); }
-    .prog-label { position:relative; z-index:1; }
+    .prog-label { position:relative; z-index:1; word-break:break-word; }
     .num { white-space:nowrap; font-variant-numeric:tabular-nums; }
-    #log-drawer { display:none; }
-    #log-drawer.open { display:block; }
-    pre { background:#090909; border:1px solid var(--line); padding:12px; overflow:auto; white-space:pre-wrap; max-height:360px; }
+    .empty-box { border:1px dashed var(--line); background:var(--panel); color:var(--muted); padding:20px; }
+    .preview-steps { display:flex; flex-direction:column; gap:14px; }
+    .preview-step-card { display:grid; grid-template-columns:minmax(280px, 1.35fr) minmax(260px, 1fr); gap:12px; border:1px solid var(--line); background:var(--panel); padding:12px; align-items:start; }
+    .preview-step-media { display:flex; flex-direction:column; gap:8px; min-width:0; }
+    .preview-shot-link { display:block; border:1px solid var(--line); background:#050505; }
+    .preview-step-img { display:block; width:100%; height:auto; }
+    .preview-regions { display:flex; flex-wrap:wrap; gap:6px; }
+    .region-chip { display:inline-flex; align-items:center; gap:5px; padding:2px 7px; border:1px solid var(--line); background:#0f0f0f; font-size:11px; }
+    .region-swatch { width:8px; height:8px; display:inline-block; flex-shrink:0; }
+    .preview-step-side { display:flex; flex-direction:column; gap:8px; min-width:0; }
+    .preview-step-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; }
+    .preview-step-meta { display:flex; flex-wrap:wrap; gap:8px; font-size:11px; color:var(--muted); }
+    .step-log-pre { margin:0; background:#050505; border:1px solid var(--line); padding:9px 10px; font-size:11px; line-height:1.45; overflow:auto; max-height:340px; white-space:pre-wrap; word-break:break-word; }
+    .log-pass { color:var(--ok); }
+    .log-err { color:var(--err); }
+    .log-warn { color:var(--warn); }
+    .log-info { color:var(--fg); }
+    @media (max-width: 1120px) {
+      .preview-step-card { grid-template-columns:1fr; }
+    }
+    @media (max-width: 860px) {
+      .split-workspace { grid-template-columns:1fr; }
+      .left-pane { border-right:0; border-bottom:1px solid var(--line); }
+    }
   </style>
 </head>
 <body>
@@ -799,67 +1063,189 @@ function renderCloudDashboardHtml(
       <a class="link" href="/auth/logout">Sign out</a>
     </nav>
   </header>
-  <main>
-    <section class="card bar">
-      <div>
+  <main class="split-workspace">
+    <section class="left-pane" id="test-list-pane" data-testid="test-list-pane" aria-label="Test List">
+      <div class="controls-bar">
         <div id="status-line"><strong>STATUS:</strong> ${escapeHtml(statusText)}</div>
-        <div class="muted">100% cloud-based execution (Cloudflare Edge + any >= 1 online Google VM; zero workstation dependency)</div>
+        <div class="actions">
+          <button id="run-e2e-btn" type="button">Run End-to-End Tests</button>
+          <button id="run-edge-btn" class="secondary" type="button">Run Edge Checks</button>
+        </div>
       </div>
-      <div class="actions">
-        <button id="run-e2e-btn" type="button">Run End-to-End Tests</button>
-        <button id="run-edge-btn" class="secondary" type="button">Run Edge Checks</button>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>STATUS</th><th>TEST</th><th>TIME</th><th>LOG</th></tr></thead>
+          <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="4" class="muted">No tests recorded yet. Click Run End-to-End Tests or capture headless browser screenshots.</td></tr>'}</tbody>
+        </table>
       </div>
     </section>
-    <section id="log-drawer" class="card">
-      <div class="bar">
-        <strong id="log-title">LOG</strong>
-        <button id="close-log-btn" class="secondary" type="button">Close</button>
+
+    <section class="right-pane" id="preview-pane" data-testid="preview-pane" aria-label="Test Preview">
+      <div class="pane-head">
+        <div>
+          <strong id="preview-title">Test Preview</strong>
+          <div class="muted" id="preview-subtitle">Select a test on the left to inspect its headless browser screenshots and step logs</div>
+        </div>
+        <div class="actions">
+          <span class="badge st-pending" id="preview-badge">idle</span>
+          <a class="link" href="/screenshots/">Gallery</a>
+        </div>
       </div>
-      <pre id="log-body">Select any check row to inspect its structured log.</pre>
-    </section>
-    <section class="card tbl-wrap">
-      <table>
-        <thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>RESULT</th><th>LOG</th></tr></thead>
-        <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="5" class="muted">No checks recorded yet. Click Run End-to-End Tests above.</td></tr>'}</tbody>
-      </table>
+      <div class="pane-body" id="preview-body">
+        ${initialPreviewHtml}
+      </div>
     </section>
   </main>
+  <script id="preview-bootstrap" type="application/json">${previewBootstrapJson}</script>
   <script>
   (() => {
     const runBtn = document.getElementById('run-e2e-btn');
     const edgeBtn = document.getElementById('run-edge-btn');
     const statusLine = document.getElementById('status-line');
-    const tbody = document.getElementById('tests-tbody');
-    const drawer = document.getElementById('log-drawer');
-    const logTitle = document.getElementById('log-title');
-    const logBody = document.getElementById('log-body');
-    const closeLog = document.getElementById('close-log-btn');
-    if (closeLog) closeLog.addEventListener('click', () => drawer.classList.remove('open'));
+    const previewTitle = document.getElementById('preview-title');
+    const previewSub = document.getElementById('preview-subtitle');
+    const previewBadge = document.getElementById('preview-badge');
+    const previewBody = document.getElementById('preview-body');
 
-    const openLog = async (testId, checkId) => {
-      if (!testId) return;
-      drawer.classList.add('open');
-      logTitle.textContent = 'LOG // ' + (checkId || testId);
-      logBody.textContent = 'Loading log...';
-      try {
-        const resp = await fetch('/api/test-runs/' + encodeURIComponent(testId), { cache: 'no-store' });
-        if (!resp.ok) { logBody.textContent = 'HTTP ' + resp.status + ' loading log.'; return; }
-        const data = await resp.json();
-        logBody.textContent = (data && data.run && data.run.log) ? data.run.log : JSON.stringify(data, null, 2);
-      } catch (err) {
-        logBody.textContent = String(err);
+    let state = { has_screenshots: false, tests: [] };
+    try {
+      const el = document.getElementById('preview-bootstrap');
+      if (el && el.textContent) state = JSON.parse(el.textContent);
+    } catch (_) {}
+
+    const esc = (v) => String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+    const normalizeLogLine = (line, fallbackSrc) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return '';
+      if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}[+-]\\d{2}:\\d{2}\\s+(INFO|PASS|WARN|ERROR|FAIL)\\s+\\S+:\\d+\\s+/.test(trimmed)) {
+        return trimmed;
+      }
+      const leg = /^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3})(?:Z|([+-]\\d{2}:\\d{2}))\\s+\\[(ERROR|WARN |PASS |INFO |FAIL )\\]\\s+([^\\s|]+)\\s+\\|\\s?(.*)$/.exec(trimmed);
+      if (leg) {
+        const ts = leg[1] + (leg[2] || '+00:00');
+        const lvl = leg[3].trim();
+        const src = leg[4].includes(':') ? leg[4] : (leg[4] + ':0');
+        return ts + ' ' + lvl + ' ' + src + ' ' + leg[5];
+      }
+      const tsNow = new Date().toISOString().replace(/Z$/, '+00:00');
+      const lvl = /FAIL|Error:|ERROR/i.test(trimmed) ? 'ERROR' : /PASS/i.test(trimmed) ? 'PASS' : 'INFO';
+      return tsNow + ' ' + lvl + ' ' + (fallbackSrc || 'diagnostics.ts:0') + ' ' + trimmed;
+    };
+
+    const logClass = (line) => {
+      const m = /^\\S+\\s+(PASS|FAIL|ERROR|WARN|INFO)\\s+/i.exec(line);
+      if (!m) return 'log-info';
+      const l = m[1].toUpperCase();
+      if (l === 'PASS') return 'log-pass';
+      if (l === 'FAIL' || l === 'ERROR') return 'log-err';
+      if (l === 'WARN') return 'log-warn';
+      return 'log-info';
+    };
+
+    const renderLogLinesHtml = (lines, fallbackSrc) => {
+      const list = (lines || []).map((ln) => normalizeLogLine(ln, fallbackSrc)).filter(Boolean);
+      return list.map((ln) => '<span class="' + logClass(ln) + '">' + esc(ln) + '</span>').join('\\n');
+    };
+
+    let selectedName = '';
+    const renderPreview = (row, extraLogLines) => {
+      if (!previewBody) return;
+      if (!row || (!state.has_screenshots && !row.hasScreenshot)) {
+        if (previewTitle) previewTitle.textContent = row ? (row.title || row.name) : 'Test Preview';
+        if (previewSub) previewSub.textContent = 'No headless browser screenshots captured yet';
+        if (previewBadge) {
+          previewBadge.textContent = row ? row.status : 'idle';
+          previewBadge.className = 'badge st-' + (row ? row.status : 'pending');
+        }
+        previewBody.innerHTML = '<div class="empty-box" data-testid="preview-empty">No headless browser screenshots captured yet. Run a test loop to capture real highlighted screenshots.</div>';
+        return;
+      }
+
+      if (previewTitle) previewTitle.textContent = row.title || row.name;
+      if (previewSub) previewSub.textContent = (row.pagePath || '/') + ' | ' + row.durationMs + 'ms (' + row.elapsedSec + 's) | ' + (row.steps ? row.steps.length : 1) + ' step(s)';
+      if (previewBadge) {
+        previewBadge.textContent = row.status;
+        previewBadge.className = 'badge st-' + row.status;
+      }
+
+      const steps = Array.isArray(row.steps) && row.steps.length > 0 ? row.steps : [];
+      previewBody.innerHTML = '<div class="preview-steps" data-selected-test="' + esc(row.name) + '">' + steps.map((st, idx) => {
+        const status = st.status || row.status || 'pending';
+        const durMs = typeof st.duration_ms === 'number' && st.duration_ms > 0 ? st.duration_ms : row.durationMs;
+        const elapsed = st.elapsed || row.elapsedSec || '0';
+        const timingText = durMs > 0 ? (durMs + 'ms (' + elapsed + 's)') : (elapsed + 's');
+        const shotUrl = st.filename ? ('/screenshots/' + encodeURIComponent(st.filename)) : '';
+        const regions = Array.isArray(st.matched_regions) && st.matched_regions.length > 0
+          ? st.matched_regions
+          : (st.selector ? [{ selector: st.selector, label: st.label || st.selector, color: status === 'fail' ? '#ef4136' : '#38bdf8' }] : []);
+        const regionsHtml = regions.length > 0
+          ? '<div class="preview-regions" data-testid="step-highlights">' + regions.map((r) => {
+              const coords = typeof r.width === 'number' && r.width > 0 ? (' [' + r.x + ',' + r.y + ' ' + r.width + 'x' + r.height + ']') : '';
+              return '<span class="region-chip" data-highlight-selector="' + esc(r.selector || '') + '"><span class="region-swatch" style="background:' + esc(r.color || '#38bdf8') + '"></span><strong>' + esc(r.label || r.selector || '') + '</strong> <code>' + esc(r.selector || '') + '</code>' + esc(coords) + '</span>';
+            }).join('') + '</div>'
+          : '';
+        const mediaHtml = shotUrl
+          ? '<a class="preview-shot-link" href="' + esc(shotUrl) + '" target="_blank" rel="noopener"><img class="preview-step-img" data-testid="preview-screenshot" src="' + esc(shotUrl) + '" alt="' + esc(st.label || row.title) + '"></a>'
+          : '<div class="empty-box" data-testid="preview-step-empty">No screenshot captured for this step.</div>';
+        const mergedLogs = (Array.isArray(extraLogLines) && extraLogLines.length > 0 && idx === 0)
+          ? [...extraLogLines, ...(Array.isArray(st.logs) ? st.logs : [])]
+          : (Array.isArray(st.logs) ? st.logs : row.logs || []);
+        const logsHtml = renderLogLinesHtml(mergedLogs, 'capture.go:512');
+        return '<article class="preview-step-card" data-testid="preview-step" data-step-index="' + idx + '" data-step-status="' + esc(status) + '" data-step-selector="' + esc(st.selector || '') + '">'
+          + '<div class="preview-step-media">' + mediaHtml + regionsHtml + '</div>'
+          + '<div class="preview-step-side">'
+          + '<div class="preview-step-head"><strong>Step ' + (idx + 1) + ': ' + esc(st.label || st.name || row.title) + '</strong><span class="badge st-' + esc(status) + '" data-testid="step-status">' + esc(status) + '</span></div>'
+          + '<div class="preview-step-meta">'
+          + '<span data-testid="step-timing">Timing: <strong>' + esc(timingText) + '</strong></span>'
+          + '<span>Page: <code>' + esc(st.page_path || row.pagePath || '/') + '</code></span>'
+          + '<span>Selector: <code>' + esc(st.selector || '-') + '</code></span>'
+          + '</div>'
+          + '<pre class="step-log-pre" data-testid="step-logs">' + logsHtml + '</pre>'
+          + '</div>'
+          + '</article>';
+      }).join('') + '</div>';
+    };
+
+    const selectTest = async (name) => {
+      selectedName = name || '';
+      document.querySelectorAll('tr.test-row').forEach((tr) => {
+        tr.classList.toggle('is-selected', tr.getAttribute('data-check-id') === selectedName);
+      });
+      const row = (state.tests || []).find((t) => t.name === selectedName) || null;
+      renderPreview(row, null);
+      if (row && row.testId && (state.has_screenshots || row.hasScreenshot)) {
+        try {
+          const resp = await fetch('/api/test-runs/' + encodeURIComponent(row.testId), { cache: 'no-store' });
+          if (resp.ok) {
+            const data = await resp.json();
+            const rawLog = data && data.run && typeof data.run.log === 'string' ? data.run.log : '';
+            const extra = rawLog.split('\\n').map((s) => s.trim()).filter(Boolean);
+            if (extra.length > 0 && selectedName === row.name) {
+              renderPreview(row, extra);
+            }
+          }
+        } catch (_) {}
       }
     };
 
-    const bindRows = () => {
-      document.querySelectorAll('tr.test-row').forEach((tr) => {
-        tr.addEventListener('click', (ev) => {
-          if (ev.target && ev.target.closest('a')) return;
-          openLog(tr.getAttribute('data-test-id'), tr.getAttribute('data-check-id'));
-        });
+    document.querySelectorAll('tr.test-row').forEach((tr) => {
+      tr.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest('a')) return;
+        const name = tr.getAttribute('data-check-id') || '';
+        if (name) void selectTest(name);
       });
-    };
-    bindRows();
+    });
+
+    if (state.has_screenshots && Array.isArray(state.tests) && state.tests.length > 0) {
+      const initial = state.tests.find((t) => t.hasScreenshot) || state.tests[0];
+      if (initial) void selectTest(initial.name);
+    }
 
     let runningTimer = null;
     const startProgressTick = () => {
@@ -884,7 +1270,7 @@ function renderCloudDashboardHtml(
       startProgressTick();
       try {
         const resp = await fetch(url, { method: 'POST' });
-        const data = await resp.json().catch(() => ({}));
+        await resp.json().catch(() => ({}));
         if (resp.status === 202) {
           setTimeout(() => location.reload(), 3000);
           return;
@@ -1038,8 +1424,8 @@ export async function handleStagingEdgeFallback(
   }
 
   if (path === "/" || path === "/index.html") {
-    const latest = await readLatest(kv);
-    const html = renderCloudDashboardHtml(latest, "CLOUDFLARE EDGE", opts.ownerEmail || "");
+    const [latest, shotManifest] = await Promise.all([readLatest(kv), readLatestScreenshotManifest(kv)]);
+    const html = renderCloudDashboardHtml(latest, "CLOUDFLARE EDGE", opts.ownerEmail || "", shotManifest);
     return new Response(request.method === "HEAD" ? null : html, {
       status: 200,
       headers: diagHeaders(securityHeaders, "text/html; charset=utf-8"),
@@ -1121,7 +1507,7 @@ export async function runCloudEndToEndSuite(
         timestamp: c.started_at || startedIso,
         elapsed: (c.duration_ms / 1000).toFixed(3),
       },
-      log: `${startedIso} [${c.status === "pass" ? "PASS " : c.status === "fail" ? "ERROR" : "WARN "}] ${source}:${c.check_id} | ${c.summary || c.error || c.skip_reason || ""}\n`,
+      log: `${formatIsoMsOffset(c.started_at || startedIso)} ${c.status === "pass" ? "PASS" : c.status === "fail" ? "ERROR" : "WARN"} diagnostics.ts:1124 ${c.check_id}: ${c.summary || c.error || c.skip_reason || ""}\n`,
     };
   };
 

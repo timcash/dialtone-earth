@@ -7,6 +7,7 @@ import {
   formatDiagSummaryLine,
   groupDiagChecksByCategory,
   normalizeStatus,
+  normalizeStepLogLine,
   parseStructuredLogLine,
   statusLabel,
   testLogHref,
@@ -67,13 +68,66 @@ type LayoutPref = "auto" | SplitLayout;
 
 type WorkspaceContent = {
   id: string;
-  kind: "tests-all" | "tests-browser" | "log" | "browser";
+  kind: "tests-all" | "tests-browser" | "preview" | "log" | "browser";
   label: string;
   sourceTag: string;
   sourceClass: "is-ch" | "is-cf" | "is-warn";
   targetId?: string;
   viewport?: "wide" | "mobile";
   url?: string;
+};
+
+type ShotRegion = {
+  selector: string;
+  label: string;
+  color?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+};
+
+type ShotStep = {
+  step_index?: number;
+  name?: string;
+  label?: string;
+  page_path?: string;
+  selector?: string;
+  action?: string;
+  status?: string;
+  elapsed?: string;
+  duration_ms?: number;
+  filename?: string;
+  matched_regions?: ShotRegion[];
+  annotated?: boolean;
+  logs?: string[];
+};
+
+type ManifestShot = {
+  id: string;
+  kind: string;
+  test_name?: string;
+  title: string;
+  source?: string;
+  status?: string;
+  elapsed?: string;
+  duration_ms?: number;
+  test_id?: string;
+  page_path: string;
+  action?: string;
+  filename: string;
+  matched_regions?: ShotRegion[];
+  declared_regions?: ShotRegion[];
+  annotated?: boolean;
+  logs?: string[];
+  steps?: ShotStep[];
+  captured_at?: string;
+};
+
+type ScreenshotManifest = {
+  loop_id: string;
+  generated_at: string;
+  shots: ManifestShot[];
 };
 
 const SPLIT_LAYOUTS: Array<{ id: SplitLayout; label: string; panes: number; title: string }> = [
@@ -105,6 +159,8 @@ let focusedPane = 0;
 let maximizedPane: number | null = null;
 let menuOpen = false;
 let selectedTestId = "";
+let selectedTestName = "";
+let screenshotManifest: ScreenshotManifest | null = null;
 type StagingEnvStatus = {
   preview?: {
     ok?: boolean;
@@ -149,8 +205,8 @@ function loadSavedPanes(): string[] {
   } catch {
     // ignore
   }
-  // Default 1|2 layout: full-height test table on left (#1), wide desktop (#2) & mobile (#3) browsers stacked on right
-  return ["tests:all", "browser:wide", "browser:mobile", "log:active"];
+  // Default 1|1 split: test list on left (#1), headless screenshot preview pane on right (#2).
+  return ["tests:all", "preview:screenshots", "browser:wide", "log:active"];
 }
 
 function saveWorkspacePrefs(): void {
@@ -174,7 +230,7 @@ function resolveEffectiveLayout(): SplitLayout {
     return layoutPref === "1" ? "1" : "1/1";
   }
   if (layoutPref !== "auto") return layoutPref;
-  return "1|2";
+  return "1|1";
 }
 
 function paneCountFor(layout: SplitLayout): number {
@@ -213,6 +269,13 @@ function availableContents(): WorkspaceContent[] {
       label: "db:tests",
       sourceTag: isProdTarget ? "LIVE PROD" : "STAGING TEST",
       sourceClass: "is-ch",
+    },
+    {
+      id: "preview:screenshots",
+      kind: "preview",
+      label: "preview:shots",
+      sourceTag: screenshotManifest && screenshotManifest.shots.length > 0 ? "HEADLESS PNG" : "EMPTY",
+      sourceClass: screenshotManifest && screenshotManifest.shots.length > 0 ? "is-ch" : "is-warn",
     },
     {
       id: "browser:wide",
@@ -355,6 +418,11 @@ function renderWorkspace(): void {
       statsText = isDemoPane && runningTest
         ? `DEMONSTRATING: ${runningTest.title} (${elapsedSeconds(runningTest).toFixed(1)}s)`
         : content.url || "https://metal.dialtone.earth/";
+    } else if (content.kind === "preview") {
+      const activeName = selectedTestName || selectedLogRun?.name || "";
+      statsText = activeName
+        ? `${activeName} | ${screenshotManifest?.loop_id || "no capture"}`
+        : "select a test on the left";
     } else if (content.kind === "log") {
       statsText = selectedLogRun ? `${selectedLogRun.name} (${statusLabel(selectedLogRun.status)})` : "select any test row";
     }
@@ -390,6 +458,9 @@ function renderWorkspace(): void {
 
     if (content.kind === "browser") {
       renderBrowserPaneBody(bodySlot, content, isDemoPane, runningTest);
+    } else if (content.kind === "preview") {
+      bodySlot.removeAttribute("data-mounted-stream");
+      renderPreviewPaneBody(bodySlot);
     } else if (content.kind === "tests-all" || content.kind === "tests-browser") {
       bodySlot.removeAttribute("data-mounted-stream");
       renderTestsTableBody(bodySlot, content.kind === "tests-browser");
@@ -622,7 +693,7 @@ function renderTestsTableBody(slot: HTMLElement, browserOnly: boolean): void {
                 status === "running" ? "is-running-row" : "",
                 status === "fail" ? "is-fail-row" : "",
                 prog.overtime ? "is-overtime" : "",
-                test["test-id"] && test["test-id"] === selectedTestId ? "is-selected" : "",
+                (test["test-id"] && test["test-id"] === selectedTestId) || test.name === selectedTestName ? "is-selected" : "",
               ]
                 .filter(Boolean)
                 .join(" ");
@@ -664,13 +735,144 @@ function renderTestsTableBody(slot: HTMLElement, browserOnly: boolean): void {
 
   slot.querySelectorAll<HTMLTableRowElement>("tr[data-test-name]").forEach((tr) => {
     tr.addEventListener("click", () => {
+      const name = tr.dataset.testName || "";
       const id = tr.dataset.testId || "";
+      selectedTestName = name;
       if (id) {
         selectedTestId = id;
         void fetchSelectedLog(id);
+      } else {
+        selectedTestId = "";
+        selectedLogRun = null;
       }
+      renderWorkspace();
     });
   });
+}
+
+function renderPreviewPaneBody(slot: HTMLElement): void {
+  const testShots = (screenshotManifest?.shots || []).filter((s) => s.kind === "test");
+  if (testShots.length === 0) {
+    slot.innerHTML = `<div class="browser-placeholder" data-testid="preview-empty"><p>No headless browser screenshots captured yet. Run a test loop to capture real highlighted screenshots.</p></div>`;
+    return;
+  }
+
+  const activeName = selectedTestName || selectedLogRun?.name || testShots[0]?.test_name || "";
+  const shot = testShots.find((s) => s.test_name === activeName) || testShots[0];
+  const row = tests.find((t) => t.name === shot.test_name);
+  const steps: ShotStep[] =
+    Array.isArray(shot.steps) && shot.steps.length > 0
+      ? shot.steps
+      : [
+          {
+            step_index: 0,
+            name: shot.test_name || shot.id,
+            label: shot.title,
+            page_path: shot.page_path,
+            selector: shot.matched_regions?.[0]?.selector || shot.declared_regions?.[0]?.selector || "",
+            action: shot.action || "capture",
+            status: shot.status || row?.status || "pass",
+            elapsed: shot.elapsed || row?.elapsed || "0",
+            duration_ms: shot.duration_ms || 0,
+            filename: shot.filename,
+            matched_regions: shot.matched_regions || [],
+            annotated: Boolean(shot.annotated),
+            logs: shot.logs || [],
+          },
+        ];
+
+  const liveRunLines =
+    selectedLogRun && selectedLogRun.name === shot.test_name && selectedLogRun.log
+      ? selectedLogRun.log
+          .split("\n")
+          .map((ln) => normalizeStepLogLine(ln, selectedLogRun?.source || "cli_test.go:0", selectedLogRun?.timestamp || Date.now()))
+          .filter(Boolean)
+      : [];
+
+  slot.innerHTML = `
+    <div class="earth-table-scroll preview-pane-scroll" data-testid="preview-pane">
+      <div class="preview-steps" data-selected-test="${escapeHtml(shot.test_name || shot.id)}">
+        ${steps
+          .map((st, idx) => {
+            const status = normalizeStatus(st.status || shot.status || row?.status);
+            const durMs = typeof st.duration_ms === "number" && st.duration_ms > 0 ? st.duration_ms : shot.duration_ms || 0;
+            const elapsed = st.elapsed || shot.elapsed || row?.elapsed || "0";
+            const timing = durMs > 0 ? `${durMs}ms (${elapsed}s)` : `${elapsed}s`;
+            const shotUrl = st.filename ? `/screenshots/${encodeURIComponent(st.filename)}` : "";
+            const regions = Array.isArray(st.matched_regions) && st.matched_regions.length > 0 ? st.matched_regions : [];
+            const regionsHtml = regions
+              .map((r) => {
+                const coords = typeof r.width === "number" && r.width > 0 ? ` [${r.x},${r.y} ${r.width}x${r.height}]` : "";
+                return `<span class="region-chip" data-highlight-selector="${escapeHtml(r.selector)}"><span class="region-swatch" style="background:${escapeHtml(r.color || "#38bdf8")}"></span><strong>${escapeHtml(r.label)}</strong> <code>${escapeHtml(r.selector)}</code>${escapeHtml(coords)}</span>`;
+              })
+              .join("");
+            const stepLines = [
+              ...(idx === 0 ? liveRunLines : []),
+              ...((st.logs || shot.logs || []).map((ln) => normalizeStepLogLine(ln, shot.source || "capture.go:512", shot.captured_at || Date.now()))),
+            ].filter(Boolean);
+            const logsHtml = stepLines
+              .map((ln) => {
+                const parsed = parseStructuredLogLine(ln);
+                const cls = parsed.level === "ERROR" ? "log-line-error" : parsed.level === "PASS" ? "log-line-pass" : parsed.level === "WARN" ? "log-line-warn" : "log-line-info";
+                return `<span class="log-line ${cls}">${escapeHtml(ln)}</span>`;
+              })
+              .join("\n");
+            return `
+              <article class="preview-step-card" data-testid="preview-step" data-step-index="${idx}" data-step-status="${escapeHtml(status)}" data-step-selector="${escapeHtml(st.selector || "")}">
+                <div class="preview-step-media">
+                  ${
+                    shotUrl
+                      ? `<a class="preview-shot-link" href="${escapeHtml(shotUrl)}" target="_blank" rel="noreferrer"><img class="preview-step-img" data-testid="preview-screenshot" src="${escapeHtml(shotUrl)}" alt="${escapeHtml(st.label || shot.title)}" /></a>`
+                      : `<div class="browser-placeholder" data-testid="preview-step-empty"><p>No screenshot captured for this step.</p></div>`
+                  }
+                  ${regionsHtml ? `<div class="preview-regions" data-testid="step-highlights">${regionsHtml}</div>` : ""}
+                </div>
+                <div class="preview-step-side">
+                  <div class="preview-step-head">
+                    <strong>Step ${idx + 1}: ${escapeHtml(st.label || shot.title)}</strong>
+                    <span class="tbl-pill ${status === "pass" ? "is-live" : status === "fail" ? "is-err" : "is-warn"}" data-testid="step-status">${escapeHtml(status.toUpperCase())}</span>
+                  </div>
+                  <div class="preview-step-meta">
+                    <span data-testid="step-timing">Timing: <strong>${escapeHtml(timing)}</strong></span>
+                    <span>Page: <code>${escapeHtml(st.page_path || shot.page_path || "/")}</code></span>
+                    <span>Selector: <code>${escapeHtml(st.selector || "-")}</code></span>
+                  </div>
+                  <pre class="log-output step-log-pre" data-testid="step-logs">${logsHtml}</pre>
+                </div>
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+async function refreshScreenshotsManifest(): Promise<void> {
+  try {
+    const resp = await fetch("/screenshots/manifest.json", { cache: "no-store" });
+    if (!resp.ok) {
+      if (screenshotManifest !== null) {
+        screenshotManifest = null;
+        renderWorkspace();
+      }
+      return;
+    }
+    const parsed = (await resp.json()) as ScreenshotManifest;
+    if (parsed && Array.isArray(parsed.shots)) {
+      const changed = !screenshotManifest || screenshotManifest.loop_id !== parsed.loop_id || screenshotManifest.shots.length !== parsed.shots.length;
+      screenshotManifest = parsed;
+      if (changed) {
+        if (!selectedTestName) {
+          const first = parsed.shots.find((s) => s.kind === "test" && s.test_name);
+          if (first?.test_name) selectedTestName = first.test_name;
+        }
+        renderWorkspace();
+      }
+    }
+  } catch {
+    // ignore offline/empty manifest
+  }
 }
 
 function renderLogPaneBody(slot: HTMLElement): void {
@@ -1741,6 +1943,7 @@ if (cleanPath === "/diagnostics" || cleanPath.startsWith("/diagnostics/runs/")) 
     try {
       await refreshCdpStatus();
       await refreshStagingEnv();
+      await refreshScreenshotsManifest();
     } finally {
       slowPollInFlight = false;
     }

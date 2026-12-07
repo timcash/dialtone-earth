@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chromedp/chromedp"
 )
 
 func TestResolveCaptureSpecKnownAndFallback(t *testing.T) {
@@ -408,6 +412,162 @@ func TestCaptureAllEndToEndWithHeadlessChromeAndOverwrite(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "index.html")); err != nil {
 		t.Fatalf("index.html missing after loop 2: %v", err)
+	}
+}
+
+func TestHighlightPlacementAccuracyAndSelectorLabeling(t *testing.T) {
+	chromeBin := FindBrowserBinary("")
+	if chromeBin == "" {
+		t.Skip("no local Chrome/Chromium/Edge binary found for headless chromedp test")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;padding:0;background:#0c0c0c;color:#fff;font-family:monospace">
+			<div id="target-panel" style="position:absolute;left:100px;top:120px;width:320px;height:110px;background:#1a1a1a">Target Panel</div>
+			<div id="clip-box" style="position:absolute;left:500px;top:120px;width:150px;height:100px;overflow:hidden;background:#161616">
+				<div id="clipped-item" style="width:380px;height:70px;background:#333">Clipped Item</div>
+			</div>
+		</body></html>`))
+	}))
+	defer srv.Close()
+
+	allocOpts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(chromeBin),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.WindowSize(1280, 800),
+	)
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), allocOpts...)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(srv.URL), chromedp.WaitReady("#target-panel")); err != nil {
+		t.Fatalf("navigate failed: %v", err)
+	}
+
+	overlayJS, err := BuildInjectOverlayScript("TestHighlightPlacement", "Highlight Placement", "pass", []RegionTarget{
+		{Selector: "#target-panel", Label: "TARGET PANEL", Color: "#38bdf8"},
+		{Selector: "#clipped-item", Label: "CLIPPED ITEM", Color: "#2fd065"},
+		{Selector: "#missing-el", Label: "MISSING", Color: "#ef4136"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInjectOverlayScript: %v", err)
+	}
+	res, err := chromedp.Run(ctx, chromedp.Evaluate[OverlayResult](overlayJS))
+	if err != nil {
+		t.Fatalf("evaluate overlay: %v", err)
+	}
+	if !res.OverlayDrawn || len(res.Matched) != 2 {
+		t.Fatalf("expected 2 matched regions with overlay_drawn=true, got %+v", res)
+	}
+	if len(res.Missed) != 1 || res.Missed[0] != "#missing-el" {
+		t.Fatalf("expected missed=[#missing-el], got %+v", res.Missed)
+	}
+
+	type domRect struct {
+		Left   float64 `json:"left"`
+		Top    float64 `json:"top"`
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+	}
+	actual, err := chromedp.Run(ctx, chromedp.Evaluate[domRect](`(() => {
+		const r = document.querySelector("#target-panel").getBoundingClientRect();
+		return { left: r.left, top: r.top, width: r.width, height: r.height };
+	})()`))
+	if err != nil {
+		t.Fatalf("read target rect: %v", err)
+	}
+	m0 := res.Matched[0]
+	if math.Abs(m0.X-actual.Left) > 3 || math.Abs(m0.Y-actual.Top) > 3 ||
+		math.Abs(m0.Width-actual.Width) > 3 || math.Abs(m0.Height-actual.Height) > 3 {
+		t.Fatalf("highlight box mismatch: overlay=%+v actual=%+v", m0, actual)
+	}
+	if res.Matched[1].Width > 152 {
+		t.Fatalf("clipped item should clamp to clip-box width (150), got width=%.0f", res.Matched[1].Width)
+	}
+
+	tagText, err := chromedp.Run(ctx, chromedp.Evaluate[string](`(() => {
+		const el = document.querySelector('[data-overlay-tag="#target-panel"]');
+		return el ? el.textContent : "";
+	})()`))
+	if err != nil {
+		t.Fatalf("read overlay tag text: %v", err)
+	}
+	if !strings.Contains(tagText, "TARGET PANEL") || !strings.Contains(tagText, "#target-panel") {
+		t.Fatalf("overlay tag must show both label and CSS selector, got %q", tagText)
+	}
+}
+
+func TestStepLogFormatRFC3339OffsetAndCapturePopulatesSteps(t *testing.T) {
+	re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2} (INFO|PASS|WARN|ERROR|FAIL) \S+:\d+ .+$`)
+	formatted := FormatStepLogLine(time.Now(), "PASS", "capture.go:500", "verified selector #target")
+	if !re.MatchString(formatted) {
+		t.Fatalf("FormatStepLogLine did not match RFC3339 ms+offset format: %q", formatted)
+	}
+	legacy := "2026-11-23T18:30:01.245Z [ERROR] cli_test.go:290 | AssertionError: boom"
+	normalized := NormalizeLogLineToRFC3339Offset(legacy, "cli_test.go:1", time.Now())
+	if !re.MatchString(normalized) {
+		t.Fatalf("NormalizeLogLineToRFC3339Offset failed: %q", normalized)
+	}
+
+	if FindBrowserBinary("") == "" {
+		t.Skip("no local Chrome/Chromium/Edge binary found for headless chromedp test")
+	}
+
+	mockUI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><body style="background:#0c0c0c;color:#fff;margin:0">
+			<div data-testid="wm-shell" style="width:1280px;height:720px;display:flex;flex-direction:column">
+				<table data-testid="tests-db-table" style="width:100%"><tbody><tr data-test-name="TestDashboardReadsGeneratedState"><td>PASS</td></tr></tbody></table>
+				<footer data-testid="bottom-bar"><div data-testid="pipeline-bar">READY</div><button data-testid="start-tests">start</button></footer>
+			</div>
+		</body></html>`))
+	}))
+	defer mockUI.Close()
+
+	tmp := t.TempDir()
+	testID := "0123456789abcdef0123456789abcdef"
+	writeFile(t, filepath.Join(tmp, testID+".log"), []byte("2026-12-06T23:10:00.123Z [PASS ] cli_test.go:376 | dashboard state ok\n"))
+	statePath := filepath.Join(tmp, "state.json")
+	rawState, _ := json.Marshal(TestState{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Tests: []TestEntry{
+			{Name: "TestDashboardReadsGeneratedState", Title: "Dashboard Reads Generated State", Status: "pass", Elapsed: "0.042", TestID: testID, Source: "cli_test.go:376"},
+		},
+	})
+	writeFile(t, statePath, rawState)
+
+	var out bytes.Buffer
+	manifest, err := CaptureAll(context.Background(), CaptureOptions{
+		DashboardURL:  mockUI.URL,
+		OutputDir:     filepath.Join(tmp, "out"),
+		StatePath:     statePath,
+		SkipOverviews: true,
+		Width:         1280,
+		Height:        720,
+		Timeout:       45 * time.Second,
+	}, &out)
+	if err != nil {
+		t.Fatalf("CaptureAll failed: %v", err)
+	}
+	if len(manifest.Shots) != 1 || len(manifest.Shots[0].Steps) != 1 {
+		t.Fatalf("expected 1 test shot with 1 step, got %+v", manifest.Shots)
+	}
+	step := manifest.Shots[0].Steps[0]
+	if step.Status != "pass" || step.DurationMs <= 0 || !step.Annotated || len(step.MatchedRegions) == 0 {
+		t.Fatalf("unexpected step record: %+v", step)
+	}
+	if len(step.Logs) < 3 {
+		t.Fatalf("expected >= 3 RFC3339 offset log lines, got %v", step.Logs)
+	}
+	for _, ln := range step.Logs {
+		if !re.MatchString(ln) {
+			t.Errorf("step log line invalid format: %q", ln)
+		}
 	}
 }
 

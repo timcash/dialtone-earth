@@ -64,7 +64,7 @@ function jsonResp(
   });
 }
 
-async function readStoredManifest(
+export async function readLatestScreenshotManifest(
   kv: KvNamespaceBinding | undefined,
 ): Promise<PublishedScreenshotManifest | null> {
   if (!kv) return null;
@@ -75,6 +75,12 @@ async function readStoredManifest(
   } catch {
     return null;
   }
+}
+
+async function readStoredManifest(
+  kv: KvNamespaceBinding | undefined,
+): Promise<PublishedScreenshotManifest | null> {
+  return readLatestScreenshotManifest(kv);
 }
 
 /**

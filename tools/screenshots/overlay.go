@@ -167,6 +167,8 @@ func BuildInjectOverlayScript(testName, title, status string, regions []RegionTa
 
 		matched.forEach((m, idx) => {
 			const box = document.createElement("div");
+			box.setAttribute("data-overlay-selector", m.selector);
+			box.setAttribute("data-overlay-label", m.label);
 			Object.assign(box.style, {
 				position: "fixed",
 				left: m.x + "px",
@@ -180,8 +182,11 @@ func BuildInjectOverlayScript(testName, title, status string, regions []RegionTa
 			});
 
 			const tag = document.createElement("div");
+			tag.setAttribute("data-overlay-tag", m.selector);
 			const placeInside = m.y < 26;
-			tag.textContent = (idx + 1) + ". " + m.label;
+			tag.textContent = m.label && m.label !== m.selector
+				? (idx + 1) + ". " + m.label + " (" + m.selector + ")"
+				: (idx + 1) + ". " + m.selector;
 			Object.assign(tag.style, {
 				position: "absolute",
 				left: "-3px",

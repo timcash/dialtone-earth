@@ -57,29 +57,53 @@ type PipelineState struct {
 	UpdatedAt    string `json:"updated_at"`
 }
 
+// ShotStepRecord captures one step's pass/fail, timing, highlighted selector,
+// screenshot file, and RFC3339 ms+offset structured log lines.
+type ShotStepRecord struct {
+	StepIndex      int             `json:"step_index"`
+	Name           string          `json:"name"`
+	Label          string          `json:"label,omitempty"`
+	PagePath       string          `json:"page_path"`
+	Selector       string          `json:"selector,omitempty"`
+	Action         string          `json:"action,omitempty"`
+	Status         string          `json:"status"`
+	Elapsed        string          `json:"elapsed"`
+	DurationMs     int64           `json:"duration_ms"`
+	Filename       string          `json:"filename,omitempty"`
+	SHA256         string          `json:"sha256,omitempty"`
+	Bytes          int             `json:"bytes,omitempty"`
+	MatchedRegions []MatchedRegion `json:"matched_regions,omitempty"`
+	MissedRegions  []string        `json:"missed_regions,omitempty"`
+	Annotated      bool            `json:"annotated"`
+	Logs           []string        `json:"logs,omitempty"`
+}
+
 // ShotRecord captures metadata for one overview or per-test screenshot.
 type ShotRecord struct {
-	ID              string          `json:"id"`
-	Kind            string          `json:"kind"`
-	TestName        string          `json:"test_name,omitempty"`
-	Title           string          `json:"title"`
-	Section         string          `json:"section,omitempty"`
-	Source          string          `json:"source,omitempty"`
-	Status          string          `json:"status,omitempty"`
-	Elapsed         string          `json:"elapsed,omitempty"`
-	TestID          string          `json:"test_id,omitempty"`
-	PagePath        string          `json:"page_path"`
-	Action          string          `json:"action,omitempty"`
-	Description     string          `json:"description,omitempty"`
-	Filename        string          `json:"filename"`
-	SHA256          string          `json:"sha256"`
-	Bytes           int             `json:"bytes"`
-	DeclaredRegions []RegionTarget  `json:"declared_regions,omitempty"`
-	MatchedRegions  []MatchedRegion `json:"matched_regions,omitempty"`
-	MissedRegions   []string        `json:"missed_regions,omitempty"`
-	Annotated       bool            `json:"annotated"`
-	FallbackReason  string          `json:"fallback_reason,omitempty"`
-	CapturedAt      string          `json:"captured_at"`
+	ID              string           `json:"id"`
+	Kind            string           `json:"kind"`
+	TestName        string           `json:"test_name,omitempty"`
+	Title           string           `json:"title"`
+	Section         string           `json:"section,omitempty"`
+	Source          string           `json:"source,omitempty"`
+	Status          string           `json:"status,omitempty"`
+	Elapsed         string           `json:"elapsed,omitempty"`
+	DurationMs      int64            `json:"duration_ms,omitempty"`
+	TestID          string           `json:"test_id,omitempty"`
+	PagePath        string           `json:"page_path"`
+	Action          string           `json:"action,omitempty"`
+	Description     string           `json:"description,omitempty"`
+	Filename        string           `json:"filename"`
+	SHA256          string           `json:"sha256"`
+	Bytes           int              `json:"bytes"`
+	DeclaredRegions []RegionTarget   `json:"declared_regions,omitempty"`
+	MatchedRegions  []MatchedRegion  `json:"matched_regions,omitempty"`
+	MissedRegions   []string         `json:"missed_regions,omitempty"`
+	Annotated       bool             `json:"annotated"`
+	FallbackReason  string           `json:"fallback_reason,omitempty"`
+	Logs            []string         `json:"logs,omitempty"`
+	Steps           []ShotStepRecord `json:"steps,omitempty"`
+	CapturedAt      string           `json:"captured_at"`
 }
 
 // CaptureManifest is written to manifest.json and drives index.html and publishing.
@@ -189,6 +213,100 @@ func newLoopID() string {
 		return time.Now().UTC().Format("20060102T150405Z")
 	}
 	return time.Now().UTC().Format("20060102-150405Z") + "-" + hex.EncodeToString(buf[:])
+}
+
+const rfc3339MsOffsetLayout = "2006-01-02T15:04:05.000-07:00"
+
+var legacyStructuredLogRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(?:Z|[+-]\d{2}:\d{2}))\s+\[(ERROR|WARN |PASS |INFO |FAIL )\]\s+([^\s|]+)\s+\|\s?(.*)$`)
+var rfc3339OffsetLogRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2})\s+(INFO|PASS|WARN|ERROR|FAIL)\s+(\S+:\d+)\s+(.*)$`)
+
+// FormatStepLogLine formats a log line as:
+// <RFC3339 ms+offset> <LEVEL> <file:line> <message>
+func FormatStepLogLine(ts time.Time, level, source, message string) string {
+	lvl := strings.ToUpper(strings.TrimSpace(level))
+	if lvl == "" {
+		lvl = "INFO"
+	}
+	src := strings.TrimSpace(source)
+	if src == "" || !strings.Contains(src, ":") {
+		src = "capture.go:0"
+	}
+	msg := strings.TrimSpace(strings.ReplaceAll(message, "\r\n", " "))
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	return fmt.Sprintf("%s %s %s %s", ts.Format(rfc3339MsOffsetLayout), lvl, src, msg)
+}
+
+// NormalizeLogLineToRFC3339Offset converts legacy or plain test log lines into
+// <RFC3339 ms+offset> <LEVEL> <file:line> <message>.
+func NormalizeLogLineToRFC3339Offset(line, fallbackSource string, fallbackTime time.Time) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return ""
+	}
+	if rfc3339OffsetLogRe.MatchString(trimmed) {
+		return trimmed
+	}
+	if m := legacyStructuredLogRe.FindStringSubmatch(trimmed); len(m) == 5 {
+		ts := fallbackTime
+		if parsed, err := time.Parse(time.RFC3339Nano, m[1]); err == nil {
+			ts = parsed
+		}
+		return FormatStepLogLine(ts, strings.TrimSpace(m[2]), m[3], m[4])
+	}
+	lvl := "INFO"
+	if strings.Contains(trimmed, "--- FAIL:") || strings.Contains(trimmed, "Error:") || strings.Contains(trimmed, "FAIL") {
+		lvl = "ERROR"
+	} else if strings.Contains(trimmed, "--- PASS:") || trimmed == "PASS" {
+		lvl = "PASS"
+	} else if strings.Contains(trimmed, "--- SKIP:") {
+		lvl = "WARN"
+	}
+	return FormatStepLogLine(fallbackTime, lvl, fallbackSource, trimmed)
+}
+
+func captureCaller(skip int) string {
+	if _, file, line, ok := runtime.Caller(skip); ok {
+		return fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	}
+	return "capture.go:0"
+}
+
+func readNormalizedTestLogs(statePath string, entry TestEntry, maxLines int) []string {
+	if !isHexTestID(entry.TestID) || strings.TrimSpace(statePath) == "" {
+		return nil
+	}
+	logPath := filepath.Join(filepath.Dir(statePath), entry.TestID+".log")
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		return nil
+	}
+	fallbackSrc := entry.Source
+	if fallbackSrc == "" {
+		fallbackSrc = "cli_test.go:0"
+	}
+	fallbackTS := time.Now()
+	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(entry.Timestamp)); err == nil {
+		fallbackTS = t
+	}
+	var out []string
+	for _, ln := range strings.Split(string(raw), "\n") {
+		norm := NormalizeLogLineToRFC3339Offset(ln, fallbackSrc, fallbackTS)
+		if norm != "" {
+			out = append(out, norm)
+			if maxLines > 0 && len(out) >= maxLines {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func parseElapsedMs(elapsed string, fallback time.Duration) int64 {
+	var sec float64
+	if _, err := fmt.Sscanf(strings.TrimSpace(elapsed), "%f", &sec); err == nil && sec > 0 {
+		return int64(sec * 1000)
+	}
+	return fallback.Milliseconds()
 }
 
 func gitMetadata(root string) (branch, commit string) {
@@ -474,6 +592,10 @@ func CaptureAll(ctx context.Context, opts CaptureOptions, stdout io.Writer) (*Ca
 	for _, item := range planned {
 		entry := item.entry
 		spec := item.spec
+		stepStart := time.Now()
+		var stepLogs []string
+		stepLogs = append(stepLogs, readNormalizedTestLogs(opts.StatePath, entry, 30)...)
+		stepLogs = append(stepLogs, FormatStepLogLine(time.Now(), "INFO", captureCaller(1), fmt.Sprintf("navigate %s (test=%s)", spec.PagePath, entry.Name)))
 
 		if err := navigateAndPrepare(spec.PagePath, spec.WaitSelector, spec.Action); err != nil {
 			return nil, fmt.Errorf("test %s (%s): %w", entry.Name, spec.PagePath, err)
@@ -487,6 +609,12 @@ func CaptureAll(ctx context.Context, opts CaptureOptions, stdout io.Writer) (*Ca
 		overlayRes, err := chromedp.Run(browserCtx, chromedp.Evaluate[OverlayResult](overlayJS))
 		if err != nil {
 			return nil, fmt.Errorf("inject overlay for test %s: %w", entry.Name, err)
+		}
+		for _, mr := range overlayRes.Matched {
+			stepLogs = append(stepLogs, FormatStepLogLine(time.Now(), "INFO", captureCaller(1), fmt.Sprintf("highlight %q (%s) at x=%.0f y=%.0f w=%.0f h=%.0f", mr.Selector, mr.Label, mr.X, mr.Y, mr.Width, mr.Height)))
+		}
+		for _, missed := range overlayRes.Missed {
+			stepLogs = append(stepLogs, FormatStepLogLine(time.Now(), "WARN", captureCaller(1), fmt.Sprintf("selector %q not visible in viewport", missed)))
 		}
 		if _, err := chromedp.Run(browserCtx, chromedp.Sleep(60*time.Millisecond)); err != nil {
 			return nil, fmt.Errorf("sleep for test %s: %w", entry.Name, err)
@@ -502,11 +630,55 @@ func CaptureAll(ctx context.Context, opts CaptureOptions, stdout io.Writer) (*Ca
 			return nil, err
 		}
 
+		stepDur := time.Since(stepStart)
+		durMs := parseElapsedMs(entry.Elapsed, stepDur)
+		elapsedStr := strings.TrimSpace(entry.Elapsed)
+		if elapsedStr == "" || elapsedStr == "0" {
+			elapsedStr = fmt.Sprintf("%.3f", stepDur.Seconds())
+		}
+		stLower := strings.ToLower(strings.TrimSpace(entry.Status))
+		resultLvl := "INFO"
+		if stLower == "pass" {
+			resultLvl = "PASS"
+		} else if stLower == "fail" {
+			resultLvl = "ERROR"
+		}
+		stepLogs = append(stepLogs, FormatStepLogLine(time.Now(), resultLvl, captureCaller(1), fmt.Sprintf("captured %s (%d bytes, status=%s, %dms)", filename, len(pngBytes), entry.Status, durMs)))
+
 		fallbackReason := ""
 		if len(spec.Regions) == 0 {
 			fallbackReason = "no UI region declared for test"
 		} else if !overlayRes.OverlayDrawn {
 			fallbackReason = "declared selector(s) not visible in current DOM; skipped overlay"
+		}
+
+		primarySelector := ""
+		primaryLabel := entry.Title
+		if len(overlayRes.Matched) > 0 {
+			primarySelector = overlayRes.Matched[0].Selector
+			primaryLabel = overlayRes.Matched[0].Label
+		} else if len(spec.Regions) > 0 {
+			primarySelector = spec.Regions[0].Selector
+			primaryLabel = spec.Regions[0].Label
+		}
+
+		stepRec := ShotStepRecord{
+			StepIndex:      0,
+			Name:           entry.Name,
+			Label:          primaryLabel,
+			PagePath:       spec.PagePath,
+			Selector:       primarySelector,
+			Action:         spec.Action,
+			Status:         entry.Status,
+			Elapsed:        elapsedStr,
+			DurationMs:     durMs,
+			Filename:       filename,
+			SHA256:         digest,
+			Bytes:          len(pngBytes),
+			MatchedRegions: overlayRes.Matched,
+			MissedRegions:  overlayRes.Missed,
+			Annotated:      overlayRes.OverlayDrawn,
+			Logs:           stepLogs,
 		}
 
 		rec := ShotRecord{
@@ -517,7 +689,8 @@ func CaptureAll(ctx context.Context, opts CaptureOptions, stdout io.Writer) (*Ca
 			Section:         entry.Section,
 			Source:          entry.Source,
 			Status:          entry.Status,
-			Elapsed:         entry.Elapsed,
+			Elapsed:         elapsedStr,
+			DurationMs:      durMs,
 			TestID:          entry.TestID,
 			PagePath:        spec.PagePath,
 			Action:          spec.Action,
@@ -530,7 +703,9 @@ func CaptureAll(ctx context.Context, opts CaptureOptions, stdout io.Writer) (*Ca
 			MissedRegions:   overlayRes.Missed,
 			Annotated:       overlayRes.OverlayDrawn,
 			FallbackReason:  fallbackReason,
-			CapturedAt:      time.Now().UTC().Format(time.RFC3339),
+			Logs:            stepLogs,
+			Steps:           []ShotStepRecord{stepRec},
+			CapturedAt:      time.Now().Format(rfc3339MsOffsetLayout),
 		}
 		capturedTests[item.index] = rec
 

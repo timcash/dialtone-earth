@@ -153,12 +153,69 @@ export function groupTestsBySection(rows) {
 }
 
 const STRUCTURED_LOG_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(ERROR|WARN |PASS |INFO )\]\s+([^\s|]+)\s+\|\s?(.*)$/;
+const RFC3339_OFFSET_LOG_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2})\s+(ERROR|FAIL|WARN|PASS|INFO)\s+(\S+:\d+)\s+(.*)$/;
+
+/**
+ * Formats an ISO timestamp string or epoch ms into RFC3339 with milliseconds and numeric offset.
+ * @param {string|number|undefined} value
+ * @returns {string}
+ */
+export function formatRfc3339MsOffset(value) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$/.test(trimmed)) {
+      return trimmed;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toISOString().replace(/Z$/, "+00:00");
+    }
+  } else if (typeof value === "number" && Number.isFinite(value)) {
+    return new Date(value).toISOString().replace(/Z$/, "+00:00");
+  }
+  return new Date(0).toISOString().replace(/Z$/, "+00:00");
+}
+
+/**
+ * Normalizes a structured or plain test log line to `<RFC3339 ms+offset> <LEVEL> <file:line> <message>`.
+ * @param {string} line
+ * @param {string} [fallbackSource]
+ * @param {string|number} [fallbackTime]
+ * @returns {string}
+ */
+export function normalizeStepLogLine(line, fallbackSource = "capture.go:0", fallbackTime = Date.now()) {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed) return "";
+  if (RFC3339_OFFSET_LOG_RE.test(trimmed)) return trimmed;
+  const legacy = STRUCTURED_LOG_RE.exec(trimmed);
+  if (legacy) {
+    const ts = formatRfc3339MsOffset(legacy[1]);
+    const lvl = legacy[2].trim();
+    const src = legacy[3].includes(":") ? legacy[3] : `${legacy[3]}:0`;
+    return `${ts} ${lvl} ${src} ${legacy[4]}`;
+  }
+  const parsed = parseStructuredLogLine(trimmed);
+  const src = parsed.source && parsed.source.includes(":") ? parsed.source : fallbackSource;
+  return `${formatRfc3339MsOffset(fallbackTime)} ${parsed.level} ${src} ${parsed.message}`;
+}
 
 /**
  * @param {string} line
  * @returns {{structured: boolean, timestamp: string, level: "ERROR"|"WARN"|"PASS"|"INFO", source: string, message: string}}
  */
 export function parseStructuredLogLine(line) {
+  const rfc = RFC3339_OFFSET_LOG_RE.exec(line);
+  if (rfc) {
+    const rawLevel = rfc[2].trim();
+    const level = /** @type {"ERROR"|"WARN"|"PASS"|"INFO"} */ (rawLevel === "FAIL" ? "ERROR" : rawLevel);
+    return {
+      structured: true,
+      timestamp: rfc[1],
+      level,
+      source: rfc[3],
+      message: rfc[4],
+    };
+  }
   const match = STRUCTURED_LOG_RE.exec(line);
   if (!match) {
     const isErr = /--- FAIL:|AssertionError|Error:|panic:|✖/.test(line);
