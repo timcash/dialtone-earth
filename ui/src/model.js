@@ -88,7 +88,7 @@ export const SECTION_META = [
   },
   {
     title: "Diagnostic Loop & Coverage",
-    description: "Diagnostic DAG ordering, version checks, pending-migration gating, GB-34 agent spec, GB-35 channel scope fixtures, try_rpc retry, and Mac app verification",
+    description: "Diagnostic DAG ordering, version checks, pending-migration gating, GB-35 channel scope fixtures, and Mac app verification",
   },
   {
     title: "CLI & Test Runner Contracts",
@@ -187,9 +187,7 @@ export const DIAG_CATEGORY_ORDER = [
   "versions",
   "migration",
   "plugins",
-  "gb34",
   "gb35",
-  "rpc",
   "macapp",
   "dialtone",
 ];
@@ -199,10 +197,8 @@ export const DIAG_CATEGORY_TITLES = {
   metal: "Metal Mesh Connectivity",
   versions: "Fleet Plugin & Agent Versions",
   migration: "Migration Readiness (Pending Does Not Fail)",
-  plugins: "Installed Plugins & Task Consistency",
-  gb34: "GB-34 Agent Spec, Logs & Permissions",
+  plugins: "Installed Plugins",
   gb35: "GB-35 Channel Scope & Manifests",
-  rpc: "RPC & DB Lock Retry",
   macapp: "Mac App Verification",
   dialtone: "Dialtone Daemon & CLI",
 };

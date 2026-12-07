@@ -300,15 +300,12 @@ test("bootstrap publishes signed peers, redeems single-use invite while rosie ME
   assert.equal(target.revoked, true);
 });
 
-test("GET /enroll displays Install first linking to TestFlight and explains tapping Join again after install", async () => {
-  const resp = await handleGatewayRequest(
-    new Request("https://dialtone.earth/enroll"),
-    {},
-  );
-  assert.equal(resp.status, 200);
-  const html = await resp.text();
-  assert.match(html, /Install first/i);
-  assert.match(html, /id=["']testflight-link["']/);
-  assert.match(html, /https:\/\/testflight\.apple\.com\//);
-  assert.match(html, /tap.*Join.*again|Open in Tasks/i);
+test("deprecated task enrollment routes (/enroll, /enroll.js, AASA) are not served by the Worker", async () => {
+  for (const path of ["/enroll", "/enroll.js", "/.well-known/apple-app-site-association"]) {
+    const resp = await handleGatewayRequest(
+      new Request(`https://dialtone.earth${path}`),
+      {},
+    );
+    assert.equal(resp.status, 404, `expected 404 for removed route ${path}, got ${resp.status}`);
+  }
 });

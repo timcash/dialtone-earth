@@ -30,8 +30,6 @@ export interface DiagCheckResult {
   stdout?: string;
   stderr?: string;
   redacted_count?: number;
-  task_id?: string;
-  task_action?: string;
 }
 
 export interface DiagSummary {
@@ -280,9 +278,7 @@ const DIAG_CATEGORY_ORDER = [
   "versions",
   "migration",
   "plugins",
-  "gb34",
   "gb35",
-  "rpc",
   "macapp",
   "dialtone",
 ];
@@ -293,10 +289,8 @@ const DIAG_CATEGORY_TITLES: Record<string, string> = {
   metal: "Metal Mesh Connectivity",
   versions: "Fleet Plugin & Agent Versions",
   migration: "Migration Readiness (Pending Does Not Fail)",
-  plugins: "Installed Plugins & Task Consistency",
-  gb34: "GB-34 Agent Spec, Logs & Permissions",
+  plugins: "Installed Plugins",
   gb35: "GB-35 Channel Scope & Manifests",
-  rpc: "RPC & DB Lock Retry",
   macapp: "Mac App Verification",
   dialtone: "Dialtone Daemon & CLI",
 };
@@ -418,9 +412,6 @@ function renderDiagnosticsHtml(
           .map((c) => {
             const depsText = (c.depends_on || []).join(", ") || "none";
             const detailText = c.error || c.skip_reason || c.summary || "";
-            const taskCell = c.task_id
-              ? `<code>${escapeHtml(c.task_id)}</code> (${escapeHtml(c.task_action || "")})`
-              : `<span class="muted">none</span>`;
             const logLink = SAFE_TEST_ID_RE.test(c.test_id || "")
               ? `<a class="link" href="/logs/?test-id=${encodeURIComponent(c.test_id)}">log</a>`
               : `<span class="muted">n/a</span>`;
@@ -430,7 +421,6 @@ function renderDiagnosticsHtml(
               <td class="muted">${escapeHtml(depsText)}</td>
               <td>${c.duration_ms}ms</td>
               <td>${escapeHtml(detailText)}</td>
-              <td>${taskCell}</td>
               <td>${logLink}</td>
             </tr>`;
           })
@@ -444,7 +434,7 @@ function renderDiagnosticsHtml(
           <div class="tbl-wrap">
             <table>
               <thead>
-                <tr><th>STATUS</th><th>CHECK ID</th><th>DEPENDS ON</th><th>TIME</th><th>RESULT</th><th>TASK</th><th>LOG</th></tr>
+                <tr><th>STATUS</th><th>CHECK ID</th><th>DEPENDS ON</th><th>TIME</th><th>RESULT</th><th>LOG</th></tr>
               </thead>
               <tbody>${rows}</tbody>
             </table>

@@ -37,8 +37,6 @@ Flags for "diag run" and "diag watch":
   --cloud-only            Cloudflare + Google VMs only (passes with any >= 1 online GCP VM)
   --data-dir <path>       Directory for local logs/diag output (default: repo root or ~/.dialtone-earth)
   --dialtone-bin <path>   Path to dialtone CLI binary (default: ~/.dialtone/bin/dialtone)
-  --task-bin <path>       Path to dialtone-task binary (default: ~/.dialtone/plugins/task/dialtone-task)
-  --no-tasks              Disable creating/updating/closing dialtone-task diagnostic tasks
   --run-dialtone-tests    Also run local dialtone repo unit tests if present (default: false)
   --screenshots           Capture annotated UI screenshots after the loop and link them
   --json                  Emit full diagnostic report JSON to stdout
@@ -56,8 +54,6 @@ type diagCLIFlags struct {
 	cloudOnly        bool
 	dataDir          string
 	dialtoneBin      string
-	taskBin          string
-	noTasks          bool
 	runDialtoneTests bool
 	screenshots      bool
 	jsonOut          bool
@@ -93,8 +89,6 @@ func parseDiagFlags(name string, args []string, stdout, stderr io.Writer) (diagC
 	fs.BoolVar(&cfg.cloudOnly, "cloud-only", strings.TrimSpace(os.Getenv("DIALTONE_CLOUD_ONLY")) == "1", "Cloudflare + Google VMs only (passes with any >= 1 online GCP VM)")
 	fs.StringVar(&cfg.dataDir, "data-dir", "", "Directory for local logs/diag output (default: repo root or ~/.dialtone-earth)")
 	fs.StringVar(&cfg.dialtoneBin, "dialtone-bin", "", "Path to dialtone CLI binary")
-	fs.StringVar(&cfg.taskBin, "task-bin", "", "Path to dialtone-task binary")
-	fs.BoolVar(&cfg.noTasks, "no-tasks", false, "Disable dialtone-task diagnostic task sync")
 	fs.BoolVar(&cfg.runDialtoneTests, "run-dialtone-tests", false, "Run local dialtone repo unit tests if present")
 	fs.BoolVar(&cfg.screenshots, "screenshots", false, "Capture annotated screenshots and link them to the loop")
 	fs.BoolVar(&cfg.jsonOut, "json", false, "Emit full JSON report to stdout")
@@ -254,7 +248,6 @@ func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io
 
 	specs := BuildDiagnosticDAG(DiagChecksConfig{
 		DialtoneBin:      cfg.dialtoneBin,
-		TaskBin:          cfg.taskBin,
 		Nodes:            nodes,
 		CloudOnly:        cloudOnly,
 		RunDialtoneTests: cfg.runDialtoneTests,
@@ -271,15 +264,6 @@ func executeOneDiagLoop(ctx context.Context, cfg diagCLIFlags, stdout, stderr io
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	if !cfg.noTasks {
-		store := &CLIDiagTaskStore{BinPath: cfg.taskBin}
-		if fileExists(store.bin()) {
-			if taskErr := SyncDiagTasks(ctx, store, report); taskErr != nil {
-				fmt.Fprintf(stderr, "diag: diagnostic task sync warning: %v\n", taskErr)
-			}
-		}
 	}
 
 	if err := PersistDiagReportLocally(root, report, defaultDiagHistoryMax); err != nil {
@@ -363,12 +347,8 @@ func printDiagSummary(w io.Writer, report *DiagLoopReport, publishURL string) {
 		case DiagStatusInfo:
 			tag = "INFO"
 		}
-		extra := ""
-		if c.TaskID != "" {
-			extra = fmt.Sprintf(" [task:%s %s]", c.TaskID, c.TaskAction)
-		}
-		fmt.Fprintf(w, "  [%s] %-34s %4dms  test-id=%s  %s%s\n",
-			tag, c.CheckID, c.DurationMs, c.TestID, c.Summary, extra)
+		fmt.Fprintf(w, "  [%s] %-34s %4dms  test-id=%s  %s\n",
+			tag, c.CheckID, c.DurationMs, c.TestID, c.Summary)
 	}
 	fmt.Fprintf(w, "local json: %s\n", filepath.ToSlash(filepath.Join("logs", "diag", "latest.json")))
 	fmt.Fprintf(w, "ui url:     %s/diagnostics\n", strings.TrimRight(publishURL, "/"))

@@ -6,7 +6,6 @@ import {
   type MagicLinkEnv,
 } from "./auth.ts";
 import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
-import { handleEnrollRoute } from "./enroll.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
 import { handlePlatformRoute } from "./platform.ts";
@@ -135,11 +134,6 @@ export async function handleGatewayRequest(
     if (stagingResp) {
       return stagingResp;
     }
-  }
-
-  const enrollResponse = handleEnrollRoute(request, SECURITY_HEADERS);
-  if (enrollResponse) {
-    return enrollResponse;
   }
 
   const bootstrapResponse = await handleBootstrapRoute(

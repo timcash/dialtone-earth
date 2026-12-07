@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +69,7 @@ func TestDiagDAGOrderingAndDependencySkip(t *testing.T) {
 		{
 			ID:        "plugin.consistency",
 			Category:  "plugins",
-			Title:     "Task hash consistency",
+			Title:     "Plugin health summary",
 			DependsOn: []string{"mesh.root"},
 			After:     []string{"node.online", "node.offline", "child.of.fail"},
 			Run: func(ctx context.Context, deps map[string]DiagCheckResult) DiagCheckOutcome {
@@ -256,133 +255,6 @@ func TestDiagRedactionAndTruncation(t *testing.T) {
 	}
 }
 
-type fakeDiagTaskStore struct {
-	tasks     []DiagTask
-	nextID    int
-	addCalls  int
-	updCalls  int
-	doneCalls int
-}
-
-func (f *fakeDiagTaskStore) List(ctx context.Context) ([]DiagTask, error) {
-	out := make([]DiagTask, len(f.tasks))
-	copy(out, f.tasks)
-	return out, nil
-}
-
-func (f *fakeDiagTaskStore) Add(ctx context.Context, title string, tags []string, note string) (DiagTask, error) {
-	f.nextID++
-	f.addCalls++
-	t := DiagTask{
-		ID:     "t-fake-" + string(rune('0'+f.nextID)),
-		Title:  title,
-		Status: "active",
-		Tags:   append([]string(nil), tags...),
-		Note:   note,
-	}
-	f.tasks = append(f.tasks, t)
-	return t, nil
-}
-
-func (f *fakeDiagTaskStore) Update(ctx context.Context, id string, note string) error {
-	f.updCalls++
-	for i := range f.tasks {
-		if f.tasks[i].ID == id {
-			f.tasks[i].Note = note
-			return nil
-		}
-	}
-	return nil
-}
-
-func (f *fakeDiagTaskStore) Done(ctx context.Context, id string, note string) error {
-	f.doneCalls++
-	for i := range f.tasks {
-		if f.tasks[i].ID == id {
-			f.tasks[i].Status = "done"
-			f.tasks[i].Note = note
-			return nil
-		}
-	}
-	return nil
-}
-
-func TestDiagTaskSyncDedupeUpdateSkipAndClose(t *testing.T) {
-	store := &fakeDiagTaskStore{}
-
-	// Loop 1: mesh.node.grok-bot-metal fails, plugin.task.node.grok-bot-metal is skipped, http.dialtone.home passes.
-	rep1 := &DiagLoopReport{
-		LoopID: "loop-1",
-		Checks: []DiagCheckResult{
-			{CheckID: "http.dialtone.home", TestID: strings.Repeat("a", 32), Status: DiagStatusPass},
-			{CheckID: "mesh.node.grok-bot-metal", TestID: strings.Repeat("b", 32), Status: DiagStatusFail, Error: "peer offline Bearer secret_tok_123456"},
-			{CheckID: "plugin.task.node.grok-bot-metal", TestID: strings.Repeat("c", 32), Status: DiagStatusSkipped, SkipReason: "parent failed"},
-		},
-	}
-	if err := SyncDiagTasks(context.Background(), store, rep1); err != nil {
-		t.Fatal(err)
-	}
-	if store.addCalls != 1 || len(store.tasks) != 1 {
-		t.Fatalf("expected 1 task created, got addCalls=%d tasks=%+v", store.addCalls, store.tasks)
-	}
-	task := store.tasks[0]
-	if task.Title != "diag: mesh.node.grok-bot-metal failing" {
-		t.Fatalf("unexpected task title: %q", task.Title)
-	}
-	if len(task.Tags) != 1 || task.Tags[0] != "diagnostic" {
-		t.Fatalf("unexpected task tags: %v", task.Tags)
-	}
-	if strings.Contains(task.Note, "secret_tok_123456") {
-		t.Fatalf("task note leaked secret: %q", task.Note)
-	}
-	if !strings.Contains(task.Note, strings.Repeat("b", 32)) {
-		t.Fatalf("task note missing test-id: %q", task.Note)
-	}
-	if rep1.Checks[1].TaskAction != "created" || rep1.Checks[1].TaskID != task.ID {
-		t.Fatalf("unexpected check task metadata: %+v", rep1.Checks[1])
-	}
-	if rep1.Checks[2].TaskID != "" {
-		t.Fatalf("skipped check must not create a task: %+v", rep1.Checks[2])
-	}
-
-	// Loop 2: same check fails again -> must UPDATE existing task, NOT create duplicate.
-	rep2 := &DiagLoopReport{
-		LoopID: "loop-2",
-		Checks: []DiagCheckResult{
-			{CheckID: "mesh.node.grok-bot-metal", TestID: strings.Repeat("d", 32), Status: DiagStatusFail, Error: "still offline"},
-		},
-	}
-	if err := SyncDiagTasks(context.Background(), store, rep2); err != nil {
-		t.Fatal(err)
-	}
-	if store.addCalls != 1 || store.updCalls != 1 || len(store.tasks) != 1 {
-		t.Fatalf("expected deduped update: add=%d upd=%d tasks=%+v", store.addCalls, store.updCalls, store.tasks)
-	}
-	if !strings.Contains(store.tasks[0].Note, strings.Repeat("d", 32)) {
-		t.Fatalf("updated note missing new test-id: %q", store.tasks[0].Note)
-	}
-	if rep2.Checks[0].TaskAction != "updated" {
-		t.Fatalf("expected task action updated, got %q", rep2.Checks[0].TaskAction)
-	}
-
-	// Loop 3: check recovers -> mark task DONE.
-	rep3 := &DiagLoopReport{
-		LoopID: "loop-3",
-		Checks: []DiagCheckResult{
-			{CheckID: "mesh.node.grok-bot-metal", TestID: strings.Repeat("e", 32), Status: DiagStatusPass},
-		},
-	}
-	if err := SyncDiagTasks(context.Background(), store, rep3); err != nil {
-		t.Fatal(err)
-	}
-	if store.doneCalls != 1 || store.tasks[0].Status != "done" {
-		t.Fatalf("expected task closed on recovery: done=%d task=%+v", store.doneCalls, store.tasks[0])
-	}
-	if rep3.Checks[0].TaskAction != "closed" {
-		t.Fatalf("expected task action closed, got %q", rep3.Checks[0].TaskAction)
-	}
-}
-
 func TestDiagLocalhostPublishGuard(t *testing.T) {
 	allowedLocal := []string{
 		"http://127.0.0.1:5174",
@@ -518,43 +390,38 @@ func TestDiagCLIHelpAndNoEmDash(t *testing.T) {
 			t.Errorf("diag help missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "\u2014") {
-		t.Fatal("diag help must not contain em-dashes")
+	if strings.Contains(out, "--task-bin") || strings.Contains(out, "--no-tasks") {
+		t.Fatalf("diag help must not advertise deprecated task flags:\n%s", out)
+	}
+	if strings.Contains(out, "\u2014") || strings.Contains(out, "\u2013") {
+		t.Fatal("diag help must not contain em-dashes or en-dashes")
 	}
 }
 
-func writeFakeDiagScript(t *testing.T, dir, baseName, stdoutPayload string) string {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		p := filepath.Join(dir, baseName+".cmd")
-		body := "@echo off\r\necho " + stdoutPayload + "\r\n"
-		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
-			t.Fatal(err)
+func TestDiagDAGExcludesDeprecatedTaskChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  DiagChecksConfig
+	}{
+		{name: "default", cfg: DiagChecksConfig{}},
+		{name: "cloud-only", cfg: DiagChecksConfig{CloudOnly: true}},
+	} {
+		specs := BuildDiagnosticDAG(tc.cfg)
+		for _, s := range specs {
+			for _, badPrefix := range []string{
+				"plugin.task.",
+				"plugin.dispatch.",
+				"version.task.",
+				"migration.task.",
+				"gb34.",
+				"gb35.task.",
+				"rpc.try_rpc.",
+			} {
+				if strings.HasPrefix(s.ID, badPrefix) {
+					t.Errorf("%s DAG must not include deprecated task check %q", tc.name, s.ID)
+				}
+			}
 		}
-		return p
-	}
-	p := filepath.Join(dir, baseName+".sh")
-	body := "#!/bin/sh\necho '" + stdoutPayload + "'\n"
-	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-func TestDiagStaleTasksCheck(t *testing.T) {
-	dir := t.TempDir()
-	fakePass := writeFakeDiagScript(t, dir, "task-pass", `{"node":"rosie","serve_running":true,"task_count":4,"stale_count":0,"state_hash":"abc123"}`)
-	specPass := buildStaleTasksCheckSpec(fakePass)
-	resPass := specPass.Run(context.Background(), nil)
-	if resPass.Status != DiagStatusPass {
-		t.Fatalf("expected pass for 0 stale tasks, got %+v", resPass)
-	}
-
-	fakeFail := writeFakeDiagScript(t, dir, "task-fail", `{"node":"rosie","serve_running":true,"task_count":4,"stale_count":2,"state_hash":"abc123"}`)
-	specFail := buildStaleTasksCheckSpec(fakeFail)
-	resFail := specFail.Run(context.Background(), nil)
-	if resFail.Status != DiagStatusFail || !strings.Contains(resFail.Error, "2 stale active task") {
-		t.Fatalf("expected fail for 2 stale tasks, got %+v", resFail)
 	}
 }
 

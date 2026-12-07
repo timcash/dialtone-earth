@@ -59,8 +59,6 @@ type DiagCheckResult struct {
 	Stdout        string         `json:"stdout,omitempty"`
 	Stderr        string         `json:"stderr,omitempty"`
 	RedactedCount int            `json:"redacted_count,omitempty"`
-	TaskID        string         `json:"task_id,omitempty"`
-	TaskAction    string         `json:"task_action,omitempty"`
 }
 
 // DiagSummary aggregates pass/fail/skipped/pending/info counts for a loop.

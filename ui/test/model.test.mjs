@@ -136,15 +136,15 @@ test("diagStatusMeta and groupDiagChecksByCategory render pending-migration dist
 
   const checks = [
     { check_id: "gb35.api.channels", category: "gb35", status: "skipped" },
-    { check_id: "version.task.node.rosie", category: "versions", status: "pass" },
+    { check_id: "version.agent.node.rosie", category: "versions", status: "pass" },
     { check_id: "migration.dialtone.v060", category: "migration", status: "pending" },
-    { check_id: "gb34.logs.chunk", category: "gb34", status: "pass" },
+    { check_id: "plugin.agent.node.rosie", category: "plugins", status: "pass" },
     { check_id: "macapp.version.rosie", category: "macapp", status: "info" },
   ];
   const groups = groupDiagChecksByCategory(checks);
   assert.deepEqual(
     groups.map((g) => g.category),
-    ["versions", "migration", "gb34", "gb35", "macapp"],
+    ["versions", "migration", "plugins", "gb35", "macapp"],
   );
   assert.equal(groups[1].counts.pending, 1);
   assert.equal(groups[1].counts.failed, 0);

@@ -161,7 +161,6 @@ test("test.dialtone.earth /diagnostics is owner-only, persists runs/logs in R2+K
           duration_ms: 1500,
           summary: "peer offline",
           error: "timeout",
-          task_id: "t-fake-1",
         },
       ],
     },
@@ -207,6 +206,7 @@ test("test.dialtone.earth /diagnostics is owner-only, persists runs/logs in R2+K
   assert.match(html, /\/screenshots\//);
   assert.match(html, /\/diagnostics\/runs\/20261126-220000Z-aaaa11/);
   assert.equal(html.includes("\u2014"), false, "HTML must not contain em-dashes");
+  assert.equal(html.includes("<th>TASK</th>"), false, "HTML must not render deprecated TASK column");
 
   // 4. Per-loop page & JSON APIs & /api/test-runs/<test-id> integration.
   const runPage = await handleGatewayRequest(
@@ -412,10 +412,10 @@ test("diagnostics page groups checks by category and displays pending-migration 
       screenshots_url: "/screenshots/",
       checks: [
         {
-          check_id: "version.task.node.rosie",
+          check_id: "version.agent.node.rosie",
           test_id: tid1,
           category: "versions",
-          title: "dialtone-task version on rosie",
+          title: "dialtone-agent version on rosie",
           depends_on: [],
           status: "pass",
           duration_ms: 45,
@@ -472,4 +472,5 @@ test("diagnostics page groups checks by category and displays pending-migration 
   assert.match(html, /data-category-group="migration"/, "migration category group must be present");
   assert.match(html, /data-category-group="gb35"/, "gb35 category group must be present");
   assert.equal(html.includes("\u2014"), false, "HTML must not contain em-dashes");
+  assert.equal(html.includes("<th>TASK</th>"), false, "HTML must not render deprecated TASK column");
 });

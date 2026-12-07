@@ -9,7 +9,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,7 +17,7 @@ import (
 	"testing"
 )
 
-func TestDiagPendingAndInfoStatusAggregationAndTaskSync(t *testing.T) {
+func TestDiagPendingAndInfoStatusAggregation(t *testing.T) {
 	var ranChild bool
 	specs := []DiagCheckSpec{
 		{
@@ -88,15 +87,6 @@ func TestDiagPendingAndInfoStatusAggregationAndTaskSync(t *testing.T) {
 	if !strings.Contains(byID["gb35.api.channels"].SkipReason, "awaits migration") {
 		t.Fatalf("gb35.api.channels skip_reason = %q, want 'awaits migration'", byID["gb35.api.channels"].SkipReason)
 	}
-
-	// SyncDiagTasks must NOT create or close tasks for pending or info statuses.
-	store := &fakeDiagTaskStore{}
-	if err := SyncDiagTasks(context.Background(), store, report); err != nil {
-		t.Fatalf("SyncDiagTasks failed: %v", err)
-	}
-	if store.addCalls != 0 || store.updCalls != 0 || store.doneCalls != 0 {
-		t.Fatalf("expected 0 task mutations for pass/pending/info/skip, got add=%d upd=%d done=%d", store.addCalls, store.updCalls, store.doneCalls)
-	}
 }
 
 func TestDiagSemverParsingAndComparison(t *testing.T) {
@@ -107,7 +97,7 @@ func TestDiagSemverParsingAndComparison(t *testing.T) {
 		wantGE  bool
 		wantOK  bool
 	}{
-		{"dialtone-task 0.4.0\n", "0.4.0", "0.4.0", true, true},
+		{"dialtone 0.4.0\n", "0.4.0", "0.4.0", true, true},
 		{"dialtone-agent 0.4.0", "0.5.0", "0.4.0", false, true},
 		{"v0.5.6", "0.6.0", "0.5.6", false, true},
 		{"0.6.0-rc1", "0.6.0", "0.6.0", true, true},
@@ -153,22 +143,11 @@ func TestDiagCoverageDAGWiringAndDefaultNodes(t *testing.T) {
 	}
 
 	requiredIDs := []string{
-		"version.task.node.rosie",
-		"version.task.node.legion",
-		"version.task.node.build-1",
-		"version.task.node.vm-us",
-		"version.task.node.vm-eu",
-		"version.task.node.vm-asia",
-		"version.task.node.steamdeck-2",
 		"version.agent.node.rosie",
 		"version.agent.node.legion",
 		"version.agent.node.build-1",
 		"migration.dialtone.v060",
-		"migration.task.v050",
 		"migration.agent.v050",
-		"gb34.spec.reject_missing_fields",
-		"gb34.logs.chunk",
-		"gb34.approve_deny",
 		"gb35.api.channels",
 		"gb35.api.manifest",
 		"gb35.manifest.signature",
@@ -176,8 +155,6 @@ func TestDiagCoverageDAGWiringAndDefaultNodes(t *testing.T) {
 		"gb35.blob.membership",
 		"gb35.blob.stream_3mb",
 		"gb35.logs.dialtone_log",
-		"gb35.task.channel_separation",
-		"rpc.try_rpc.db_open_retry",
 		"macapp.version.rosie",
 	}
 	for _, id := range requiredIDs {
@@ -200,11 +177,9 @@ func TestDiagCoverageDAGWiringAndDefaultNodes(t *testing.T) {
 		}
 		t.Errorf("check %q missing depends_on %q (has %v)", checkID, wantDep, spec.DependsOn)
 	}
-	assertHasDep("version.task.node.rosie", "mesh.node.rosie")
 	assertHasDep("version.agent.node.legion", "mesh.node.legion")
 	assertHasDep("macapp.version.rosie", "mesh.node.rosie")
 	assertHasDep("gb35.api.channels", "migration.dialtone.v060")
-	assertHasDep("gb35.task.channel_separation", "migration.task.v050")
 }
 
 func TestDiagMigrationGatingPendingAndPass(t *testing.T) {
@@ -219,7 +194,7 @@ func TestDiagMigrationGatingPendingAndPass(t *testing.T) {
 		t.Fatalf("old versions summary = %q, want 'pending migration'", oldOutcome.Summary)
 	}
 
-	mixedOutcome := evaluateMigrationCheck("dialtone-task", "0.5.0", map[string]string{
+	mixedOutcome := evaluateMigrationCheck("dialtone-agent", "0.5.0", map[string]string{
 		"rosie":  "0.5.0",
 		"legion": "0.4.0",
 	})
@@ -227,175 +202,12 @@ func TestDiagMigrationGatingPendingAndPass(t *testing.T) {
 		t.Fatalf("mixed versions status = %q, want pending", mixedOutcome.Status)
 	}
 
-	upgradedOutcome := evaluateMigrationCheck("dialtone-task", "0.5.0", map[string]string{
+	upgradedOutcome := evaluateMigrationCheck("dialtone-agent", "0.5.0", map[string]string{
 		"rosie":  "0.5.0",
 		"legion": "0.5.1",
 	})
 	if upgradedOutcome.Status != DiagStatusPass {
 		t.Fatalf("upgraded versions status = %q, want pass", upgradedOutcome.Status)
-	}
-}
-
-type fakeGB34TaskCLI struct {
-	calls        [][]string
-	deleted      []string
-	nextID       int
-	allowBadAdd  bool
-	failLogsRead bool
-	failApprove  bool
-	chunksByID   map[string][]string
-}
-
-func (f *fakeGB34TaskCLI) run(ctx context.Context, args ...string) (string, string, int, error) {
-	f.calls = append(f.calls, append([]string(nil), args...))
-	if len(args) == 0 {
-		return "", "no args", 1, errors.New("exit 1")
-	}
-	if f.chunksByID == nil {
-		f.chunksByID = map[string][]string{}
-	}
-	switch args[0] {
-	case "add":
-		hasAgent := false
-		hasPrompt := false
-		for _, a := range args {
-			if a == "agent" {
-				hasAgent = true
-			}
-			if a == "--prompt" || a == "--prompt-file" {
-				hasPrompt = true
-			}
-		}
-		if hasAgent && !hasPrompt && !f.allowBadAdd {
-			return "", "error: agent task missing required field(s): prompt, provider, model, effort", 1, errors.New("exit status 1")
-		}
-		f.nextID++
-		id := "t-dummy-" + string(rune('0'+f.nextID))
-		resp := map[string]any{"id": id, "status": "active", "tags": []string{"diagnostic"}}
-		raw, _ := json.Marshal(resp)
-		return string(raw), "", 0, nil
-	case "log":
-		id := args[1]
-		for i := 0; i < len(args)-1; i++ {
-			if args[i] == "--text" {
-				f.chunksByID[id] = append(f.chunksByID[id], args[i+1])
-			}
-		}
-		return `{"id":"` + id + `","log_chunks":[{"excerpt":"ok"}]}`, "", 0, nil
-	case "logs":
-		if f.failLogsRead {
-			return "", "simulated read error", 1, errors.New("exit status 1")
-		}
-		id := args[1]
-		text := strings.Join(f.chunksByID[id], "\n") + "\n"
-		resp := map[string]any{"task_id": id, "chunks": len(f.chunksByID[id]), "text": text}
-		raw, _ := json.Marshal(resp)
-		return string(raw), "", 0, nil
-	case "deny":
-		id := args[1]
-		perm := args[2]
-		resp := map[string]any{
-			"id":     id,
-			"status": "paused",
-			"permission_approvals": map[string]any{
-				perm: map[string]any{"perm": perm, "decision": "denied"},
-			},
-		}
-		raw, _ := json.Marshal(resp)
-		return string(raw), "", 0, nil
-	case "approve":
-		if f.failApprove {
-			return "", "simulated approve failure", 1, errors.New("exit status 1")
-		}
-		id := args[1]
-		perm := args[2]
-		resp := map[string]any{
-			"id":     id,
-			"status": "active",
-			"permission_approvals": map[string]any{
-				perm: map[string]any{"perm": perm, "decision": "approved"},
-			},
-		}
-		raw, _ := json.Marshal(resp)
-		return string(raw), "", 0, nil
-	case "delete", "done":
-		f.deleted = append(f.deleted, args[1])
-		return `{"id":"` + args[1] + `","deleted":true}`, "", 0, nil
-	default:
-		return "", "unknown subcommand", 1, errors.New("exit status 1")
-	}
-}
-
-func TestDiagGB34ChecksAndCleanupOnFailure(t *testing.T) {
-	// 1. gb34.spec.reject_missing_fields passes when rejected.
-	cliOK := &fakeGB34TaskCLI{}
-	out := runGB34RejectMissingFields(context.Background(), cliOK.run)
-	if out.Status != DiagStatusPass {
-		t.Fatalf("reject_missing_fields got %+v, want pass", out)
-	}
-	// Must pass --node diag-nowhere so even unexpected creation cannot dispatch.
-	if len(cliOK.calls) == 0 || !strings.Contains(strings.Join(cliOK.calls[0], " "), "--node diag-nowhere") {
-		t.Fatalf("reject_missing_fields must include --node diag-nowhere, calls=%v", cliOK.calls)
-	}
-
-	// 2. gb34.spec.reject_missing_fields fails AND deletes if unexpectedly accepted.
-	cliLeak := &fakeGB34TaskCLI{allowBadAdd: true}
-	outLeak := runGB34RejectMissingFields(context.Background(), cliLeak.run)
-	if outLeak.Status != DiagStatusFail {
-		t.Fatalf("expected fail when bad agent task was accepted, got %+v", outLeak)
-	}
-	if len(cliLeak.deleted) != 1 {
-		t.Fatalf("expected immediate cleanup delete of unexpectedly created task, deleted=%v", cliLeak.deleted)
-	}
-
-	// 3. gb34.logs.chunk happy path + cleanup + never tagged "agent".
-	cliLogs := &fakeGB34TaskCLI{}
-	outLogs := runGB34LogsChunk(context.Background(), cliLogs.run)
-	if outLogs.Status != DiagStatusPass {
-		t.Fatalf("gb34.logs.chunk got %+v, want pass", outLogs)
-	}
-	if len(cliLogs.deleted) != 1 {
-		t.Fatalf("expected dummy task cleanup, deleted=%v", cliLogs.deleted)
-	}
-	for _, call := range cliLogs.calls {
-		if call[0] == "add" && strings.Contains(strings.Join(call, " "), "--tag agent") {
-			t.Fatalf("gb34.logs.chunk dummy task must NEVER be tagged agent: %v", call)
-		}
-	}
-
-	// 4. gb34.logs.chunk STILL cleans up on read failure.
-	cliLogsFail := &fakeGB34TaskCLI{failLogsRead: true}
-	outLogsFail := runGB34LogsChunk(context.Background(), cliLogsFail.run)
-	if outLogsFail.Status != DiagStatusFail {
-		t.Fatalf("expected fail when logs read fails, got %+v", outLogsFail)
-	}
-	if len(cliLogsFail.deleted) != 1 {
-		t.Fatalf("expected dummy task cleanup even on failure, deleted=%v", cliLogsFail.deleted)
-	}
-
-	// 5. gb34.approve_deny happy path (2 dummies cleaned up, never tagged agent).
-	cliAD := &fakeGB34TaskCLI{}
-	outAD := runGB34ApproveDeny(context.Background(), cliAD.run)
-	if outAD.Status != DiagStatusPass {
-		t.Fatalf("gb34.approve_deny got %+v, want pass", outAD)
-	}
-	if len(cliAD.deleted) != 2 {
-		t.Fatalf("expected 2 dummy tasks cleaned up, deleted=%v", cliAD.deleted)
-	}
-	for _, call := range cliAD.calls {
-		if call[0] == "add" && strings.Contains(strings.Join(call, " "), "--tag agent") {
-			t.Fatalf("gb34.approve_deny dummy task must NEVER be tagged agent: %v", call)
-		}
-	}
-
-	// 6. gb34.approve_deny STILL cleans up both dummies if approve fails.
-	cliADFail := &fakeGB34TaskCLI{failApprove: true}
-	outADFail := runGB34ApproveDeny(context.Background(), cliADFail.run)
-	if outADFail.Status != DiagStatusFail {
-		t.Fatalf("expected fail when approve fails, got %+v", outADFail)
-	}
-	if len(cliADFail.deleted) != 2 {
-		t.Fatalf("expected both dummy tasks cleaned up on approve failure, deleted=%v", cliADFail.deleted)
 	}
 }
 
@@ -409,7 +221,7 @@ func TestDiagGB35FixtureChecks(t *testing.T) {
 		Channel: "diag-fixture-channel",
 		Version: 1,
 		Plugins: []gb35ManifestPlugin{
-			{Name: "task", SHA256: strings.Repeat("a", 64)},
+			{Name: "agent", SHA256: strings.Repeat("a", 64)},
 			{Name: "shell", SHA256: strings.Repeat("b", 64)},
 		},
 		SignerPubKey: base64.StdEncoding.EncodeToString(pub),
@@ -455,8 +267,8 @@ func TestDiagGB35FixtureChecks(t *testing.T) {
 	}
 
 	// 4. Unlisted plugin is denied (fails closed).
-	if err := verifyGB35PluginAllowed(fetched, "task"); err != nil {
-		t.Fatalf("listed plugin 'task' should be allowed: %v", err)
+	if err := verifyGB35PluginAllowed(fetched, "agent"); err != nil {
+		t.Fatalf("listed plugin 'agent' should be allowed: %v", err)
 	}
 	if err := verifyGB35PluginAllowed(fetched, "diag-unlisted-plugin"); err == nil {
 		t.Fatal("unlisted plugin must be denied (fail closed)")
@@ -492,42 +304,11 @@ func TestDiagGB35FixtureChecks(t *testing.T) {
 	if logOut.Status != DiagStatusPass {
 		t.Fatalf("parseGB35DialtoneLogOutput failed: %+v", logOut)
 	}
-
-	// 8. Task channel separation across two throwaway temp directories.
-	sepOut := verifyGB35TaskChannelSeparation(t.TempDir())
-	if sepOut.Status != DiagStatusPass {
-		t.Fatalf("verifyGB35TaskChannelSeparation failed: %+v", sepOut)
-	}
-}
-
-func TestDiagTryRPCDbOpenRetryGating(t *testing.T) {
-	// On 0.4.0 without feature flag, must skip with "not in a release yet".
-	skipOut := runTryRPCDbOpenRetryCheck(context.Background(), "dialtone-task 0.4.0", false, nil)
-	if skipOut.Status != DiagStatusSkipped || !strings.Contains(skipOut.SkipReason, "not in a release yet") {
-		t.Fatalf("expected skipped 'not in a release yet', got %+v", skipOut)
-	}
-
-	// When version >= 0.4.1 (or feature flag set), runs concurrent status calls.
-	passRunner := func(ctx context.Context, args ...string) (string, string, int, error) {
-		return `{"node":"legion","serve_running":true,"state_hash":"abc"}`, "", 0, nil
-	}
-	passOut := runTryRPCDbOpenRetryCheck(context.Background(), "dialtone-task 0.5.0", false, passRunner)
-	if passOut.Status != DiagStatusPass {
-		t.Fatalf("expected pass on 0.5.0, got %+v", passOut)
-	}
-
-	failRunner := func(ctx context.Context, args ...string) (string, string, int, error) {
-		return "", "error: Database already open. Cannot acquire lock.", 1, errors.New("exit 1")
-	}
-	failOut := runTryRPCDbOpenRetryCheck(context.Background(), "dialtone-task 0.4.0", true, failRunner)
-	if failOut.Status != DiagStatusFail || !strings.Contains(failOut.Error, "Database already open") {
-		t.Fatalf("expected fail on 'Database already open' with feature flag, got %+v", failOut)
-	}
 }
 
 func TestDiagMacAppVersionParser(t *testing.T) {
-	plistJSON := `{"CFBundleName":"Dialtone Tasks","CFBundleIdentifier":"earth.dialtone.tasks.mac","CFBundleVersion":"1","CFBundleShortVersionString":"0.1.0"}`
-	out := parseMacAppInfoPlistJSON("rosie", "/Users/tim.c/Applications/Dialtone Tasks.app/Contents/Info.plist", plistJSON)
+	plistJSON := `{"CFBundleName":"Dialtone","CFBundleIdentifier":"earth.dialtone.mac","CFBundleVersion":"1","CFBundleShortVersionString":"0.1.0"}`
+	out := parseMacAppInfoPlistJSON("rosie", "/Users/tim.c/Applications/Dialtone.app/Contents/Info.plist", plistJSON)
 	if out.Status != DiagStatusPass {
 		t.Fatalf("expected pass for valid Info.plist JSON, got %+v", out)
 	}
@@ -535,7 +316,7 @@ func TestDiagMacAppVersionParser(t *testing.T) {
 		t.Fatalf("summary %q missing version 0.1.0", out.Summary)
 	}
 
-	badOut := parseMacAppInfoPlistJSON("rosie", "/path", `{"CFBundleName":"Dialtone Tasks"}`)
+	badOut := parseMacAppInfoPlistJSON("rosie", "/path", `{"CFBundleName":"Dialtone"}`)
 	if badOut.Status != DiagStatusFail {
 		t.Fatalf("expected fail when CFBundleShortVersionString is missing, got %+v", badOut)
 	}
@@ -547,7 +328,6 @@ func TestDiagNoEmDashInDiagnosticFiles(t *testing.T) {
 		"diag_dag.go",
 		"diag_checks.go",
 		"diag_coverage.go",
-		"diag_tasks.go",
 		"diag_publish.go",
 		"diag_test.go",
 		"diag_coverage_test.go",

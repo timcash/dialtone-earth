@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -13,8 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -24,15 +21,9 @@ import (
 )
 
 const (
-	diagMinTaskVersion          = "0.4.0"
 	diagMinAgentVersion         = "0.4.0"
 	diagTargetDialtoneV060      = "0.6.0"
-	diagTargetTaskV050          = "0.5.0"
 	diagTargetAgentV050         = "0.5.0"
-	diagTryRPCRetryMinVersion   = "0.4.1"
-	diagTryRPCRetryEnvFlag      = "DIAG_ENABLE_TRY_RPC_RETRY_CHECK"
-	diagGB34DummyPerm           = "deploy:diag-dummy"
-	diagGB34NowhereNode         = "diag-nowhere"
 	diagGB35MinStreamBytes      = 3 * 1024 * 1024
 	diagGB35UnlistedPluginProbe = "diag-unlisted-plugin-xyz"
 )
@@ -171,352 +162,6 @@ func evaluateMigrationCheck(component, targetVer string, versionsByNode map[stri
 		SkipReason: msg,
 		Summary:    msg,
 		Details:    details,
-	}
-}
-
-type diagTaskCLIRunner func(ctx context.Context, args ...string) (stdout, stderr string, exitCode int, err error)
-
-func makeLocalTaskCLIRunner(taskBinOverride string) (string, diagTaskCLIRunner) {
-	bin := strings.TrimSpace(taskBinOverride)
-	if bin == "" {
-		bin = defaultDiagTaskBinary()
-	}
-	return bin, func(ctx context.Context, args ...string) (string, string, int, error) {
-		return runBoundedCommand(ctx, 20*time.Second, bin, args...)
-	}
-}
-
-func randomDiagNonce() string {
-	var raw [4]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(raw[:])
-}
-
-func extractTaskIDFromJSON(raw string) string {
-	var single struct {
-		ID   string `json:"id"`
-		Task struct {
-			ID string `json:"id"`
-		} `json:"task"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &single); err != nil {
-		return ""
-	}
-	if single.ID != "" {
-		return single.ID
-	}
-	return single.Task.ID
-}
-
-func cleanupDummyDiagTask(ctx context.Context, run diagTaskCLIRunner, taskID string) error {
-	if strings.TrimSpace(taskID) == "" {
-		return nil
-	}
-	_, stderr, code, err := run(ctx, "delete", taskID, "--json")
-	if err == nil && code == 0 {
-		return nil
-	}
-	_, stderr2, code2, err2 := run(ctx, "done", taskID, "--note", "diag dummy cleanup", "--json")
-	if err2 == nil && code2 == 0 {
-		return nil
-	}
-	return fmt.Errorf("cleanup task %s failed (delete exit=%d %s; done exit=%d %s)",
-		taskID, code, strings.TrimSpace(stderr), code2, strings.TrimSpace(stderr2))
-}
-
-func runGB34RejectMissingFields(ctx context.Context, run diagTaskCLIRunner) DiagCheckOutcome {
-	title := "diag-gb34-reject-missing-" + randomDiagNonce()
-	stdout, stderr, exitCode, err := run(ctx,
-		"add", title,
-		"--tag", "agent",
-		"--tag", diagTaskTag,
-		"--node", diagGB34NowhereNode,
-		"--json",
-	)
-	combined := strings.TrimSpace(stdout + "\n" + stderr)
-	if err == nil && exitCode == 0 {
-		leakedID := extractTaskIDFromJSON(stdout)
-		cleanErr := cleanupDummyDiagTask(ctx, run, leakedID)
-		errMsg := fmt.Sprintf("agent task missing required fields was unexpectedly accepted (id=%s)", leakedID)
-		if cleanErr != nil {
-			errMsg += "; " + cleanErr.Error()
-		}
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   errMsg,
-			Stdout:  stdout,
-			Stderr:  stderr,
-			Details: map[string]any{"leaked_task_id": leakedID, "cleaned_up": cleanErr == nil},
-		}
-	}
-	lower := strings.ToLower(combined)
-	if !strings.Contains(lower, "missing") && !strings.Contains(lower, "required") && !strings.Contains(lower, "prompt") {
-		return DiagCheckOutcome{
-			Status: DiagStatusFail,
-			Error:  fmt.Sprintf("add failed with unexpected error (exit=%d): %s", exitCode, combined),
-			Stdout: stdout,
-			Stderr: stderr,
-		}
-	}
-	return DiagCheckOutcome{
-		Status:  DiagStatusPass,
-		Summary: "rejected agent task missing required fields (--node diag-nowhere)",
-		Details: map[string]any{"exit_code": exitCode, "node": diagGB34NowhereNode},
-		Stderr:  stderr,
-	}
-}
-
-func runGB34LogsChunk(ctx context.Context, run diagTaskCLIRunner) DiagCheckOutcome {
-	nonce := randomDiagNonce()
-	title := "diag-gb34-logs-chunk-" + nonce
-	marker := "diag-gb34-log-marker-" + nonce
-
-	stdout, stderr, code, err := run(ctx,
-		"add", title,
-		"--tag", diagTaskTag,
-		"--node", diagGB34NowhereNode,
-		"--note", "ephemeral diagnostic log chunk test",
-		"--json",
-	)
-	if err != nil || code != 0 {
-		return DiagCheckOutcome{
-			Status: DiagStatusFail,
-			Error:  fmt.Sprintf("create dummy task failed (exit=%d err=%v)", code, err),
-			Stdout: stdout,
-			Stderr: stderr,
-		}
-	}
-	taskID := extractTaskIDFromJSON(stdout)
-	if taskID == "" {
-		return DiagCheckOutcome{
-			Status: DiagStatusFail,
-			Error:  "create dummy task returned empty task id",
-			Stdout: stdout,
-		}
-	}
-
-	cleaned := false
-	cleanupOnce := func() error {
-		if cleaned || taskID == "" {
-			return nil
-		}
-		cleaned = true
-		return cleanupDummyDiagTask(ctx, run, taskID)
-	}
-	defer func() {
-		_ = cleanupOnce()
-	}()
-
-	logOut, logErr, logCode, err := run(ctx, "log", taskID, "--text", marker, "--json")
-	if err != nil || logCode != 0 {
-		cleanupErr := cleanupOnce()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("dialtone-task log failed (exit=%d err=%v)", logCode, err),
-			Details: map[string]any{"dummy_task_id": taskID, "cleaned_up": cleanupErr == nil},
-			Stdout:  logOut,
-			Stderr:  logErr,
-		}
-	}
-
-	readOut, readErr, readCode, err := run(ctx, "logs", taskID, "--json")
-	if err != nil || readCode != 0 {
-		cleanupErr := cleanupOnce()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("dialtone-task logs failed (exit=%d err=%v)", readCode, err),
-			Details: map[string]any{"dummy_task_id": taskID, "cleaned_up": cleanupErr == nil},
-			Stdout:  readOut,
-			Stderr:  readErr,
-		}
-	}
-
-	var logsResp struct {
-		TaskID string `json:"task_id"`
-		Chunks int    `json:"chunks"`
-		Text   string `json:"text"`
-	}
-	if jErr := json.Unmarshal([]byte(strings.TrimSpace(readOut)), &logsResp); jErr != nil {
-		cleanupErr := cleanupOnce()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   "invalid dialtone-task logs JSON: " + jErr.Error(),
-			Details: map[string]any{"dummy_task_id": taskID, "cleaned_up": cleanupErr == nil},
-			Stdout:  readOut,
-		}
-	}
-	if !strings.Contains(logsResp.Text, marker) {
-		cleanupErr := cleanupOnce()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("log round-trip missing marker %q", marker),
-			Details: map[string]any{"dummy_task_id": taskID, "chunks": logsResp.Chunks, "cleaned_up": cleanupErr == nil},
-			Stdout:  readOut,
-		}
-	}
-
-	cleanupErr := cleanupOnce()
-	if cleanupErr != nil {
-		return DiagCheckOutcome{
-			Status: DiagStatusFail,
-			Error:  "log chunk verified but cleanup failed: " + cleanupErr.Error(),
-		}
-	}
-	return DiagCheckOutcome{
-		Status:  DiagStatusPass,
-		Summary: fmt.Sprintf("log chunk appended and read back (%d chunk, cleaned up)", logsResp.Chunks),
-		Details: map[string]any{"chunks": logsResp.Chunks, "cleaned_up": true},
-	}
-}
-
-func runGB34ApproveDeny(ctx context.Context, run diagTaskCLIRunner) DiagCheckOutcome {
-	nonce := randomDiagNonce()
-	var createdIDs []string
-	cleanedIDs := map[string]bool{}
-	cleanupAll := func() []string {
-		var errs []string
-		for _, id := range createdIDs {
-			if cleanedIDs[id] {
-				continue
-			}
-			cleanedIDs[id] = true
-			if err := cleanupDummyDiagTask(ctx, run, id); err != nil {
-				errs = append(errs, err.Error())
-			}
-		}
-		return errs
-	}
-	defer func() {
-		_ = cleanupAll()
-	}()
-
-	createDummy := func(label string) (string, string, string, error) {
-		stdout, stderr, code, err := run(ctx,
-			"add", fmt.Sprintf("diag-gb34-%s-%s", label, nonce),
-			"--tag", diagTaskTag,
-			"--node", diagGB34NowhereNode,
-			"--perm", diagGB34DummyPerm,
-			"--note", "ephemeral diagnostic approve/deny test",
-			"--json",
-		)
-		if err != nil || code != 0 {
-			return "", stdout, stderr, fmt.Errorf("add %s dummy failed (exit=%d err=%v)", label, code, err)
-		}
-		id := extractTaskIDFromJSON(stdout)
-		if id == "" {
-			return "", stdout, stderr, fmt.Errorf("add %s dummy returned empty id", label)
-		}
-		createdIDs = append(createdIDs, id)
-		return id, stdout, stderr, nil
-	}
-
-	type approvalRec struct {
-		Perm     string `json:"perm"`
-		Decision string `json:"decision"`
-	}
-	type taskDecisionResp struct {
-		ID                  string                 `json:"id"`
-		Status              string                 `json:"status"`
-		PermissionApprovals map[string]approvalRec `json:"permission_approvals"`
-	}
-
-	// Dummy 1: deny permission -> records denial and pauses task.
-	denyID, out1, err1, err := createDummy("deny")
-	if err != nil {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error(), Stdout: out1, Stderr: err1}
-	}
-	denyOut, denyErr, denyCode, err := run(ctx, "deny", denyID, diagGB34DummyPerm, "--note", "diag deny verification", "--json")
-	if err != nil || denyCode != 0 {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("deny failed (exit=%d err=%v)", denyCode, err),
-			Details: map[string]any{"deny_task_id": denyID, "cleanup_errors": cErrs},
-			Stdout:  denyOut,
-			Stderr:  denyErr,
-		}
-	}
-	var denyParsed taskDecisionResp
-	if jErr := json.Unmarshal([]byte(strings.TrimSpace(denyOut)), &denyParsed); jErr != nil {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   "invalid deny JSON: " + jErr.Error(),
-			Details: map[string]any{"deny_task_id": denyID, "cleanup_errors": cErrs},
-			Stdout:  denyOut,
-		}
-	}
-	if !strings.EqualFold(denyParsed.Status, "paused") || denyParsed.PermissionApprovals[diagGB34DummyPerm].Decision != "denied" {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("deny did not pause or record denial (status=%q decision=%q)", denyParsed.Status, denyParsed.PermissionApprovals[diagGB34DummyPerm].Decision),
-			Details: map[string]any{"deny_task_id": denyID, "cleanup_errors": cErrs},
-			Stdout:  denyOut,
-		}
-	}
-
-	// Dummy 2: approve permission -> records approval.
-	approveID, out2, err2, err := createDummy("approve")
-	if err != nil {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   err.Error(),
-			Details: map[string]any{"cleanup_errors": cErrs},
-			Stdout:  out2,
-			Stderr:  err2,
-		}
-	}
-	appOut, appErr, appCode, err := run(ctx, "approve", approveID, diagGB34DummyPerm, "--note", "diag approve verification", "--json")
-	if err != nil || appCode != 0 {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("approve failed (exit=%d err=%v)", appCode, err),
-			Details: map[string]any{"deny_task_id": denyID, "approve_task_id": approveID, "cleanup_errors": cErrs},
-			Stdout:  appOut,
-			Stderr:  appErr,
-		}
-	}
-	var appParsed taskDecisionResp
-	if jErr := json.Unmarshal([]byte(strings.TrimSpace(appOut)), &appParsed); jErr != nil {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   "invalid approve JSON: " + jErr.Error(),
-			Details: map[string]any{"deny_task_id": denyID, "approve_task_id": approveID, "cleanup_errors": cErrs},
-			Stdout:  appOut,
-		}
-	}
-	if appParsed.PermissionApprovals[diagGB34DummyPerm].Decision != "approved" {
-		cErrs := cleanupAll()
-		return DiagCheckOutcome{
-			Status:  DiagStatusFail,
-			Error:   fmt.Sprintf("approve did not record approval (decision=%q)", appParsed.PermissionApprovals[diagGB34DummyPerm].Decision),
-			Details: map[string]any{"deny_task_id": denyID, "approve_task_id": approveID, "cleanup_errors": cErrs},
-			Stdout:  appOut,
-		}
-	}
-
-	cErrs := cleanupAll()
-	if len(cErrs) > 0 {
-		return DiagCheckOutcome{
-			Status: DiagStatusFail,
-			Error:  "approve/deny verified but cleanup failed: " + strings.Join(cErrs, "; "),
-		}
-	}
-	return DiagCheckOutcome{
-		Status:  DiagStatusPass,
-		Summary: fmt.Sprintf("deny paused dummy (%s) and approve recorded decision (%s), both cleaned up", denyID, approveID),
-		Details: map[string]any{
-			"perm":            diagGB34DummyPerm,
-			"deny_task_id":    denyID,
-			"approve_task_id": approveID,
-			"cleaned_up":      true,
-		},
 	}
 }
 
@@ -742,105 +387,6 @@ func parseGB35DialtoneLogOutput(stdout string) DiagCheckOutcome {
 	}
 }
 
-func verifyGB35TaskChannelSeparation(baseTempDir string) DiagCheckOutcome {
-	dirA := filepath.Join(baseTempDir, "channels", "diag-alpha", "task")
-	dirB := filepath.Join(baseTempDir, "channels", "diag-beta", "task")
-	if err := os.MkdirAll(dirA, 0o700); err != nil {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error()}
-	}
-	if err := os.MkdirAll(dirB, 0o700); err != nil {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error()}
-	}
-	fileA := filepath.Join(dirA, "tasks.json")
-	fileB := filepath.Join(dirB, "tasks.json")
-	if err := os.WriteFile(fileA, []byte(`{"channel":"diag-alpha","tasks":["t-alpha-1"]}`), 0o600); err != nil {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error()}
-	}
-	if err := os.WriteFile(fileB, []byte(`{"channel":"diag-beta","tasks":["t-beta-1"]}`), 0o600); err != nil {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error()}
-	}
-	rawA, errA := os.ReadFile(fileA)
-	rawB, errB := os.ReadFile(fileB)
-	if errA != nil || errB != nil {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: fmt.Sprintf("read separated stores failed: %v / %v", errA, errB)}
-	}
-	if strings.Contains(string(rawA), "t-beta-1") || strings.Contains(string(rawB), "t-alpha-1") {
-		return DiagCheckOutcome{Status: DiagStatusFail, Error: "cross-channel task leakage detected"}
-	}
-	return DiagCheckOutcome{
-		Status:  DiagStatusPass,
-		Summary: "isolated channel task directories verified (zero cross-channel leakage)",
-		Details: map[string]any{"channels_checked": []string{"diag-alpha", "diag-beta"}},
-	}
-}
-
-// --- RPC try_rpc Database Already Open Retry Check ---
-
-func runTryRPCDbOpenRetryCheck(ctx context.Context, versionOutput string, featureEnabled bool, run diagTaskCLIRunner) DiagCheckOutcome {
-	ver, ge, ok := semverAtLeast(versionOutput, diagTryRPCRetryMinVersion)
-	if !featureEnabled && (!ok || !ge) {
-		return DiagCheckOutcome{
-			Status:     DiagStatusSkipped,
-			SkipReason: "not in a release yet",
-			Summary:    fmt.Sprintf("not in a release yet (detected dialtone-task v%s; requires >= v%s or %s=1)", ver, diagTryRPCRetryMinVersion, diagTryRPCRetryEnvFlag),
-			Details: map[string]any{
-				"detected_version": ver,
-				"min_version":      diagTryRPCRetryMinVersion,
-				"feature_flag":     diagTryRPCRetryEnvFlag,
-			},
-		}
-	}
-	if run == nil {
-		return DiagCheckOutcome{
-			Status:     DiagStatusSkipped,
-			SkipReason: "no task runner configured",
-		}
-	}
-
-	type callRes struct {
-		stdout   string
-		stderr   string
-		exitCode int
-		err      error
-	}
-	results := make([]callRes, 2)
-	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			so, se, ec, err := run(ctx, "status", "--json")
-			results[idx] = callRes{stdout: so, stderr: se, exitCode: ec, err: err}
-		}(i)
-	}
-	wg.Wait()
-
-	for i, r := range results {
-		combined := r.stdout + "\n" + r.stderr
-		if strings.Contains(combined, "Database already open") {
-			return DiagCheckOutcome{
-				Status: DiagStatusFail,
-				Error:  fmt.Sprintf("concurrent status call #%d hit Database already open without try_rpc retry", i+1),
-				Stdout: r.stdout,
-				Stderr: r.stderr,
-			}
-		}
-		if r.err != nil || r.exitCode != 0 {
-			return DiagCheckOutcome{
-				Status: DiagStatusFail,
-				Error:  fmt.Sprintf("concurrent status call #%d failed (exit=%d err=%v)", i+1, r.exitCode, r.err),
-				Stdout: r.stdout,
-				Stderr: r.stderr,
-			}
-		}
-	}
-	return DiagCheckOutcome{
-		Status:  DiagStatusPass,
-		Summary: fmt.Sprintf("concurrent try_rpc status calls succeeded on v%s without lock contention", ver),
-		Details: map[string]any{"detected_version": ver, "feature_flag_enabled": featureEnabled},
-	}
-}
-
 // --- Mac App Version Check on rosie ---
 
 func parseMacAppInfoPlistJSON(node, plistPath, rawJSON string) DiagCheckOutcome {
@@ -873,7 +419,7 @@ func parseMacAppInfoPlistJSON(node, plistPath, rawJSON string) DiagCheckOutcome 
 		appName = strings.TrimSpace(plist.Name)
 	}
 	if appName == "" {
-		appName = "Dialtone Tasks"
+		appName = "Dialtone"
 	}
 	summary := fmt.Sprintf("%s v%s", appName, ver)
 	if plist.BundleVer != "" {
@@ -907,7 +453,7 @@ func isDiagAgentNode(node string) bool {
 	return false
 }
 
-// appendCoverageChecks appends version, migration, GB-34, GB-35, try_rpc, and Mac app checks.
+// appendCoverageChecks appends version, migration, GB-35, and Mac app checks.
 func appendCoverageChecks(
 	specs []DiagCheckSpec,
 	cfg DiagChecksConfig,
@@ -918,7 +464,6 @@ func appendCoverageChecks(
 	nodes []string,
 	daemonCheckIDs []string,
 ) []DiagCheckSpec {
-	var versionTaskCheckIDs []string
 	var versionAgentCheckIDs []string
 	hasRosie := false
 
@@ -931,84 +476,6 @@ func appendCoverageChecks(
 			hasRosie = true
 		}
 		meshCheckID := "mesh.node." + node
-		verTaskID := "version.task.node." + node
-		versionTaskCheckIDs = append(versionTaskCheckIDs, verTaskID)
-
-		specs = append(specs, DiagCheckSpec{
-			ID:        verTaskID,
-			Category:  "versions",
-			Title:     fmt.Sprintf("dialtone-task version on %s (>= v%s)", node, diagMinTaskVersion),
-			DependsOn: []string{meshCheckID},
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				rt.mu.RLock()
-				snap, hasSnap := rt.nodeByName[node]
-				rt.mu.RUnlock()
-				var snapPtr *meshNodeSnapshot
-				if hasSnap {
-					s := snap
-					snapPtr = &s
-				}
-				win := isWindowsPeer(node, snapPtr)
-				cmd := `if [ -x "$HOME/.dialtone/plugins/task/dialtone-task" ]; then "$HOME/.dialtone/plugins/task/dialtone-task" --version; else echo "__DIAG_NOT_INSTALLED__"; fi`
-				if win {
-					cmd = `$p = Join-Path $env:USERPROFILE '.dialtone\plugins\task\dialtone-task.exe'; if (Test-Path $p) { & $p --version } else { Write-Output '__DIAG_NOT_INSTALLED__' }`
-				}
-				execRes, rawOut, rawErr, execErr := runDialtoneExec(ctx, dialtoneBin, node, win, 20*time.Second, cmd)
-				outText := strings.TrimSpace(execRes.Stdout)
-				if strings.Contains(outText, "__DIAG_NOT_INSTALLED__") {
-					if cfg.CloudOnly {
-						return DiagCheckOutcome{
-							Status:     DiagStatusSkipped,
-							SkipReason: fmt.Sprintf("dialtone-task not installed on cloud VM %s", node),
-							Details:    map[string]any{"node": node, "installed": false, "cloud_only": true},
-						}
-					}
-					return DiagCheckOutcome{
-						Status:  DiagStatusFail,
-						Error:   fmt.Sprintf("dialtone-task not installed on %s", node),
-						Details: map[string]any{"node": node, "installed": false},
-					}
-				}
-				if execErr != nil || execRes.ExitCode != 0 {
-					return DiagCheckOutcome{
-						Status: DiagStatusFail,
-						Error:  fmt.Sprintf("dialtone-task --version failed on %s (exit=%d err=%v)", node, execRes.ExitCode, execErr),
-						Stdout: rawOut,
-						Stderr: rawErr,
-					}
-				}
-				ver, ge, ok := semverAtLeast(outText, diagMinTaskVersion)
-				if !ok {
-					return DiagCheckOutcome{
-						Status: DiagStatusFail,
-						Error:  fmt.Sprintf("could not parse dialtone-task version on %s: %q", node, outText),
-						Stdout: outText,
-					}
-				}
-				rt.mu.Lock()
-				rt.taskVersions[node] = ver
-				rt.mu.Unlock()
-				details := map[string]any{
-					"node":        node,
-					"version":     ver,
-					"min_version": diagMinTaskVersion,
-				}
-				if !ge {
-					return DiagCheckOutcome{
-						Status:  DiagStatusFail,
-						Error:   fmt.Sprintf("dialtone-task v%s on %s is below required v%s", ver, node, diagMinTaskVersion),
-						Details: details,
-						Stdout:  outText,
-					}
-				}
-				return DiagCheckOutcome{
-					Status:  DiagStatusPass,
-					Summary: fmt.Sprintf("dialtone-task v%s", ver),
-					Details: details,
-					Stdout:  outText,
-				}
-			},
-		})
 
 		if isDiagAgentNode(node) {
 			verAgentID := "version.agent.node." + node
@@ -1107,22 +574,6 @@ func appendCoverageChecks(
 			},
 		},
 		DiagCheckSpec{
-			ID:        "migration.task.v050",
-			Category:  "migration",
-			Title:     "Migration readiness: dialtone-task v0.5.0 across nodes",
-			DependsOn: []string{"mesh.local.probe"},
-			After:     versionTaskCheckIDs,
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				rt.mu.RLock()
-				versions := make(map[string]string, len(rt.taskVersions))
-				for k, v := range rt.taskVersions {
-					versions[k] = v
-				}
-				rt.mu.RUnlock()
-				return evaluateMigrationCheck("dialtone-task", diagTargetTaskV050, versions)
-			},
-		},
-		DiagCheckSpec{
 			ID:        "migration.agent.v050",
 			Category:  "migration",
 			Title:     "Migration readiness: dialtone-agent v0.5.0 across agent nodes",
@@ -1143,47 +594,6 @@ func appendCoverageChecks(
 				}
 				rt.mu.RUnlock()
 				return evaluateMigrationCheck("dialtone-agent", diagTargetAgentV050, versions)
-			},
-		},
-	)
-
-	// GB-34 agent spec checks (safe dummy tasks tagged diagnostic, always cleaned up).
-	taskBin, localTaskRun := makeLocalTaskCLIRunner(cfg.TaskBin)
-	specs = append(specs,
-		DiagCheckSpec{
-			ID:        "gb34.spec.reject_missing_fields",
-			Category:  "gb34",
-			Title:     "GB-34: reject agent task missing required fields (--node diag-nowhere)",
-			DependsOn: []string{"mesh.local.status"},
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				if taskBin == "" || !fileExists(taskBin) {
-					return DiagCheckOutcome{Status: DiagStatusSkipped, SkipReason: "local dialtone-task binary not installed"}
-				}
-				return runGB34RejectMissingFields(ctx, localTaskRun)
-			},
-		},
-		DiagCheckSpec{
-			ID:        "gb34.logs.chunk",
-			Category:  "gb34",
-			Title:     "GB-34: append log chunk and read back via dialtone-task logs",
-			DependsOn: []string{"gb34.spec.reject_missing_fields"},
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				if taskBin == "" || !fileExists(taskBin) {
-					return DiagCheckOutcome{Status: DiagStatusSkipped, SkipReason: "local dialtone-task binary not installed"}
-				}
-				return runGB34LogsChunk(ctx, localTaskRun)
-			},
-		},
-		DiagCheckSpec{
-			ID:        "gb34.approve_deny",
-			Category:  "gb34",
-			Title:     "GB-34: deny pauses task and approve records permission decision",
-			DependsOn: []string{"gb34.spec.reject_missing_fields"},
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				if taskBin == "" || !fileExists(taskBin) {
-					return DiagCheckOutcome{Status: DiagStatusSkipped, SkipReason: "local dialtone-task binary not installed"}
-				}
-				return runGB34ApproveDeny(ctx, localTaskRun)
 			},
 		},
 	)
@@ -1319,37 +729,7 @@ func appendCoverageChecks(
 				return parseGB35DialtoneLogOutput(stdout)
 			},
 		},
-		DiagCheckSpec{
-			ID:        "gb35.task.channel_separation",
-			Category:  "gb35",
-			Title:     "GB-35: task data separated by channel",
-			DependsOn: []string{"migration.dialtone.v060", "migration.task.v050"},
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				tmpDir, err := os.MkdirTemp("", "diag-gb35-task-sep-*")
-				if err != nil {
-					return DiagCheckOutcome{Status: DiagStatusFail, Error: err.Error()}
-				}
-				defer os.RemoveAll(tmpDir)
-				return verifyGB35TaskChannelSeparation(tmpDir)
-			},
-		},
 	)
-
-	// RPC try_rpc "Database already open" retry check (skipped until released or feature flag enabled).
-	specs = append(specs, DiagCheckSpec{
-		ID:        "rpc.try_rpc.db_open_retry",
-		Category:  "rpc",
-		Title:     "RPC: try_rpc Database already open retry",
-		DependsOn: []string{"mesh.local.status"},
-		Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-			if taskBin == "" || !fileExists(taskBin) {
-				return DiagCheckOutcome{Status: DiagStatusSkipped, SkipReason: "local dialtone-task binary not installed"}
-			}
-			verOut, _, _, _ := localTaskRun(ctx, "--version")
-			featureEnabled := strings.TrimSpace(os.Getenv(diagTryRPCRetryEnvFlag)) == "1"
-			return runTryRPCDbOpenRetryCheck(ctx, verOut, featureEnabled, localTaskRun)
-		},
-	})
 
 	// Mac app version check on rosie (strictly read-only over metal).
 	if hasRosie {
@@ -1359,14 +739,14 @@ func appendCoverageChecks(
 			Title:     "Mac app version on rosie (read-only Info.plist)",
 			DependsOn: []string{"mesh.node.rosie"},
 			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				cmd := `for p in "$HOME/Applications/Dialtone Tasks.app/Contents/Info.plist" "/Applications/Dialtone Tasks.app/Contents/Info.plist" "$HOME/Applications/Dialtone.app/Contents/Info.plist" "/Applications/Dialtone.app/Contents/Info.plist"; do if [ -f "$p" ]; then echo "__PLIST_PATH__=$p"; plutil -convert json -o - "$p"; exit 0; fi; done; echo "__MACAPP_NOT_FOUND__"`
+				cmd := `for p in "$HOME/Applications/Dialtone.app/Contents/Info.plist" "/Applications/Dialtone.app/Contents/Info.plist"; do if [ -f "$p" ]; then echo "__PLIST_PATH__=$p"; plutil -convert json -o - "$p"; exit 0; fi; done; echo "__MACAPP_NOT_FOUND__"`
 				execRes, rawOut, rawErr, execErr := runDialtoneExec(ctx, dialtoneBin, "rosie", false, 20*time.Second, cmd)
 				outText := strings.TrimSpace(execRes.Stdout)
 				if strings.Contains(outText, "__MACAPP_NOT_FOUND__") {
 					return DiagCheckOutcome{
 						Status:     DiagStatusInfo,
 						SkipReason: "manual: Dialtone Mac app bundle not found in ~/Applications or /Applications on rosie",
-						Summary:    "manual check: install Dialtone Tasks.app on rosie and verify CFBundleShortVersionString",
+						Summary:    "manual check: install Dialtone.app on rosie and verify CFBundleShortVersionString",
 						Details:    map[string]any{"node": "rosie", "found": false},
 					}
 				}

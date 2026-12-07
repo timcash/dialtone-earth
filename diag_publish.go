@@ -83,9 +83,6 @@ func formatDiagCheckLog(report *DiagLoopReport, check DiagCheckResult) (testRunR
 	if check.Error != "" {
 		fmt.Fprintf(&b, "%s [ERROR] diag:%s | error=%s\n", endTs, check.CheckID, check.Error)
 	}
-	if check.TaskID != "" {
-		fmt.Fprintf(&b, "%s [INFO ] diag:%s | task_id=%s task_action=%s\n", endTs, check.CheckID, check.TaskID, check.TaskAction)
-	}
 	if len(check.Details) > 0 {
 		if raw, err := json.Marshal(check.Details); err == nil {
 			redacted, _ := RedactDiagText(string(raw))

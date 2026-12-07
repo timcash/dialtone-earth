@@ -1,8 +1,8 @@
 # Automated Diagnostic Loop (`test.dialtone.earth`)
 
-The diagnostic loop continuously verifies `dialtone.earth`, `metal.dialtone.earth`, `test.dialtone.earth`, the Dialtone `metal` mesh network, fleet plugin/agent versions, migration readiness, GB-34 agent spec controls, GB-35 channel scope checks, `try_rpc` retry gating, the Mac app on `rosie`, and the `dialtone` daemon itself.
+The diagnostic loop continuously verifies `dialtone.earth`, `metal.dialtone.earth`, `test.dialtone.earth`, the Dialtone `metal` mesh network, fleet plugin/agent versions, migration readiness, GB-35 channel scope checks, the Mac app on `rosie`, and the `dialtone` daemon itself.
 
-All remote probes are strictly read-only. HTTP probes use `GET` only, and mesh checks run exclusively over the Dialtone `metal` channel (`dialtone exec` / `dialtone probe` / `dialtone status`). GB-34 dummy checks create tiny tasks tagged `diagnostic` (never `agent` unless verifying rejection on `--node diag-nowhere`) and clean them up immediately even on failure.
+All remote probes are strictly read-only. HTTP probes use `GET` only, and mesh checks run exclusively over the Dialtone `metal` channel (`dialtone exec` / `dialtone probe` / `dialtone status`).
 
 ## 1. CLI Commands
 
@@ -26,13 +26,8 @@ Useful flags:
 - `--publish-live`: explicit guard required before posting to any non-localhost URL (for example `https://test.dialtone.earth`)
 - `--token-file <path>`: owner `LIVE_CONTROL_TOKEN` file used with `--publish-live`
 - `--nodes <csv>`: comma-separated list of `metal` peers (default: `rosie,legion,build-1,vm-us,vm-eu,vm-asia,steamdeck-2`; `grok-bot-metal` is excluded by default)
-- `--no-tasks`: disable creating, updating, or closing `dialtone-task` diagnostic tasks
 - `--screenshots`: capture annotated UI screenshots and attach them to the loop
 - `--run-dialtone-tests`: opt in to running local `dialtone` Rust unit tests (skipped by default because `cargo test` is expensive)
-
-Feature flag for pre-release RPC retry check:
-
-- `DIAG_ENABLE_TRY_RPC_RETRY_CHECK=1`: force-enable `rpc.try_rpc.db_open_retry` even when `dialtone-task` reports `< v0.4.1`
 
 You can also enable periodic diagnostic loops alongside `live watch`:
 
@@ -42,17 +37,17 @@ go run . live watch --diag --diag-interval 10m
 
 ## 2. Check Status Model
 
-| Status | Counts as Failure? | Creates Diag Task? | Meaning |
-| :--- | :--- | :--- | :--- |
-| `pass` | No | Closes open task | Check verified healthy |
-| `fail` | Yes | Creates or updates task | Check failed and requires investigation |
-| `skipped` | No | No | Optional tool missing, dependency failed/skipped, or awaits migration / release |
-| `pending` | No | No | Migration readiness check waiting for nodes to upgrade (displayed distinctly as `PENDING MIGRATION`) |
-| `info` | No | No | Informational or manual-verification check (for example when a Mac app bundle is not installed) |
+| Status | Counts as Failure? | Meaning |
+| :--- | :--- | :--- |
+| `pass` | No | Check verified healthy |
+| `fail` | Yes | Check failed and requires investigation (recorded in the loop report, history `failed_check_ids`, and per-check logs) |
+| `skipped` | No | Optional tool missing, dependency failed/skipped, or awaits migration / release |
+| `pending` | No | Migration readiness check waiting for nodes to upgrade (displayed distinctly as `PENDING MIGRATION`) |
+| `info` | No | Informational or manual-verification check (for example when a Mac app bundle is not installed) |
 
 ## 3. Check DAG & Dependencies
 
-Each loop executes checks in topological waves. If a hard dependency (`depends_on`) fails, is skipped, or is `pending`, downstream dependents are automatically marked `skipped` with an explicit reason (`skip: awaits migration` when gated by a `migration.*` check) and never create noise tasks.
+Each loop executes checks in topological waves. If a hard dependency (`depends_on`) fails, is skipped, or is `pending`, downstream dependents are automatically marked `skipped` with an explicit reason (`skip: awaits migration` when gated by a `migration.*` check).
 
 ### HTTP (`http`)
 
@@ -81,33 +76,19 @@ Each loop executes checks in topological waves. If a hard dependency (`depends_o
 
 | Check ID | Depends On | What It Checks |
 | :--- | :--- | :--- |
-| `version.task.node.<n>` | `mesh.node.<n>` | `dialtone-task --version` reports `>= v0.4.0` on all 7 nodes |
 | `version.agent.node.<n>` | `mesh.node.<n>` | `dialtone-agent --version` reports `>= v0.4.0` on `rosie`, `legion`, `build-1` |
 | `migration.dialtone.v060` | `mesh.local.probe` (after `dialtone.daemon.node.*`) | Reports per-node `dialtone >= v0.6.0` readiness; returns `pending` ("pending migration") while nodes are on older versions |
-| `migration.task.v050` | `mesh.local.probe` (after `version.task.node.*`) | Reports per-node `dialtone-task >= v0.5.0` readiness; returns `pending` while nodes are on `v0.4.0` |
 | `migration.agent.v050` | `mesh.local.probe` (after `version.agent.node.*`) | Reports per-node `dialtone-agent >= v0.5.0` readiness; returns `pending` while nodes are on `v0.4.0` |
 
-### Plugins & Task Health (`plugins`)
+### Plugins (`plugins`)
 
 | Check ID | Depends On | What It Checks |
 | :--- | :--- | :--- |
-| `plugin.task.node.<n>` | `mesh.node.<n>` | `dialtone-task status --json`: `serve_running`, `peer_count`, `state_hash` (skipped if not installed) |
-| `plugin.dispatch.node.<n>` | `mesh.node.<n>` | `dialtone task status --json` via plugin dispatch (skipped if not installed) |
 | `plugin.agent.node.<n>` | `mesh.node.<n>` | `dialtone-agent status` (skipped if not installed) |
-| `plugin.task.consistency` | `mesh.local.probe` (after all `plugin.task.node.*`) | Verifies `state_hash` matches across all online nodes with `dialtone-task` |
-| `plugin.task.stale` | (root) | Verifies `stale_count == 0` for active tasks via `dialtone-task status --json` |
-
-### GB-34 Agent Spec (`gb34`)
-
-| Check ID | Depends On | What It Checks |
-| :--- | :--- | :--- |
-| `gb34.spec.reject_missing_fields` | `mesh.local.status` | `dialtone-task add` with `--tag agent --node diag-nowhere` missing required fields (prompt/provider/model/effort) is rejected; cleans up immediately if unexpectedly accepted |
-| `gb34.logs.chunk` | `gb34.spec.reject_missing_fields` | Creates a tiny dummy `diagnostic` task (never tagged `agent`), appends a chunk via `dialtone-task log`, reads it back via `dialtone-task logs`, and cleans up even on failure |
-| `gb34.approve_deny` | `gb34.spec.reject_missing_fields` | Creates two dummy `diagnostic` tasks with `--perm deploy:diag-dummy` (never tagged `agent`): verifies `deny` pauses and records denial, verifies `approve` records approval, and cleans up both even on failure |
 
 ### GB-35 Channel Scope (`gb35`)
 
-Every live GB-35 check depends on `migration.dialtone.v060` (and `gb35.task.channel_separation` also depends on `migration.task.v050`), so on nodes still on pre-migration versions each check automatically returns `skipped` with `skip: awaits migration`. All 8 behaviors are also verified in unit tests (`TestDiagGB35FixtureChecks`) using throwaway Ed25519 manifests, `httptest` fixtures, isolated membership fixtures, 3+ MB streaming fixtures, and throwaway temp directories without touching any live `metal` daemon, channel key, `~/.dialtone` config, or membership.
+Every live GB-35 check depends on `migration.dialtone.v060`, so on nodes still on pre-migration versions each check automatically returns `skipped` with `skip: awaits migration`. All 7 behaviors are also verified in unit tests (`TestDiagGB35FixtureChecks`) using throwaway Ed25519 manifests, `httptest` fixtures, isolated membership fixtures, and 3+ MB streaming fixtures without touching any live `metal` daemon, channel key, `~/.dialtone` config, or membership.
 
 | Check ID | Depends On | What It Checks |
 | :--- | :--- | :--- |
@@ -118,14 +99,12 @@ Every live GB-35 check depends on `migration.dialtone.v060` (and `gb35.task.chan
 | `gb35.blob.membership` | `migration.dialtone.v060` | Verifies removed peer loses blob access (isolated fixture; never mutates live metal membership) |
 | `gb35.blob.stream_3mb` | `migration.dialtone.v060` | Verifies streaming blob share >= 3 MB with SHA-256 verification |
 | `gb35.logs.dialtone_log` | `migration.dialtone.v060` | Reads encrypted channel logs via `dialtone log --lines 20` |
-| `gb35.task.channel_separation` | `migration.dialtone.v060`, `migration.task.v050` | Verifies task store separation across channels in isolated temp directories |
 
-### RPC, Mac App & Dialtone Daemon (`rpc`, `macapp`, `dialtone`)
+### Mac App & Dialtone Daemon (`macapp`, `dialtone`)
 
 | Check ID | Depends On | What It Checks |
 | :--- | :--- | :--- |
-| `rpc.try_rpc.db_open_retry` | `mesh.local.status` | Concurrent `dialtone-task status --json` calls without `Database already open` errors; skipped with `not in a release yet` until `dialtone-task >= v0.4.1` or `DIAG_ENABLE_TRY_RPC_RETRY_CHECK=1` |
-| `macapp.version.rosie` | `mesh.node.rosie` | Read-only `plutil -convert json` check of installed Dialtone Mac app `Info.plist` on `rosie` over `metal` (returns `info` manual check if bundle not found) |
+| `macapp.version.rosie` | `mesh.node.rosie` | Read-only `plutil -convert json` check of installed `Dialtone.app` `Info.plist` on `rosie` over `metal` (returns `info` manual check if bundle not found) |
 | `dialtone.cli.version` | `mesh.local.probe` | Local `dialtone` CLI and daemon version/build hash |
 | `dialtone.daemon.node.<n>` | `mesh.node.<n>` | Remote `dialtone daemon status`, version, and uptime |
 | `dialtone.repo.tests` | `dialtone.cli.version` | Skipped unless `--run-dialtone-tests` is passed |
@@ -156,13 +135,11 @@ All diagnostic pages and APIs on `test.dialtone.earth` sit behind the existing o
 - `GET /api/diagnostics/latest`, `GET /api/diagnostics/history`, `GET /api/diagnostics/runs/<loop-id>`
 - `POST /api/diagnostics/runs`: publishes loop report and per-check logs
 
-## 5. Diagnostic Tasks Integration (`dialtone-task`)
+## 5. Failure Reporting & History
 
-- When a check fails, the runner searches open tasks tagged `diagnostic` with title `diag: <check-id> failing`.
-- If none exists, it creates one task with the latest `loop_id`, `test-id`, and redacted error.
-- If one already exists, it updates that same task (never creates duplicates).
-- When the check passes again, the open task is marked `done`.
-- Skipped, `pending`, and `info` checks never create or close diagnostic tasks.
+- Failing checks are recorded directly in each loop report (`checks[].error`, `checks[].summary`, and `summary.failed`), summarized in `history.json` / KV `diag:history` (`failed_check_ids`), and persisted in redacted per-check logs at `/logs/?test-id=<test-id>`.
+- Skipped, `pending`, and `info` checks never mark a loop failed.
+- The legacy `dialtone-task` integration was deprecated and removed on Dec 6, 2026.
 
 ## 6. Deploying & Running Always-On on `legion` (Requires Approval)
 

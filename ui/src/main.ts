@@ -1377,8 +1377,6 @@ type DiagCheckItem = {
   summary?: string;
   error?: string;
   details?: Record<string, unknown>;
-  task_id?: string;
-  task_action?: string;
 };
 
 type DiagLoopReport = {
@@ -1536,9 +1534,6 @@ async function refreshDiagnosticsPage(selectedLoopId: string): Promise<void> {
               c.details && typeof c.details.path === "string"
                 ? ` [path=${c.details.path}]`
                 : "";
-            const taskCol = c.task_id
-              ? `<code>${escapeHtml(c.task_id)}</code> <span class="c-dim">(${escapeHtml(c.task_action || "")})</span>`
-              : `<span class="c-dim">none</span>`;
             return `
               <tr data-diag-check="${escapeHtml(c.check_id)}" data-status="${escapeHtml(c.status)}">
                 <td>${diagStatusBadge(c.status)}</td>
@@ -1546,7 +1541,6 @@ async function refreshDiagnosticsPage(selectedLoopId: string): Promise<void> {
                 <td class="c-dim">${escapeHtml(deps)}</td>
                 <td>${c.duration_ms}ms</td>
                 <td class="diag-wrap-cell">${escapeHtml(detail + pathInfo)}</td>
-                <td>${taskCol}</td>
                 <td>${
                   href
                     ? `<a class="c-cf" href="${escapeHtml(href)}">log</a> | <a class="c-dim" href="${escapeHtml(rawHref)}" target="_blank" rel="noreferrer">raw</a>`
@@ -1565,7 +1559,7 @@ async function refreshDiagnosticsPage(selectedLoopId: string): Promise<void> {
             <div class="earth-table-scroll">
               <table class="earth-table">
                 <thead>
-                  <tr><th>STATUS</th><th>CHECK ID</th><th>DEPENDS ON</th><th>TIME</th><th>RESULT / PATH</th><th>DIAG TASK</th><th>LOGS</th></tr>
+                  <tr><th>STATUS</th><th>CHECK ID</th><th>DEPENDS ON</th><th>TIME</th><th>RESULT / PATH</th><th>LOGS</th></tr>
                 </thead>
                 <tbody>${rowsHtml}</tbody>
               </table>

@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -46,7 +45,6 @@ func isCloudVMNode(node string) bool {
 // DiagChecksConfig configures the real read-only diagnostic check DAG.
 type DiagChecksConfig struct {
 	DialtoneBin      string
-	TaskBin          string
 	DaemonAPIURL     string
 	DialtoneOrigin   string
 	MetalOrigin      string
@@ -99,9 +97,6 @@ type diagSharedRuntime struct {
 	nodeByName     map[string]meshNodeSnapshot
 	beatAge        map[string]int
 	beatOK         map[string]bool
-	taskHashes     map[string]string
-	taskPeers      map[string]int
-	taskVersions   map[string]string
 	agentVersions  map[string]string
 	daemonVersions map[string]string
 	gb35Manifest   *gb35ChannelManifest
@@ -112,9 +107,6 @@ func newDiagSharedRuntime() *diagSharedRuntime {
 		nodeByName:     map[string]meshNodeSnapshot{},
 		beatAge:        map[string]int{},
 		beatOK:         map[string]bool{},
-		taskHashes:     map[string]string{},
-		taskPeers:      map[string]int{},
-		taskVersions:   map[string]string{},
 		agentVersions:  map[string]string{},
 		daemonVersions: map[string]string{},
 	}
@@ -762,7 +754,6 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 
 	// Per-node mesh, plugin, and dialtone daemon checks.
 	var meshNodeCheckIDs []string
-	var taskCheckIDs []string
 	var daemonCheckIDs []string
 	for _, rawNode := range nodes {
 		node := strings.TrimSpace(rawNode)
@@ -770,12 +761,9 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 			continue
 		}
 		meshCheckID := "mesh.node." + node
-		taskCheckID := "plugin.task.node." + node
-		dispatchCheckID := "plugin.dispatch.node." + node
 		agentCheckID := "plugin.agent.node." + node
 		daemonCheckID := "dialtone.daemon.node." + node
 		meshNodeCheckIDs = append(meshNodeCheckIDs, meshCheckID)
-		taskCheckIDs = append(taskCheckIDs, taskCheckID)
 		daemonCheckIDs = append(daemonCheckIDs, daemonCheckID)
 
 		specs = append(specs,
@@ -873,141 +861,6 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 				},
 			},
 			// Category C: Plugins per node
-			DiagCheckSpec{
-				ID:        taskCheckID,
-				Category:  "plugins",
-				Title:     fmt.Sprintf("Plugin dialtone-task status on %s", node),
-				DependsOn: []string{meshCheckID},
-				Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-					rt.mu.RLock()
-					snap, hasSnap := rt.nodeByName[node]
-					rt.mu.RUnlock()
-					var snapPtr *meshNodeSnapshot
-					if hasSnap {
-						s := snap
-						snapPtr = &s
-					}
-					win := isWindowsPeer(node, snapPtr)
-					cmd := `if [ -x "$HOME/.dialtone/plugins/task/dialtone-task" ]; then "$HOME/.dialtone/plugins/task/dialtone-task" status --json; else echo "__DIAG_NOT_INSTALLED__"; fi`
-					if win {
-						cmd = `$p = Join-Path $env:USERPROFILE '.dialtone\plugins\task\dialtone-task.exe'; if (Test-Path $p) { & $p status --json } else { Write-Output '__DIAG_NOT_INSTALLED__' }`
-					}
-					execRes, rawOut, rawErr, execErr := runDialtoneExec(ctx, dialtoneBin, node, win, 20*time.Second, cmd)
-					outText := strings.TrimSpace(execRes.Stdout)
-					if strings.Contains(outText, "__DIAG_NOT_INSTALLED__") {
-						return DiagCheckOutcome{
-							Status:     DiagStatusSkipped,
-							SkipReason: fmt.Sprintf("dialtone-task not installed on %s", node),
-							Details:    map[string]any{"node": node, "installed": false},
-						}
-					}
-					if execErr != nil || execRes.ExitCode != 0 {
-						return DiagCheckOutcome{
-							Status: DiagStatusFail,
-							Error:  fmt.Sprintf("dialtone-task status failed on %s (exit=%d err=%v)", node, execRes.ExitCode, execErr),
-							Stdout: rawOut,
-							Stderr: rawErr,
-						}
-					}
-					var st struct {
-						Node         string `json:"node"`
-						ServeRunning bool   `json:"serve_running"`
-						PeerCount    int    `json:"peer_count"`
-						TaskCount    int    `json:"task_count"`
-						StaleCount   int    `json:"stale_count"`
-						StateHash    string `json:"state_hash"`
-					}
-					if err := json.Unmarshal([]byte(outText), &st); err != nil {
-						return DiagCheckOutcome{Status: DiagStatusFail, Error: "invalid dialtone-task status JSON: " + err.Error(), Stdout: outText, Stderr: execRes.Stderr}
-					}
-					details := map[string]any{
-						"node":          node,
-						"installed":     true,
-						"serve_running": st.ServeRunning,
-						"peer_count":    st.PeerCount,
-						"task_count":    st.TaskCount,
-						"stale_count":   st.StaleCount,
-						"state_hash":    st.StateHash,
-					}
-					if st.StateHash != "" {
-						rt.mu.Lock()
-						rt.taskHashes[node] = st.StateHash
-						rt.taskPeers[node] = st.PeerCount
-						rt.mu.Unlock()
-					}
-					if !st.ServeRunning || st.StateHash == "" {
-						return DiagCheckOutcome{
-							Status:  DiagStatusFail,
-							Error:   fmt.Sprintf("dialtone-task unhealthy on %s: serve_running=%v state_hash=%q", node, st.ServeRunning, st.StateHash),
-							Details: details,
-							Stdout:  outText,
-						}
-					}
-					shortHash := st.StateHash
-					if len(shortHash) > 12 {
-						shortHash = shortHash[:12]
-					}
-					return DiagCheckOutcome{
-						Status:  DiagStatusPass,
-						Summary: fmt.Sprintf("serve=true peers=%d tasks=%d hash=%s", st.PeerCount, st.TaskCount, shortHash),
-						Details: details,
-						Stdout:  outText,
-					}
-				},
-			},
-			DiagCheckSpec{
-				ID:        dispatchCheckID,
-				Category:  "plugins",
-				Title:     fmt.Sprintf("Plugin dispatch (dialtone task status) on %s", node),
-				DependsOn: []string{meshCheckID},
-				Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-					rt.mu.RLock()
-					snap, hasSnap := rt.nodeByName[node]
-					rt.mu.RUnlock()
-					var snapPtr *meshNodeSnapshot
-					if hasSnap {
-						s := snap
-						snapPtr = &s
-					}
-					win := isWindowsPeer(node, snapPtr)
-					cmd := `if [ -x "$HOME/.dialtone/plugins/task/dialtone-task" ] && [ -x "$HOME/.dialtone/bin/dialtone" ]; then "$HOME/.dialtone/bin/dialtone" task status --json; else echo "__DIAG_NOT_INSTALLED__"; fi`
-					if win {
-						cmd = `$p = Join-Path $env:USERPROFILE '.dialtone\plugins\task\dialtone-task.exe'; $d = Join-Path $env:USERPROFILE '.dialtone\bin\dialtone.exe'; if ((Test-Path $p) -and (Test-Path $d)) { & $d task status --json } else { Write-Output '__DIAG_NOT_INSTALLED__' }`
-					}
-					execRes, rawOut, rawErr, execErr := runDialtoneExec(ctx, dialtoneBin, node, win, 20*time.Second, cmd)
-					combined := execRes.Stdout + "\n" + execRes.Stderr
-					if strings.Contains(combined, "__DIAG_NOT_INSTALLED__") ||
-						strings.Contains(strings.ToLower(combined), "unknown argument") ||
-						strings.Contains(strings.ToLower(combined), "unknown action") {
-						return DiagCheckOutcome{
-							Status:     DiagStatusSkipped,
-							SkipReason: fmt.Sprintf("plugin dispatch (dialtone task) not installed on %s", node),
-							Details:    map[string]any{"node": node, "installed": false},
-						}
-					}
-					if execErr != nil || execRes.ExitCode != 0 {
-						return DiagCheckOutcome{
-							Status: DiagStatusFail,
-							Error:  fmt.Sprintf("dialtone task status failed on %s (exit=%d err=%v)", node, execRes.ExitCode, execErr),
-							Stdout: rawOut,
-							Stderr: rawErr,
-						}
-					}
-					var st struct {
-						ServeRunning bool   `json:"serve_running"`
-						StateHash    string `json:"state_hash"`
-					}
-					if err := json.Unmarshal([]byte(strings.TrimSpace(execRes.Stdout)), &st); err != nil || st.StateHash == "" {
-						return DiagCheckOutcome{Status: DiagStatusFail, Error: "dialtone task status did not return valid status JSON", Stdout: execRes.Stdout, Stderr: execRes.Stderr}
-					}
-					return DiagCheckOutcome{
-						Status:  DiagStatusPass,
-						Summary: fmt.Sprintf("dispatch ok (serve=%v)", st.ServeRunning),
-						Details: map[string]any{"node": node, "installed": true, "serve_running": st.ServeRunning},
-						Stdout:  execRes.Stdout,
-					}
-				},
-			},
 			DiagCheckSpec{
 				ID:        agentCheckID,
 				Category:  "plugins",
@@ -1189,68 +1042,8 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 		})
 	}
 
-	// Cross-node plugin.task.consistency check (runs after all per-node task checks).
+	// Category D: Dialtone CLI version & optional repo unit tests
 	specs = append(specs,
-		DiagCheckSpec{
-			ID:        "plugin.task.consistency",
-			Category:  "plugins",
-			Title:     "dialtone-task state_hash equality across nodes",
-			DependsOn: []string{"mesh.local.probe"},
-			After:     taskCheckIDs,
-			Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-				rt.mu.RLock()
-				hashes := make(map[string]string, len(rt.taskHashes))
-				peers := make(map[string]int, len(rt.taskPeers))
-				for k, v := range rt.taskHashes {
-					hashes[k] = v
-				}
-				for k, v := range rt.taskPeers {
-					peers[k] = v
-				}
-				rt.mu.RUnlock()
-
-				if len(hashes) == 0 {
-					return DiagCheckOutcome{
-						Status:     DiagStatusSkipped,
-						SkipReason: "no online nodes with dialtone-task installed",
-					}
-				}
-				unique := map[string][]string{}
-				for node, h := range hashes {
-					unique[h] = append(unique[h], node)
-				}
-				for h := range unique {
-					sort.Strings(unique[h])
-				}
-				details := map[string]any{
-					"nodes_compared": len(hashes),
-					"hashes_by_node": hashes,
-					"peers_by_node":  peers,
-				}
-				if len(unique) > 1 {
-					return DiagCheckOutcome{
-						Status:  DiagStatusFail,
-						Error:   fmt.Sprintf("state_hash diverged across %d nodes (%d distinct hashes)", len(hashes), len(unique)),
-						Details: details,
-					}
-				}
-				var onlyHash string
-				for h := range unique {
-					onlyHash = h
-				}
-				short := onlyHash
-				if len(short) > 12 {
-					short = short[:12]
-				}
-				return DiagCheckOutcome{
-					Status:  DiagStatusPass,
-					Summary: fmt.Sprintf("all %d node(s) match state_hash=%s", len(hashes), short),
-					Details: details,
-				}
-			},
-		},
-		buildStaleTasksCheckSpec(cfg.TaskBin),
-		// Category D: Dialtone CLI version & optional repo unit tests
 		DiagCheckSpec{
 			ID:        "dialtone.cli.version",
 			Category:  "dialtone",
@@ -1316,70 +1109,4 @@ func BuildDiagnosticDAG(cfg DiagChecksConfig) []DiagCheckSpec {
 	specs = appendCoverageChecks(specs, cfg, rt, dialtoneBin, daemonAPI, httpClient, nodes, daemonCheckIDs)
 
 	return specs
-}
-
-func buildStaleTasksCheckSpec(taskBinOverride string) DiagCheckSpec {
-	return DiagCheckSpec{
-		ID:       "plugin.task.stale",
-		Category: "plugins",
-		Title:    "dialtone-task stale active task count",
-		Run: func(ctx context.Context, _ map[string]DiagCheckResult) DiagCheckOutcome {
-			bin := strings.TrimSpace(taskBinOverride)
-			if bin == "" {
-				bin = defaultDiagTaskBinary()
-			}
-			if bin == "" || !fileExists(bin) {
-				return DiagCheckOutcome{
-					Status:     DiagStatusSkipped,
-					SkipReason: "local dialtone-task binary not installed",
-					Details:    map[string]any{"installed": false},
-				}
-			}
-			stdout, stderr, exitCode, err := runBoundedCommand(ctx, 15*time.Second, bin, "status", "--json")
-			if err != nil || exitCode != 0 {
-				return DiagCheckOutcome{
-					Status: DiagStatusFail,
-					Error:  fmt.Sprintf("dialtone-task status --json failed (exit=%d err=%v)", exitCode, err),
-					Stdout: stdout,
-					Stderr: stderr,
-				}
-			}
-			var st struct {
-				Node         string `json:"node"`
-				ServeRunning bool   `json:"serve_running"`
-				TaskCount    int    `json:"task_count"`
-				StaleCount   int    `json:"stale_count"`
-				StateHash    string `json:"state_hash"`
-			}
-			if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil {
-				return DiagCheckOutcome{
-					Status: DiagStatusFail,
-					Error:  "invalid dialtone-task status JSON: " + err.Error(),
-					Stdout: stdout,
-					Stderr: stderr,
-				}
-			}
-			details := map[string]any{
-				"node":          st.Node,
-				"serve_running": st.ServeRunning,
-				"task_count":    st.TaskCount,
-				"stale_count":   st.StaleCount,
-				"state_hash":    st.StateHash,
-			}
-			if st.StaleCount > 0 {
-				return DiagCheckOutcome{
-					Status:  DiagStatusFail,
-					Error:   fmt.Sprintf("%d stale active task(s) overdue for update", st.StaleCount),
-					Details: details,
-					Stdout:  stdout,
-				}
-			}
-			return DiagCheckOutcome{
-				Status:  DiagStatusPass,
-				Summary: fmt.Sprintf("0 stale active tasks (total=%d)", st.TaskCount),
-				Details: details,
-				Stdout:  stdout,
-			}
-		},
-	}
 }

@@ -37,12 +37,10 @@ Flags for "cloud serve":
   --data-dir <path>        Directory for local logs and diagnostics (default: repo root or ~/.dialtone-earth)
   --nodes <csv>            Comma-separated cloud VM nodes (default: vm-us,vm-eu,vm-asia)
   --dialtone-bin <path>    Path to dialtone CLI binary (default: ~/.dialtone/bin/dialtone)
-  --task-bin <path>        Path to dialtone-task binary (default: ~/.dialtone/plugins/task/dialtone-task)
   --diag-interval <dur>    Periodic cloud-only diagnostic interval (default: 10m; 0 disables background loop)
   --publish-url <url>      Optional URL to publish diagnostic reports (e.g. https://test.dialtone.earth)
   --publish-live           Explicitly allow publishing to a non-localhost URL
   --live-token-file <path> Path to LIVE_CONTROL_TOKEN file for --publish-live
-  --no-tasks               Disable dialtone-task mutations from diagnostic loops (default: true)
 `
 
 var (
@@ -70,12 +68,10 @@ type CloudServerConfig struct {
 	DataDir        string
 	Nodes          []string
 	DialtoneBin    string
-	TaskBin        string
 	DiagInterval   time.Duration
 	PublishURL     string
 	PublishLive    bool
 	LiveToken      string
-	NoTasks        bool
 	HTTPClient     *http.Client
 	DiagRunnerFunc func(ctx context.Context) (*DiagLoopReport, error)
 }
@@ -136,12 +132,10 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 	dataDirFlag := fs.String("data-dir", "", "Directory for local logs/diag output")
 	nodesCSV := fs.String("nodes", strings.Join(defaultCloudFleetNodes, ","), "Comma-separated cloud VM nodes")
 	dialtoneBin := fs.String("dialtone-bin", "", "Path to dialtone CLI binary")
-	taskBin := fs.String("task-bin", "", "Path to dialtone-task binary")
 	diagInterval := fs.Duration("diag-interval", 10*time.Minute, "Periodic cloud-only diagnostic interval (0 disables)")
 	publishURL := fs.String("publish-url", "", "Optional target URL to publish diagnostic reports")
 	publishLive := fs.Bool("publish-live", false, "Allow publishing diagnostic reports to non-localhost URL")
 	liveTokenFile := fs.String("live-token-file", "", "Path to LIVE_CONTROL_TOKEN file for --publish-live")
-	noTasks := fs.Bool("no-tasks", true, "Disable dialtone-task mutations from diagnostic loops")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -194,12 +188,10 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 		DataDir:      dataDir,
 		Nodes:        nodes,
 		DialtoneBin:  strings.TrimSpace(*dialtoneBin),
-		TaskBin:      strings.TrimSpace(*taskBin),
 		DiagInterval: *diagInterval,
 		PublishURL:   strings.TrimSpace(*publishURL),
 		PublishLive:  *publishLive,
 		LiveToken:    liveToken,
-		NoTasks:      *noTasks,
 	})
 	if err != nil {
 		return err
@@ -590,7 +582,6 @@ func (s *cloudOriginServer) buildTestsState() testState {
 	if rep == nil {
 		specs := BuildDiagnosticDAG(DiagChecksConfig{
 			DialtoneBin:  s.cfg.DialtoneBin,
-			TaskBin:      s.cfg.TaskBin,
 			DaemonAPIURL: s.cfg.MeshOrigin,
 			Nodes:        s.cfg.Nodes,
 			CloudOnly:    true,
@@ -701,7 +692,6 @@ func (s *cloudOriginServer) executeOneCloudDiag(ctx context.Context, stdout, std
 
 	specs := BuildDiagnosticDAG(DiagChecksConfig{
 		DialtoneBin:  s.cfg.DialtoneBin,
-		TaskBin:      s.cfg.TaskBin,
 		DaemonAPIURL: s.cfg.MeshOrigin,
 		Nodes:        s.cfg.Nodes,
 		CloudOnly:    true,
@@ -714,12 +704,6 @@ func (s *cloudOriginServer) executeOneCloudDiag(ctx context.Context, stdout, std
 	})
 	if err != nil {
 		return nil, err
-	}
-	if !s.cfg.NoTasks {
-		store := &CLIDiagTaskStore{BinPath: s.cfg.TaskBin}
-		if fileExists(store.bin()) {
-			_ = SyncDiagTasks(ctx, store, report)
-		}
 	}
 	if err := PersistDiagReportLocally(s.cfg.DataDir, report, defaultDiagHistoryMax); err != nil {
 		return report, err
