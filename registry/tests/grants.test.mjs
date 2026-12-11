@@ -550,3 +550,46 @@ test("cf_token mints <=1h Cloudflare child token sealed with AUTHBOX1 and appear
   assert.equal(decrypted.access_token, "cf_child_ephemeral_token_value");
   assert.equal(decrypted.token_id, "cf_tok_12345");
 });
+
+test("test.dialtone.earth renders /metal/admin directly and falls back to Edge UI on Cloudflare error 1003", async () => {
+  const kv = makeKv();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-secret-token-12345678",
+    DIALTONE_AUTH_TOKENS: kv,
+    MESH_ORIGINS_MAP: JSON.stringify({
+      "test.dialtone.earth": "http://203.0.113.10:8790",
+    }),
+  };
+  const deps = {
+    nowSec: () => 1_780_000_100,
+    fetchImpl: async () =>
+      new Response("error code: 1003", {
+        status: 403,
+        headers: { "Content-Type": "text/plain" },
+      }),
+  };
+
+  const stagingHome = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(stagingHome.status, 200);
+  const homeHtml = await stagingHome.text();
+  assert.doesNotMatch(homeHtml, /error code: 1003/);
+
+  const stagingAdmin = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/metal/admin", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(stagingAdmin.status, 200);
+  const adminHtml = await stagingAdmin.text();
+  assert.match(adminHtml, /TEMPORARY GRANTS &amp; NODE LOCKOUT/);
+});
+
