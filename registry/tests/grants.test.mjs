@@ -440,3 +440,113 @@ test("/releases/<repo>/latest and channel/test/latest redirect 302 to /tag/<tag>
     "https://dialtone.earth/releases/dialtone/channel/test/tag/v0.6.8-rc.1",
   );
 });
+
+test("cf_token mints <=1h Cloudflare child token sealed with AUTHBOX1 and appears on /metal/admin", async () => {
+  const kv = makeKv();
+  const x25519 = await crypto.webcrypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const vmPubRaw = new Uint8Array(await crypto.webcrypto.subtle.exportKey("raw", x25519.publicKey));
+  const vmAuthPub = `authpub1_${b64u(vmPubRaw)}`;
+  const emails = [];
+  let cfPayloadSeen = null;
+
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-secret-token-12345678",
+    DIALTONE_AUTH_TOKENS: kv,
+    CF_MINTER_PARENT_TOKEN: "cf-parent-edit-tokens-only",
+    CF_MINTER_POLICY_MAP: JSON.stringify({
+      "cf:dialtone-earth-test": {
+        name: "dialtone-earth-test-staging",
+        policies: [{ effect: "allow", resources: { "com.cloudflare.api.account.*": "*" } }],
+      },
+    }),
+  };
+
+  const deps = {
+    sendEmail: async (p) => emails.push(p),
+    nowSec: () => 1797027000,
+    fetchImpl: async (input, init) => {
+      assert.equal(String(input), "https://api.cloudflare.com/client/v4/user/tokens");
+      cfPayloadSeen = JSON.parse(String(init?.body || "{}"));
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: {
+            id: "cf_tok_12345",
+            value: "cf_child_ephemeral_token_value",
+            expires_on: cfPayloadSeen.expires_on,
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  };
+
+  const verifier = crypto.randomBytes(32).toString("hex");
+  const challenge = sha256B64u(verifier);
+  const reqResp = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/api/grants/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: "b".repeat(64),
+        node_name: "cloud-agent",
+        channel: "metal",
+        grant_type: "cf_token",
+        scope: "cf:dialtone-earth-test",
+        ttl_sec: 1800,
+        code_challenge: challenge,
+        x25519_pubkey: vmAuthPub,
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(reqResp.status, 200);
+  const { grant_id } = await reqResp.json();
+  const clickToken = emails[0].text.match(/token=([a-f0-9]+)/)[1];
+
+  const approveResp = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/auth/grant", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0" },
+      body: new URLSearchParams({ token: clickToken, decision: "approve" }).toString(),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(approveResp.status, 200);
+  assert.ok(cfPayloadSeen?.expires_on, "CF child token must include expires_on");
+
+  // /metal/admin renders the active grant + Revoke Node button
+  const adminPage = await handleGatewayRequest(
+    new Request("https://dialtone.earth/metal/admin", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(adminPage.status, 200);
+  const adminHtml = await adminPage.text();
+  assert.match(adminHtml, /TEMPORARY GRANTS &amp; NODE LOCKOUT/);
+  assert.match(adminHtml, /cf:dialtone-earth-test/);
+  assert.match(adminHtml, /Revoke Node/);
+
+  // Poll returns AUTHBOX1-sealed CF child token and VM decrypts it cleanly
+  const pollResp = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(pollResp.status, 200);
+  const data = await pollResp.json();
+  const decrypted = JSON.parse(
+    await openAuthBox1(x25519.privateKey, vmPubRaw, Buffer.from(data.sealed_payload_b64, "base64")),
+  );
+  assert.equal(decrypted.access_token, "cf_child_ephemeral_token_value");
+  assert.equal(decrypted.token_id, "cf_tok_12345");
+});

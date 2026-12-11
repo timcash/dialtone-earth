@@ -30,6 +30,10 @@ export interface GrantsEnv extends MagicLinkEnv, RbacEnv {
   GCP_MINTER_SA_JSON?: string;
   /** Optional JSON map of scope/project alias -> target GCP service account email to impersonate. */
   GCP_MINTER_TARGET_MAP?: string;
+  /** Optional Cloudflare parent token with ONLY "API Tokens: Edit" permission for minting <=1h child tokens. */
+  CF_MINTER_PARENT_TOKEN?: string;
+  /** Optional JSON map of scope alias -> { name, policies } allowlisted for Cloudflare child token minting. */
+  CF_MINTER_POLICY_MAP?: string;
 }
 
 export interface GrantsDeps extends MagicLinkDeps {
@@ -440,6 +444,86 @@ async function mintShortLivedGcpToken(
   };
 }
 
+async function mintShortLivedCfToken(
+  env: GrantsEnv,
+  scopeSpec: string,
+  nodeName: string,
+  ttlSec: number,
+  nowSec: number,
+  fetchImpl: typeof fetch,
+): Promise<{ access_token: string; token_id: string; expires_on: string; scope: string } | null> {
+  const parent = (env.CF_MINTER_PARENT_TOKEN ?? "").trim();
+  if (!parent) return null;
+
+  let policyMap: Record<string, { name?: string; policies: unknown[] }> = {};
+  if (env.CF_MINTER_POLICY_MAP) {
+    policyMap = JSON.parse(env.CF_MINTER_POLICY_MAP) as typeof policyMap;
+  }
+  const entry = policyMap[scopeSpec];
+  if (!entry || !Array.isArray(entry.policies) || entry.policies.length === 0) {
+    throw new Error(`Cloudflare scope '${scopeSpec}' is not allowlisted in CF_MINTER_POLICY_MAP`);
+  }
+
+  const clampedTtl = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, ttlSec));
+  const expiresOn = new Date((nowSec + clampedTtl) * 1000).toISOString();
+  const resp = await fetchImpl("https://api.cloudflare.com/client/v4/user/tokens", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${parent}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      name: `${entry.name || scopeSpec} (${nodeName})`,
+      policies: entry.policies,
+      expires_on: expiresOn,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Cloudflare child token mint failed: HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as {
+    success?: boolean;
+    result?: { id?: string; value?: string; expires_on?: string };
+  };
+  if (!data.success || !data.result?.value) {
+    throw new Error("Cloudflare child token API returned no token value");
+  }
+  return {
+    access_token: data.result.value,
+    token_id: data.result.id || "",
+    expires_on: data.result.expires_on || expiresOn,
+    scope: scopeSpec,
+  };
+}
+
+/** List active non-expired grants across one or more channels (metadata only — zero secret bytes). */
+export async function listActiveGrantsForChannels(
+  kv: MagicLinkEnv["DIALTONE_AUTH_TOKENS"],
+  channels: string[],
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<ActiveGrantSummary[]> {
+  if (!kv) return [];
+  const out: ActiveGrantSummary[] = [];
+  const seen = new Set<string>();
+  for (const ch of channels) {
+    const raw = await kv.get(`${GRANT_ACTIVE_INDEX_PREFIX}${ch}`);
+    if (!raw) continue;
+    try {
+      const list = JSON.parse(raw) as ActiveGrantSummary[];
+      for (const item of list) {
+        if (!item?.grant_id || seen.has(item.grant_id)) continue;
+        if (Date.parse(item.expires_at) > nowSec * 1000) {
+          seen.add(item.grant_id);
+          out.push(item);
+        }
+      }
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  return out;
+}
+
 async function sendGrantEmail(
   env: GrantsEnv,
   deps: GrantsDeps,
@@ -840,6 +924,43 @@ export async function handleGrantsRoute(opts: {
             renderGrantConfirmPage({
               valid: false,
               error: `Token mint failed: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+            502,
+            securityHeaders,
+          );
+        }
+      } else if (rec.grant_type === "cf_token" && env.CF_MINTER_PARENT_TOKEN) {
+        if (!rec.x25519_pubkey) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Request missing ephemeral x25519_pubkey required to seal short-lived Cloudflare token",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        try {
+          const minted = await mintShortLivedCfToken(
+            env,
+            rec.scope,
+            rec.node_name,
+            rec.ttl_sec,
+            nowSec,
+            fetchImpl,
+          );
+          if (minted) {
+            const sealed = await sealAuthBox1(
+              rec.x25519_pubkey,
+              new TextEncoder().encode(JSON.stringify(minted)),
+            );
+            rec.sealed_payload_b64 = b64Encode(sealed);
+          }
+        } catch (err) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: `Cloudflare token mint failed: ${err instanceof Error ? err.message : String(err)}`,
             }),
             502,
             securityHeaders,

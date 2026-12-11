@@ -4,6 +4,7 @@ import {
   type SendEmailPayload,
 } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
+import { listActiveGrantsForChannels, type ActiveGrantSummary } from "./grants.ts";
 import {
   handleLanesApi,
   readLaneManifest,
@@ -377,6 +378,7 @@ function renderAdminHtml(opts: {
   isSuperuserPage: boolean;
   allChannels: RbacChannel[];
   devices: Array<{ device_id: string; email: string; device_name: string; channel: string; created_at: string }>;
+  grants: ActiveGrantSummary[];
   actorEmail: string;
 }): string {
   const slug = opts.channel.slug;
@@ -394,6 +396,19 @@ function renderAdminHtml(opts: {
         <td class="action-cell"><button class="rm-member secondary" data-email="${escapeHtml(m.email)}">Remove</button></td>
       </tr>`;
     })
+    .join("");
+
+  const grantRows = opts.grants
+    .map(
+      (g) => `<tr>
+      <td data-label="NODE"><strong>${escapeHtml(g.node_name)}</strong> <code class="muted">${escapeHtml(g.node_id.slice(0, 12))}...</code></td>
+      <td data-label="CHANNEL"><code>${escapeHtml(g.channel)}</code></td>
+      <td data-label="TYPE">${escapeHtml(g.grant_type)}</td>
+      <td data-label="SCOPE"><code>${escapeHtml(g.scope)}</code></td>
+      <td data-label="EXPIRES" class="muted">${escapeHtml(g.expires_at)}</td>
+      <td class="action-cell"><button class="rm-grant secondary" data-grant-id="${escapeHtml(g.grant_id)}" data-node-id="${escapeHtml(g.node_id)}" data-channel="${escapeHtml(g.channel)}">${g.status === "revoked" ? "Revoked" : "Revoke Node"}</button></td>
+    </tr>`,
+    )
     .join("");
 
   const deviceRows = opts.devices
@@ -482,6 +497,16 @@ function renderAdminHtml(opts: {
     </form>
   </section>
   <section class="card">
+    <h2>TEMPORARY GRANTS &amp; NODE LOCKOUT (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
+    <p class="muted">Active time-limited cloud/channel grants approved via 1-tap email. Clicking Revoke locks out the node immediately.</p>
+    <div class="table-wrap">
+    <table class="mobile-cards">
+      <thead><tr><th>NODE</th><th>CHANNEL</th><th>TYPE</th><th>SCOPE</th><th>EXPIRES</th><th>ACTION</th></tr></thead>
+      <tbody>${grantRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No active temporary grants.</td></tr>'}</tbody>
+    </table>
+    </div>
+  </section>
+  <section class="card">
     <h2>CLI DEVICES (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
     <div class="table-wrap">
     <table class="mobile-cards">
@@ -513,6 +538,13 @@ function renderAdminHtml(opts: {
   });
   document.querySelectorAll('.rm-member').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/members?email=' + encodeURIComponent(b.dataset.email), 'DELETE'));
+  });
+  document.querySelectorAll('.rm-grant').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/grants/revoke', 'POST', {
+      channel: b.dataset.channel || slug,
+      grant_id: b.dataset.grantId,
+      node_id: b.dataset.nodeId,
+    }));
   });
   document.querySelectorAll('.rm-device').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/devices?device_id=' + encodeURIComponent(b.dataset.id), 'DELETE'));
@@ -1208,12 +1240,16 @@ export async function handlePlatformRoute({
       slug === SUPERUSER_CHANNEL
         ? allDevices
         : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
+    const allChannels = Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug));
+    const grantChannels = slug === SUPERUSER_CHANNEL ? allChannels.map((c) => c.slug) : [slug];
+    const activeGrants = await listActiveGrantsForChannels(kv, grantChannels, nowSec);
     return htmlResp(
       renderAdminHtml({
         channel: ch,
         isSuperuserPage: slug === SUPERUSER_CHANNEL,
-        allChannels: Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug)),
+        allChannels,
         devices: visibleDevices,
+        grants: activeGrants,
         actorEmail: ident.email,
       }),
       200,
