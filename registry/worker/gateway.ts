@@ -7,6 +7,7 @@ import {
 } from "./auth.ts";
 import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
 import { handleEnrollRoute } from "./enroll.ts";
+import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
 import { handlePlatformRoute } from "./platform.ts";
@@ -27,7 +28,7 @@ export interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
 }
 
-export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv {
+export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv, GrantsEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
@@ -104,6 +105,19 @@ export async function handleGatewayRequest(
   const verifyJwt = deps.verifyJwt ?? verifyCloudflareAccessJwt;
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
+
+  if (url.pathname === "/auth/grant" || url.pathname.startsWith("/api/grants/")) {
+    const grantResp = await handleGrantsRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      deps,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (grantResp) {
+      return grantResp;
+    }
+  }
 
   if (
     url.pathname === "/login" ||

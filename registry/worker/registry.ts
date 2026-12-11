@@ -1110,10 +1110,46 @@ export async function handleRegistryRoute(
   }
 
   // Public dialtone auto-updater & installer download endpoints:
+  //   GET /releases/<repo>/latest                                   (302 -> /releases/<repo>/tag/<tag>)
+  //   GET /releases/<repo>/channel/<channel>/latest                 (302 -> /releases/<repo>/channel/<channel>/tag/<tag>)
   //   GET /releases/<repo>/latest/download/<asset>
   //   GET /releases/<repo>/channel/<channel>/latest/download/<asset>
   //   GET /releases/<repo>/channel/<channel>/download/<tag>/<asset>
   //   GET /releases/<repo>/download/<tag>/<asset>  (and <asset>.sha256)
+  const relChannelLatestRedirect =
+    /^\/releases\/([^/]+)\/channel\/([^/]+)\/latest\/?$/.exec(path);
+  if (relChannelLatestRedirect && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relChannelLatestRedirect[1];
+    const channel = relChannelLatestRedirect[2].toLowerCase();
+    if (!REPO_RE.test(repo) || !CHANNEL_RE.test(channel)) {
+      return jsonResp({ error: "Invalid repo or channel" }, 400, securityHeaders);
+    }
+    const tag = await resolveLatestTagForRepo(repo, channel);
+    if (!tag) {
+      return jsonResp({ error: `No release published on channel ${channel}` }, 404, securityHeaders);
+    }
+    const headers = new Headers(securityHeaders);
+    headers.set("Location", `${url.origin}/releases/${repo}/channel/${channel}/tag/${tag}`);
+    headers.set("Cache-Control", "no-store");
+    return new Response(null, { status: 302, headers });
+  }
+
+  const relLatestRedirect = /^\/releases\/([^/]+)\/latest\/?$/.exec(path);
+  if (relLatestRedirect && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relLatestRedirect[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo" }, 400, securityHeaders);
+    }
+    const tag = await resolveLatestTagForRepo(repo);
+    if (!tag) {
+      return jsonResp({ error: "No release published" }, 404, securityHeaders);
+    }
+    const headers = new Headers(securityHeaders);
+    headers.set("Location", `${url.origin}/releases/${repo}/tag/${tag}`);
+    headers.set("Cache-Control", "no-store");
+    return new Response(null, { status: 302, headers });
+  }
+
   const relChannelLatestMatch =
     /^\/releases\/([^/]+)\/channel\/([^/]+)\/latest\/download\/([^/]+)$/.exec(path);
   if (relChannelLatestMatch && request.method === "GET") {
