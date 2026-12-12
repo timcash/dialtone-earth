@@ -162,6 +162,22 @@ type AppState = {
   robotChatBanner: string | null;
   robotChatError: string | null;
   robotChatData: RobotChatStatePayload | null;
+  agentAccessOpen: boolean;
+  agentTokens: Array<{
+    session_id: string;
+    principal: string;
+    agent_name: string;
+    channel: string;
+    status: string;
+    effective_scopes: string[];
+    expires_at: string;
+    ttl_remaining_sec: number;
+    verify_code?: string;
+    rotation_count: number;
+  }>;
+  agentBanner: string | null;
+  agentError: string | null;
+  agentMintedSnippet: string | null;
   cameraOpen: boolean;
   cameraPolicyCode: string;
   cameraDraftCode: string;
@@ -224,6 +240,11 @@ const state: AppState = {
   robotChatBanner: null,
   robotChatError: null,
   robotChatData: null,
+  agentAccessOpen: false,
+  agentTokens: [],
+  agentBanner: null,
+  agentError: null,
+  agentMintedSnippet: null,
   cameraOpen: false,
   cameraPolicyCode: CAMERA_PRESETS[0].code,
   cameraDraftCode: CAMERA_PRESETS[0].code,
@@ -1146,13 +1167,13 @@ function mountShell(): void {
   app.innerHTML = `
     <main class="hud-shell app-wm-shell">
       <div class="globe-parking" id="globe-parking" hidden></div>
-      <div class="top-right-profile-dock" id="user-profile-dock" aria-label="User profile"></div>
       <section class="app-window-grid earth-split-grid" id="app-window-grid" data-testid="split-grid"></section>
       <section class="config-page" id="config-page" aria-label="Menu and workspace configuration" data-testid="config-page" hidden></section>
       <section class="config-page profile-page" id="profile-page" aria-label="User profile and identity" data-testid="profile-page" hidden></section>
       <section class="config-page robot-chat-page" id="robot-chat-page" aria-label="Robot Chat and P0 Video Control" data-testid="robot-chat-page" hidden></section>
+      <section class="config-page agent-access-page" id="agent-access-page" aria-label="LLM Agent Access and Scoped Tokens" data-testid="agent-access-page" hidden></section>
       <section class="config-page camera-page" id="camera-page" aria-label="Camera TypeScript studio" data-testid="camera-page" hidden></section>
-      <footer class="app-bottom-bar" id="bottom-table-dock" aria-label="Workspace bar"></footer>
+      <footer class="app-bottom-bar" id="bottom-table-dock" aria-label="Workspace bottom bar"></footer>
     </main>
   `;
 
@@ -1198,7 +1219,10 @@ function renderAll(): void {
 
   const shell = app.querySelector<HTMLElement>(".hud-shell");
   if (shell) {
-    shell.classList.toggle("is-config-open", state.configOpen || state.profileOpen || state.robotChatOpen || state.cameraOpen);
+    shell.classList.toggle(
+      "is-config-open",
+      state.configOpen || state.profileOpen || state.robotChatOpen || state.agentAccessOpen || state.cameraOpen,
+    );
   }
 
   // Park live WebGL globe before rebuilding window DOM so canvas is NEVER destroyed
@@ -1208,10 +1232,10 @@ function renderAll(): void {
   }
 
   renderWindowGrid();
-  renderProfileDock();
   renderConfigPage();
   renderProfilePage();
   renderRobotChatPage();
+  renderAgentAccessPage();
   renderCameraPage();
   renderBottomBar();
   bindInteractions();
@@ -1674,8 +1698,16 @@ function renderConfigPage(): void {
       </button>`
     : "";
 
+  const llmAccessTileHtml = state.session.authenticated
+    ? `<button type="button" class="big-tile-btn is-accent" data-action="open-agent-access" data-testid="menu-llm-access">
+        <span class="big-tile-title">LLM Access &amp; Tokens</span>
+        <span class="big-tile-sub">Mint invites, approve, timeout, rotate &amp; revoke</span>
+      </button>`
+    : "";
+
   const quickTableLinksHtml =
     robotChatTileHtml +
+    llmAccessTileHtml +
     [
       { kind: "hosts" as TableQuery, label: "Peers", sub: "Mesh nodes & RTT" },
       { kind: "agents" as TableQuery, label: "Agents", sub: "Active agents table" },
@@ -1779,34 +1811,208 @@ function renderConfigPage(): void {
   `;
 }
 
-function renderProfileDock(): void {
-  const dockEl = app.querySelector<HTMLElement>("#user-profile-dock");
-  if (!dockEl) return;
+async function refreshAgentTokens(): Promise<void> {
+  if (!state.session.authenticated) return;
+  try {
+    const resp = await fetch("/api/agent/tokens", { cache: "no-store" });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      tokens?: AppState["agentTokens"];
+      error?: string;
+    };
+    if (resp.ok && Array.isArray(data.tokens)) {
+      state.agentTokens = data.tokens;
+      state.agentError = null;
+    } else {
+      state.agentError = data.error || `HTTP ${resp.status}`;
+    }
+  } catch (err) {
+    state.agentError = err instanceof Error ? err.message : "Failed to load LLM tokens";
+  }
+  renderAll();
+}
 
-  const email = state.session.email || state.session.subject || "";
-  const isAuthed = state.session.authenticated && Boolean(email);
-  const initial = isAuthed ? email.charAt(0).toUpperCase() : "?";
-  const label = isAuthed
-    ? email.split("@")[0]
-    : "Sign In";
-  const roleBadge = state.session.is_superuser
-    ? `<span class="profile-role-dot is-super" title="Superuser"></span>`
-    : isAuthed
-      ? `<span class="profile-role-dot is-user" title="Signed in"></span>`
-      : "";
-  const pending = state.session.pending_approvals ?? 0;
-  const pendingBadge =
-    pending > 0
-      ? `<span class="profile-pending-badge" data-testid="profile-pending-badge">${pending}</span>`
-      : "";
+async function mutateAgentToken(
+  sessionId: string,
+  action: "approve" | "deny" | "extend" | "rotate" | "revoke",
+  payload: Record<string, unknown> = {},
+): Promise<void> {
+  try {
+    const resp = await fetch(`/api/agent/tokens/${encodeURIComponent(sessionId)}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      token?: string;
+      error?: string;
+    };
+    if (resp.ok) {
+      state.agentError = null;
+      state.agentBanner = data.token
+        ? `Rotated ${sessionId} — new token issued (copy once): ${data.token}`
+        : `Session ${sessionId}: ${action} succeeded.`;
+    } else {
+      state.agentError = data.error || `HTTP ${resp.status}`;
+    }
+  } catch (err) {
+    state.agentError = err instanceof Error ? err.message : `Action ${action} failed`;
+  }
+  await refreshAgentTokens();
+}
 
-  dockEl.innerHTML = `
-    <button type="button" class="user-profile-fab ${state.profileOpen ? "is-active" : ""}" data-action="open-profile" data-testid="user-profile-btn" aria-label="User Profile">
-      <span class="profile-avatar">${escapeHtml(initial)}</span>
-      <span class="profile-label">${escapeHtml(label)}</span>
-      ${roleBadge}
-      ${pendingBadge}
-    </button>
+async function mintAgentInvite(opts: {
+  agentName: string;
+  channel: string;
+  bundle: string;
+  vaultService: string;
+  ttlSec: number;
+}): Promise<void> {
+  try {
+    const body: Record<string, unknown> = {
+      agent_name: opts.agentName.trim() || "llm-helper",
+      channel: opts.channel || "metal",
+      bundles: opts.bundle ? [opts.bundle] : [],
+      ttl_sec: opts.ttlSec || 3600,
+      mode: "invite",
+    };
+    if (opts.vaultService.trim()) {
+      body.vault_services = [opts.vaultService.trim().toLowerCase()];
+    }
+    const resp = await fetch("/api/agent/auth/mint", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      invite_code?: string;
+      prompt_snippet?: string;
+      error?: string;
+    };
+    if (resp.ok) {
+      state.agentError = null;
+      state.agentBanner = `Minted one-time invite ${data.invite_code || ""}`;
+      state.agentMintedSnippet = data.prompt_snippet || data.invite_code || null;
+    } else {
+      state.agentError = data.error || `HTTP ${resp.status}`;
+    }
+  } catch (err) {
+    state.agentError = err instanceof Error ? err.message : "Mint failed";
+  }
+  await refreshAgentTokens();
+}
+
+function renderAgentAccessPage(): void {
+  const el = app.querySelector<HTMLElement>("#agent-access-page");
+  if (!el) return;
+  if (!state.agentAccessOpen) {
+    el.innerHTML = "";
+    el.hidden = true;
+    return;
+  }
+
+  const activeCh = state.session.channel || "metal";
+  const rowsHtml =
+    state.agentTokens.length > 0
+      ? state.agentTokens
+          .map((t) => {
+            const ttlMin = Math.max(0, Math.round((t.ttl_remaining_sec || 0) / 60));
+            const statusClass =
+              t.status === "active"
+                ? "is-live"
+                : t.status === "pending"
+                  ? "is-warn"
+                  : "is-sim";
+            const actionsHtml =
+              t.status === "pending"
+                ? `<button type="button" class="tbl-chip big-btn is-active" data-agent-action="approve" data-session-id="${escapeHtml(t.session_id)}">Approve</button>
+                   <button type="button" class="tbl-chip big-btn" data-agent-action="deny" data-session-id="${escapeHtml(t.session_id)}">Deny</button>`
+                : t.status === "active"
+                  ? `<button type="button" class="tbl-chip big-btn" data-agent-action="extend" data-session-id="${escapeHtml(t.session_id)}">+1h</button>
+                     <button type="button" class="tbl-chip big-btn" data-agent-action="rotate" data-session-id="${escapeHtml(t.session_id)}">Rotate</button>
+                     <button type="button" class="tbl-chip big-btn" data-agent-action="revoke" data-session-id="${escapeHtml(t.session_id)}">Revoke</button>`
+                  : `<span class="c-dim">${escapeHtml(t.status)}</span>`;
+            return `<tr>
+              <td class="c-strong">${escapeHtml(t.principal)}<div class="c-dim">${escapeHtml(t.session_id)}</div></td>
+              <td>#${escapeHtml(t.channel)}</td>
+              <td><span class="tbl-pill ${statusClass}">${escapeHtml(t.status.toUpperCase())}</span>${t.verify_code ? ` <span class="c-dim">${escapeHtml(t.verify_code)}</span>` : ""}</td>
+              <td class="c-mono-line">${escapeHtml(t.effective_scopes.join(", "))}</td>
+              <td>${t.status === "active" ? `${ttlMin}m left` : escapeHtml(t.expires_at.slice(0, 19))}</td>
+              <td><div class="pane-head-right">${actionsHtml}</div></td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="6" class="c-dim">No LLM sessions yet — mint a one-time invite below or let an LLM call POST /api/agent/auth/start.</td></tr>`;
+
+  el.hidden = false;
+  el.innerHTML = `
+    <div class="cfg-frame">
+      <div class="cfg-header">
+        <div class="pane-head-left">
+          <span class="pane-title">LLM ACCESS &amp; SCOPED TOKENS</span>
+          <span class="pane-source is-ch">SYMMETRICAL HTTP + IROH</span>
+        </div>
+        <div class="pane-head-right">
+          <button type="button" class="tbl-chip big-btn" data-action="agent-refresh">Refresh</button>
+          <button type="button" class="tbl-chip big-btn is-active" data-action="close-agent-access">Done</button>
+        </div>
+      </div>
+
+      <div class="cfg-body">
+        ${state.agentBanner ? `<div class="tbl-banner-bar is-live">${escapeHtml(state.agentBanner)}</div>` : ""}
+        ${state.agentError ? `<div class="tbl-banner-bar is-warn">${escapeHtml(state.agentError)}</div>` : ""}
+        ${state.agentMintedSnippet ? `<div class="profile-identity-card"><div class="cfg-section-title">ONE-TIME PROMPT SNIPPET (PASTE INTO ANY LLM)</div><pre class="c-mono-line" style="margin-top:8px;user-select:all;">${escapeHtml(state.agentMintedSnippet)}</pre></div>` : ""}
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">1. MINT SCOPED LLM INVITE (AUTO-EXPANDS CAPABILITIES)</div>
+          <form id="agent-mint-form" class="cfg-layout-row" style="gap:10px;align-items:stretch;">
+            <input type="text" name="agent_name" value="llm-worker" placeholder="agent name" class="tbl-chip big-btn" style="min-width:170px;text-align:left;" />
+            <select name="channel" class="tbl-chip big-btn">
+              <option value="metal" ${activeCh === "metal" ? "selected" : ""}>#metal</option>
+              <option value="test" ${activeCh === "test" ? "selected" : ""}>#test</option>
+              <option value="dialtone" ${activeCh === "dialtone" ? "selected" : ""}>#dialtone</option>
+            </select>
+            <select name="bundle" class="tbl-chip big-btn">
+              <option value="bundle:robot-chat@build-1">robot-chat@build-1 (+ cameras)</option>
+              <option value="bundle:robot-teleop@build-1">robot-teleop@build-1 (P0 + cameras)</option>
+              <option value="bundle:plugin-dev@robot-chat">plugin-dev@robot-chat (HTTP code + #test)</option>
+              <option value="bundle:agent-ops@build-1">agent-ops@build-1 (start/stop + cameras)</option>
+              <option value="bundle:channel-admin@metal">channel-admin@metal</option>
+              <option value="bundle:dialtone-core">dialtone-core (dialtone + dialtone-earth)</option>
+            </select>
+            <input type="text" name="vault_service" placeholder="optional vault key (e.g. discord)" class="tbl-chip big-btn" style="min-width:210px;text-align:left;" />
+            <select name="ttl_sec" class="tbl-chip big-btn">
+              <option value="900">15m</option>
+              <option value="3600" selected>1h</option>
+              <option value="14400">4h</option>
+              <option value="86400">24h</option>
+            </select>
+            <button type="submit" class="tbl-chip big-btn is-active">Mint Invite</button>
+          </form>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">2. ACTIVE &amp; PENDING LLM SESSIONS TABLE</div>
+          <div class="cfg-table-wrap">
+            <table class="earth-table" data-testid="agent-tokens-table">
+              <thead>
+                <tr>
+                  <th>PRINCIPAL</th>
+                  <th>CHANNEL</th>
+                  <th>STATUS</th>
+                  <th>EFFECTIVE SCOPES</th>
+                  <th>TIMEOUT</th>
+                  <th>ACTIONS</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
   `;
 }
 
@@ -2107,6 +2313,22 @@ function renderBottomBar(): void {
   const ccHeadline = liveCtrl?.headline || step?.headline || primaryNet.slug;
   const ccBody = liveCtrl?.subline || step?.caption || "";
 
+  const activeCh = state.session.channel || primaryNet.slug || "metal";
+  const email = state.session.email || state.session.subject || "";
+  const isAuthed = state.session.authenticated && Boolean(email);
+  const initial = isAuthed ? email.charAt(0).toUpperCase() : "?";
+  const userLabel = isAuthed ? email.split("@")[0] : "Sign In";
+  const roleBadge = state.session.is_superuser
+    ? `<span class="profile-role-dot is-super" title="Superuser"></span>`
+    : isAuthed
+      ? `<span class="profile-role-dot is-user" title="Signed in"></span>`
+      : "";
+  const pending = state.session.pending_approvals ?? 0;
+  const pendingBadge =
+    pending > 0
+      ? `<span class="profile-pending-badge" data-testid="profile-pending-badge">${pending}</span>`
+      : "";
+
   dockEl.innerHTML = `
     <div class="earth-table-frame">
       ${liveBannerBar}
@@ -2118,8 +2340,18 @@ function renderBottomBar(): void {
             <strong class="bottom-cc-headline">${escapeHtml(ccHeadline)}</strong>${ccBody ? `<span class="bottom-cc-sep"> — </span><span class="bottom-cc-body">${escapeHtml(ccBody)}</span>` : ""}
           </span>
         </div>
-        <div class="earth-bar-right">
-          <button type="button" class="tbl-chip corner-menu-btn ${state.configOpen ? "is-active" : ""}" data-action="open-config" data-testid="open-config">Menu</button>
+        <div class="earth-bar-right bottom-chrome-controls" data-testid="bottom-chrome-controls">
+          <button type="button" class="bottom-chrome-btn bottom-channel-btn ${state.configOpen ? "is-active" : ""}" data-action="open-channel-picker" data-testid="bottom-channel-btn" aria-label="Active Channel">
+            <span class="channel-live-dot"></span>
+            <span>#${escapeHtml(activeCh)}</span>
+          </button>
+          <button type="button" class="user-profile-fab ${state.profileOpen ? "is-active" : ""}" data-action="open-profile" data-testid="user-profile-btn" aria-label="User Profile">
+            <span class="profile-avatar">${escapeHtml(initial)}</span>
+            <span class="profile-label">${escapeHtml(userLabel)}</span>
+            ${roleBadge}
+            ${pendingBadge}
+          </button>
+          <button type="button" class="tbl-chip corner-menu-btn ${state.configOpen ? "is-active" : ""}" data-action="open-config" data-testid="open-config" aria-label="Menu">Menu</button>
         </div>
       </div>
     </div>
@@ -2433,7 +2665,21 @@ function buildSingleQueryTable(
 }
 
 function bindInteractions(): void {
-  // Top-right User Profile open / close
+  // Bottom-right Channel switcher button -> opens Menu / Channel section
+  app
+    .querySelectorAll<HTMLButtonElement>('[data-action="open-channel-picker"]')
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.profileOpen = false;
+        state.cameraOpen = false;
+        state.robotChatOpen = false;
+        state.agentAccessOpen = false;
+        state.configOpen = !state.configOpen;
+        renderAll();
+      });
+    });
+
+  // Bottom-right User Profile open / close
   app
     .querySelectorAll<HTMLButtonElement>('[data-action="open-profile"]')
     .forEach((btn) => {
@@ -2441,6 +2687,7 @@ function bindInteractions(): void {
         state.configOpen = false;
         state.cameraOpen = false;
         state.robotChatOpen = false;
+        state.agentAccessOpen = false;
         state.profileOpen = !state.profileOpen;
         renderAll();
       });
@@ -2453,6 +2700,61 @@ function bindInteractions(): void {
       renderAll();
     });
 
+  // LLM Agent Access & Scoped Tokens panel handlers
+  app
+    .querySelectorAll<HTMLButtonElement>('[data-action="open-agent-access"]')
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.configOpen = false;
+        state.profileOpen = false;
+        state.cameraOpen = false;
+        state.robotChatOpen = false;
+        state.agentAccessOpen = true;
+        renderAll();
+        void refreshAgentTokens();
+      });
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="close-agent-access"]')
+    ?.addEventListener("click", () => {
+      state.agentAccessOpen = false;
+      renderAll();
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="agent-refresh"]')
+    ?.addEventListener("click", () => {
+      void refreshAgentTokens();
+    });
+
+  app
+    .querySelectorAll<HTMLButtonElement>('[data-agent-action]')
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.sessionId || "";
+        const act = btn.dataset.agentAction as "approve" | "deny" | "extend" | "rotate" | "revoke";
+        if (!sid || !act) return;
+        const payload = act === "extend" ? { add_sec: 3600 } : {};
+        void mutateAgentToken(sid, act, payload);
+      });
+    });
+
+  app
+    .querySelector<HTMLFormElement>("#agent-mint-form")
+    ?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const form = e.currentTarget as HTMLFormElement;
+      const fd = new FormData(form);
+      void mintAgentInvite({
+        agentName: String(fd.get("agent_name") || "llm-worker"),
+        channel: String(fd.get("channel") || "metal"),
+        bundle: String(fd.get("bundle") || "bundle:robot-chat@build-1"),
+        vaultService: String(fd.get("vault_service") || ""),
+        ttlSec: Number(fd.get("ttl_sec") || 3600),
+      });
+    });
+
   // Channel Robot-Chat plugin panel handlers
   app
     .querySelectorAll<HTMLButtonElement>('[data-action="open-robot-chat"]')
@@ -2462,6 +2764,7 @@ function bindInteractions(): void {
         state.configOpen = false;
         state.profileOpen = false;
         state.cameraOpen = false;
+        state.agentAccessOpen = false;
         state.robotChatOpen = true;
         state.robotChatChannel = ch;
         renderAll();
@@ -2612,6 +2915,8 @@ function bindInteractions(): void {
       btn.addEventListener("click", () => {
         state.cameraOpen = false;
         state.profileOpen = false;
+        state.robotChatOpen = false;
+        state.agentAccessOpen = false;
         state.configOpen = !state.configOpen;
         renderAll();
       });

@@ -1,4 +1,10 @@
 import {
+  actorVisibleChannels,
+  handleAgentAuthRoute,
+  listAgentSessions,
+  resolveUnifiedActor,
+} from "./agent-auth.ts";
+import {
   handleAuthRoute,
   isMagicLinkEnabledForHost,
   verifySessionCookie,
@@ -139,6 +145,24 @@ export async function handleGatewayRequest(
     });
     if (pushResp) {
       return pushResp;
+    }
+  }
+
+  if (
+    url.pathname === "/api/agent" ||
+    url.pathname.startsWith("/api/agent/") ||
+    url.pathname.startsWith("/api/vault/lease/") ||
+    url.pathname === "/api/grants/revocations"
+  ) {
+    const agentResp = await handleAgentAuthRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      fetchImpl,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (agentResp) {
+      return agentResp;
     }
   }
 
@@ -291,7 +315,7 @@ export async function handleGatewayRequest(
     (request.method === "PUT" || request.method === "DELETE");
   const isVideoControlMutation =
     request.method === "POST" &&
-    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop))$/.test(
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop)|agents\/[a-z0-9._-]+\/(start|stop|restart))$/.test(
       url.pathname,
     );
 
@@ -405,8 +429,10 @@ export async function handleGatewayRequest(
           const rawIdx = await env.DIALTONE_AUTH_TOKENS.get("grant:pending:v1");
           if (rawIdx) {
             const ids = JSON.parse(rawIdx) as unknown;
-            if (Array.isArray(ids)) pendingApprovals = ids.length;
+            if (Array.isArray(ids)) pendingApprovals += ids.length;
           }
+          const agentSessions = await listAgentSessions(env.DIALTONE_AUTH_TOKENS, nowSec);
+          pendingApprovals += agentSessions.filter((s) => s.status === "pending").length;
         } catch {
           // ignore
         }
@@ -458,6 +484,61 @@ export async function handleGatewayRequest(
         200,
       );
     }
+
+    // Scoped LLM agent bearer token support on /api/session
+    const agentActor = await resolveUnifiedActor(request, env, host, nowSec);
+    if (agentActor.authenticated && agentActor.kind === "agent") {
+      const visibleSlugs = actorVisibleChannels(env, rbac, agentActor);
+      const visibleChannels = visibleSlugs.map((slug) => {
+        const ch = rbac.channels[slug];
+        const enabledPlugins = listChannelEnabledPlugins(ch);
+        return {
+          slug,
+          label: ch?.label || slug,
+          role: "agent",
+          can_admin: false,
+          is_superuser_channel: slug === SUPERUSER_CHANNEL,
+          is_test_channel: slug === TEST_CHANNEL,
+          member_count: Object.keys(ch?.members || {}).length,
+          plugin_count: enabledPlugins.length,
+          authorized_plugins: enabledPlugins,
+        };
+      });
+      const activeChannel =
+        (requestedChannel && visibleSlugs.includes(requestedChannel) ? requestedChannel : "") ||
+        agentActor.channel ||
+        visibleSlugs[0] ||
+        null;
+      return jsonResponse(
+        {
+          authenticated: true,
+          mode: "live",
+          kind: "agent",
+          network: activeChannel,
+          channel: activeChannel,
+          hostname: host,
+          subject: agentActor.principal,
+          email: agentActor.principal,
+          sponsor: agentActor.email,
+          role: "agent",
+          is_superuser: false,
+          can_access_test_site: visibleSlugs.includes(TEST_CHANNEL),
+          test_site_url: visibleSlugs.includes(TEST_CHANNEL) ? "https://test.dialtone.earth" : null,
+          channels: visibleChannels,
+          admin_channels: [],
+          effective_scopes: agentActor.effective_scopes,
+          expires_at: agentActor.expires_at_unix
+            ? new Date(agentActor.expires_at_unix * 1000).toISOString()
+            : null,
+          pending_approvals: 0,
+          gateway: "agent-bearer",
+          login_url: loginUrl,
+          logout_url: logoutUrl,
+        },
+        200,
+      );
+    }
+
     return jsonResponse(
       {
         authenticated: false,
@@ -493,18 +574,24 @@ export async function handleGatewayRequest(
     );
   }
 
-  // Channel-scoped P0/P1/P2 Video Priority, Control Lease, and Robot-Chat Plugin APIs
+  // Channel-scoped P0/P1/P2 Video Priority, Control Lease, Cameras, Agents, and Robot-Chat Plugin APIs
   if (url.pathname.startsWith("/api/channels/")) {
-    let actorEmail = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
-    if (!actorEmail) {
-      const cli = await verifyCliBearerToken(request, env);
-      if (cli.valid) actorEmail = cli.email;
-    }
+    const unified = await resolveUnifiedActor(request, env, host, nowSec);
+    const actorEmail = unified.authenticated
+      ? unified.kind === "agent"
+        ? unified.principal
+        : unified.email
+      : auth.valid && auth.subject
+        ? auth.subject.toLowerCase()
+        : "";
     const videoCtrlResp = await handleVideoControlRoute({
       request,
       url,
       env: env as VideoControlEnv,
       actorEmail,
+      actor: unified.authenticated ? unified : undefined,
+      originFetch: effectiveOriginFetch,
+      originBaseUrl: origins[0],
       securityHeaders: SECURITY_HEADERS,
       nowMs: nowSec * 1000,
     });

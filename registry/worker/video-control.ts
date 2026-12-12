@@ -1,3 +1,8 @@
+import {
+  actorHasScope,
+  listAgentSessions,
+  type UnifiedActor,
+} from "./agent-auth.ts";
 import type { KvNamespaceBinding } from "./auth.ts";
 import {
   canViewChannel,
@@ -587,30 +592,74 @@ export function evaluateRobotChatPrompt(
   };
 }
 
+const CHANNEL_AGENT_OPS_PREFIX = "channel:agents:ops:v1:";
+
+interface ManagedAgentProcess {
+  agent_id: string;
+  node: string;
+  kind: "plugin" | "daemon" | "llm";
+  status: "running" | "stopped" | "restarting" | "pending";
+  desired_state: "running" | "stopped";
+  updated_at: string;
+  updated_by: string;
+  last_action?: string;
+  last_note?: string;
+}
+
+const DEFAULT_METAL_AGENTS: Array<{ agent_id: string; node: string; kind: "plugin" | "daemon" }> = [
+  { agent_id: "dialtone-video", node: "build-1", kind: "plugin" },
+  { agent_id: "robot-chat", node: "build-1", kind: "plugin" },
+  { agent_id: "robot-gw", node: "jetson-13", kind: "plugin" },
+  { agent_id: "dialtone-autoscreen", node: "rosie", kind: "plugin" },
+];
+
 export async function handleVideoControlRoute(opts: {
   request: Request;
   url: URL;
   env: VideoControlEnv;
   actorEmail: string;
+  actor?: UnifiedActor;
+  originFetch?: typeof fetch;
+  originBaseUrl?: string;
   securityHeaders: Record<string, string>;
   nowMs?: number;
 }): Promise<Response | null> {
   const { request, url, env, securityHeaders } = opts;
   const path = url.pathname;
-  const match = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop))$/.exec(
-    path,
-  );
+  const match =
+    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/([a-z0-9._-]+)\/(start|stop|restart|logs))?)$/.exec(
+      path,
+    );
   if (!match) return null;
 
   const channel = match[1].toLowerCase();
   const subroute = match[2];
-  const email = normalizeEmail(opts.actorEmail);
+  const actor = opts.actor;
+  const isAgentActor = actor?.kind === "agent";
+  const email = isAgentActor
+    ? actor.principal.toLowerCase()
+    : normalizeEmail(opts.actorEmail || actor?.email || "");
   if (!email) {
     return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
   }
 
   const rbac: RbacState = await loadRbacState(env);
-  if (!canViewChannel(env, rbac, email, channel)) {
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  const chRec = rbac.channels[channel];
+  const hostNode = (env.METAL_VIDEO_HOST_NODE || "build-1").trim();
+  const relayUrl = (env.CLOUDFLARE_MOQ_RELAY_URL || DEFAULT_MOQ_RELAY_URL).trim();
+
+  const hasChannelAccess = isAgentActor
+    ? actorHasScope(actor, `channel:read@${channel}`) ||
+      actorHasScope(actor, `camera:read@${channel}`) ||
+      actorHasScope(actor, `camera:read@${hostNode}`) ||
+      actorHasScope(actor, `robot-chat:use@${channel}`) ||
+      actorHasScope(actor, `video:watch@${channel}`) ||
+      actorHasScope(actor, `agent:read@${channel}`) ||
+      actorHasScope(actor, `agent:read@${hostNode}`)
+    : canViewChannel(env, rbac, email, channel);
+
+  if (!hasChannelAccess) {
     return jsonResp(
       { ok: false, error: `Access denied for channel '${channel}'` },
       403,
@@ -618,19 +667,303 @@ export async function handleVideoControlRoute(opts: {
     );
   }
 
-  const kv = env.DIALTONE_AUTH_TOKENS;
-  const chRec = rbac.channels[channel];
-  const isSuper = isSiteSuperuser(env, rbac, email);
+  const isSuper = !isAgentActor && isSiteSuperuser(env, rbac, email);
   const nowMs = opts.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowMs).toISOString();
-  const hostNode = (env.METAL_VIDEO_HOST_NODE || "build-1").trim();
-  const relayUrl = (env.CLOUDFLARE_MOQ_RELAY_URL || DEFAULT_MOQ_RELAY_URL).trim();
+
+  // 0a. Symmetrical Cameras API: GET /api/channels/<ch>/cameras & /cameras/<camId>/frame.jpg
+  if (subroute === "cameras" || subroute.startsWith("cameras/")) {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+    }
+    if (
+      isAgentActor &&
+      !actorHasScope(actor, `camera:read@${hostNode}`) &&
+      !actorHasScope(actor, `camera:read@${channel}`) &&
+      !actorHasScope(actor, `robot-chat:use@${channel}`)
+    ) {
+      return jsonResp(
+        { ok: false, error: `Forbidden: requires scope 'camera:read@${hostNode}' or 'camera:read@${channel}'` },
+        403,
+        securityHeaders,
+      );
+    }
+    const lease = await loadActiveLease(kv, channel, nowMs);
+    const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
+    const camId = match[5];
+
+    const cameras = [
+      {
+        id: "mosaic",
+        label: `${hostNode} Composited Mosaic`,
+        host: hostNode,
+        track: "video/mosaic-low",
+        resolution: "640x360",
+        fps: 10,
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/mosaic/frame.jpg`,
+        direct_http_path: "/mosaic.jpg",
+      },
+      {
+        id: "cam0",
+        label: `${hostNode} Overhead Workcell (cam0)`,
+        host: hostNode,
+        track: "video/cam0-720p",
+        resolution: "1280x720",
+        fps: 30,
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam0/frame.jpg`,
+        direct_http_path: "/cameras/cam0/frame.jpg",
+      },
+      {
+        id: "cam1",
+        label: `${hostNode} Arm Close-Up (cam1)`,
+        host: hostNode,
+        track: "video/cam1-720p",
+        resolution: "1280x720",
+        fps: 30,
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam1/frame.jpg`,
+        direct_http_path: "/cameras/cam1/frame.jpg",
+      },
+      {
+        id: "cam2",
+        label: `${hostNode} Side Inspection (cam2)`,
+        host: hostNode,
+        track: "video/cam2-720p",
+        resolution: "1280x720",
+        fps: 30,
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam2/frame.jpg`,
+        direct_http_path: "/cameras/cam2/frame.jpg",
+      },
+      {
+        id: "cam3",
+        label: `${hostNode} AprilTag Fiducial (cam3)`,
+        host: hostNode,
+        track: "video/cam3-720p",
+        resolution: "1280x720",
+        fps: 30,
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam3/frame.jpg`,
+        direct_http_path: "/cameras/cam3/frame.jpg",
+      },
+    ];
+
+    if (camId) {
+      const target = cameras.find((c) => c.id === camId.toLowerCase());
+      if (!target) {
+        return jsonResp({ ok: false, error: `Unknown camera '${camId}'` }, 404, securityHeaders);
+      }
+      if (opts.originFetch && opts.originBaseUrl && url.searchParams.get("meta") !== "1") {
+        try {
+          const upstream = await opts.originFetch(`${opts.originBaseUrl}${target.direct_http_path}`, {
+            method: "GET",
+            headers: { Accept: "image/jpeg" },
+          });
+          if (upstream.ok && (upstream.headers.get("Content-Type") || "").includes("image/")) {
+            return new Response(upstream.body, {
+              status: 200,
+              headers: {
+                "Content-Type": upstream.headers.get("Content-Type") || "image/jpeg",
+                "Cache-Control": "no-store",
+                "X-Dialtone-Camera": target.id,
+                "X-Dialtone-Host": hostNode,
+                ...securityHeaders,
+              },
+            });
+          }
+        } catch {
+          // Fallback to structured route ticket metadata when direct origin bridge is offline
+        }
+      }
+      const ticket = buildVideoRouteTicket({
+        channel,
+        viewerEmail: email,
+        lease,
+        governor,
+        hostNode,
+        relayUrl,
+        nowMs,
+      });
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          camera: target,
+          principal: email,
+          bridge_live: false,
+          note: "Direct frame bridge offline; use video_ticket (iroh-live/moq-v1 or dialtone link) for live frames.",
+          video_ticket: ticket,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    return jsonResp(
+      {
+        ok: true,
+        channel,
+        host: hostNode,
+        principal: email,
+        granted_by_default_with_robot_chat: true,
+        count: cameras.length,
+        cameras,
+        governor,
+        video_ticket_url: `${url.origin}/api/channels/${channel}/video/ticket`,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // 0b. Symmetrical Channel Agents API: GET /api/channels/<ch>/agents & POST /agents/<id>/{start,stop,restart} & GET /logs
+  if (subroute === "agents" || subroute.startsWith("agents/")) {
+    const targetAgentId = match[6];
+    const agentAction = match[7] as "start" | "stop" | "restart" | "logs" | undefined;
+    const isMutating = agentAction === "start" || agentAction === "stop" || agentAction === "restart";
+
+    if (isAgentActor) {
+      const reqScope = isMutating ? `agent:control@${channel}` : `agent:read@${channel}`;
+      const nodeScope = isMutating ? `agent:control@${hostNode}` : `agent:read@${hostNode}`;
+      if (!actorHasScope(actor, reqScope) && !actorHasScope(actor, nodeScope)) {
+        return jsonResp(
+          { ok: false, error: `Forbidden: requires '${reqScope}' or '${nodeScope}'` },
+          403,
+          securityHeaders,
+        );
+      }
+    } else if (isMutating && !isSuper && !rbac.channels[channel]?.members?.[email]?.role?.match(/^(admin|editor)$/)) {
+      return jsonResp(
+        { ok: false, error: `Forbidden: channel admin or editor required to ${agentAction} agents on #${channel}` },
+        403,
+        securityHeaders,
+      );
+    }
+
+    const loadManagedAgents = async (): Promise<Record<string, ManagedAgentProcess>> => {
+      const map: Record<string, ManagedAgentProcess> = {};
+      if (channel === "metal") {
+        for (const d of DEFAULT_METAL_AGENTS) {
+          map[d.agent_id] = {
+            agent_id: d.agent_id,
+            node: d.node,
+            kind: d.kind,
+            status: "running",
+            desired_state: "running",
+            updated_at: nowIso,
+            updated_by: "system",
+          };
+        }
+      }
+      if (kv) {
+        const raw = await kv.get(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`);
+        if (raw) {
+          try {
+            const stored = JSON.parse(raw) as Record<string, ManagedAgentProcess>;
+            Object.assign(map, stored);
+          } catch {
+            // ignore malformed
+          }
+        }
+      }
+      return map;
+    };
+
+    if (!targetAgentId && (request.method === "GET" || request.method === "HEAD")) {
+      const managed = await loadManagedAgents();
+      const sessions = (await listAgentSessions(kv, nowSec)).filter((s) => s.channel === channel);
+      const agents = [
+        ...Object.values(managed),
+        ...sessions.map((s) => ({
+          agent_id: s.session_id,
+          principal: s.principal,
+          node: s.node_id,
+          kind: "llm" as const,
+          status: s.status === "active" ? "running" : s.status,
+          desired_state: s.status === "active" ? "running" : "stopped",
+          effective_scopes: s.effective_scopes,
+          expires_at: s.expires_at,
+          updated_at: s.rotated_at || s.approved_at || s.created_at,
+          updated_by: s.approved_by || s.sponsor,
+        })),
+      ];
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          principal: email,
+          count: agents.length,
+          agents,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    if (targetAgentId && agentAction === "logs" && (request.method === "GET" || request.method === "HEAD")) {
+      const managed = await loadManagedAgents();
+      const entry = managed[targetAgentId];
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          agent_id: targetAgentId,
+          status: entry?.status || "unknown",
+          logs: [
+            `[${entry?.updated_at || nowIso}] agent=${targetAgentId} node=${entry?.node || hostNode} state=${entry?.status || "unknown"} by=${entry?.updated_by || "system"} note=${entry?.last_note || "ready"}`,
+          ],
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    if (targetAgentId && isMutating && request.method === "POST") {
+      if (!kv) {
+        return jsonResp({ ok: false, error: "KV storage required" }, 503, securityHeaders);
+      }
+      const body = (await request.json().catch(() => ({}))) as { node?: string; note?: string };
+      const managed = await loadManagedAgents();
+      const prev = managed[targetAgentId] || {
+        agent_id: targetAgentId,
+        node: String(body.node || hostNode).trim().slice(0, 48),
+        kind: "plugin" as const,
+        status: "stopped" as const,
+        desired_state: "stopped" as const,
+        updated_at: nowIso,
+        updated_by: email,
+      };
+      const next: ManagedAgentProcess = {
+        ...prev,
+        node: body.node ? String(body.node).trim().slice(0, 48) : prev.node,
+        status: agentAction === "stop" ? "stopped" : "running",
+        desired_state: agentAction === "stop" ? "stopped" : "running",
+        updated_at: nowIso,
+        updated_by: email,
+        last_action: agentAction,
+        last_note: String(body.note || `${agentAction} requested by ${email}`).slice(0, 160),
+      };
+      managed[targetAgentId] = next;
+      await kv.put(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`, JSON.stringify(managed));
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          action: agentAction,
+          agent: next,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+  }
 
   // 1. GET /api/channels/<ch>/control
   if (subroute === "control" && request.method === "GET") {
     const lease = await loadActiveLease(kv, channel, nowMs);
     const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
     const isHolder = lease !== null && normalizeEmail(lease.holder_email) === email;
+    const canClaimByScope = !isAgentActor || actorHasScope(actor, `video:control@${channel}`);
     return jsonResp(
       {
         ok: true,
@@ -638,7 +971,7 @@ export async function handleVideoControlRoute(opts: {
         viewer_email: email,
         is_superuser: isSuper,
         is_control_holder: isHolder,
-        can_claim_control: lease === null || isHolder || isSuper,
+        can_claim_control: canClaimByScope && (lease === null || isHolder || isSuper),
         can_preempt: isSuper && lease !== null && !isHolder,
         lease,
         governor,
@@ -653,6 +986,13 @@ export async function handleVideoControlRoute(opts: {
 
   // 2. POST /api/channels/<ch>/control/claim
   if (subroute === "control/claim" && request.method === "POST") {
+    if (isAgentActor && !actorHasScope(actor, `video:control@${channel}`)) {
+      return jsonResp(
+        { ok: false, error: `Forbidden: requires scope 'video:control@${channel}' (e.g. bundle:robot-teleop@build-1)` },
+        403,
+        securityHeaders,
+      );
+    }
     if (!kv) {
       return jsonResp({ ok: false, error: "KV storage required" }, 503, securityHeaders);
     }
@@ -825,6 +1165,17 @@ export async function handleVideoControlRoute(opts: {
           error: `Plugin 'robot-chat' is not authorized on channel '${channel}'`,
           channel,
           robot_chat_enabled: false,
+        },
+        403,
+        securityHeaders,
+      );
+    }
+
+    if (isAgentActor && !actorHasScope(actor, `robot-chat:use@${channel}`)) {
+      return jsonResp(
+        {
+          ok: false,
+          error: `Forbidden: requires scope 'robot-chat:use@${channel}' (e.g. bundle:robot-chat@build-1)`,
         },
         403,
         securityHeaders,

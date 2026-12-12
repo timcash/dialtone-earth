@@ -1224,6 +1224,18 @@ function renderCloudDashboardHtml(
     if (edgeBtn) edgeBtn.addEventListener('click', () => triggerRun('/api/tests/run?target=edge', 'Cloudflare Edge E2E Checks'));
   })();
   </script>
+  <style>
+    body { padding-bottom: 92px; }
+    .dt-bottom-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 80; min-height: 72px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: #080808; border-top: 1px solid #2c2c2c; display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+    .dt-bbar-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 52px; min-width: 96px; padding: 0 16px; border-radius: 14px; border: 1px solid #2c2c2c; background: #141922; color: #fff; text-decoration: none; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .dt-bbar-btn:hover, .dt-bbar-btn.is-active { border-color: #2fd065; background: rgba(47, 208, 101, 0.16); }
+    .dt-bbar-dot { width: 9px; height: 9px; border-radius: 999px; background: #2fd065; display: inline-block; }
+  </style>
+  <footer class="dt-bottom-bar" aria-label="Workspace bottom bar">
+    <a class="dt-bbar-btn is-active" href="https://test.dialtone.earth/"><span class="dt-bbar-dot"></span><span>#test</span></a>
+    <a class="dt-bbar-btn" href="https://dialtone.earth/dialtone/admin"><span>Admin</span></a>
+    <a class="dt-bbar-btn" href="https://dialtone.earth/"><span>Menu</span></a>
+  </footer>
 </body>
 </html>`;
 }

@@ -624,6 +624,135 @@ async function signGrantLease(
   };
 }
 
+/**
+ * Sign an offline-verifiable dialtone.grant.lease.v1 for a scoped agent session so
+ * Iroh peers (build-1, rosie, etc.) can enforce the exact same scopes & timeout.
+ */
+export async function signScopedGrantLease(
+  env: GrantsEnv,
+  opts: {
+    grant_id: string;
+    node_id: string;
+    node_name: string;
+    channel: string;
+    grant_type?: GrantType;
+    scope: string;
+    approver: string;
+    issued_at_unix: number;
+    expires_at_unix: number;
+  },
+): Promise<SignedGrantLease | undefined> {
+  const active = await resolveActiveSigningKey(env);
+  if (!active) return undefined;
+  const { privateKey, pubHex } = active;
+  const unsigned: Omit<SignedGrantLease, "signature"> = {
+    schema: "dialtone.grant.lease.v1",
+    grant_id: opts.grant_id,
+    node_id: opts.node_id,
+    node_name: opts.node_name,
+    channel: opts.channel,
+    grant_type: opts.grant_type || "channel_join",
+    scope: opts.scope,
+    issued_at_unix: opts.issued_at_unix,
+    expires_at_unix: opts.expires_at_unix,
+    approver: opts.approver,
+    approver_pubkey: `ed25519:${pubHex}`,
+  };
+  const msg = asArrayBufferBytes(new TextEncoder().encode(canonicalGrantLeaseMessage(unsigned)));
+  const sigBytes = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, msg));
+  return {
+    ...unsigned,
+    signature: toHex(sigBytes),
+  };
+}
+
+/**
+ * Read a vault service secret for an explicitly authorized scoped agent or superuser.
+ * If stored as worker-sealed AES-256-GCM, unseals at rest; if x25519_pubkey is supplied,
+ * re-seals as AUTHBOX1 for end-to-end encrypted delivery.
+ */
+export async function readVaultBlobForLease(
+  env: GrantsEnv,
+  service: string,
+  recipientX25519Pub?: string,
+): Promise<
+  | {
+      ok: true;
+      service: string;
+      format: "client-encrypted" | "worker-sealed-aes256gcm";
+      version: number;
+      sha256: string;
+      sealed_b64?: string;
+      plaintext?: string;
+      raw_b64?: string;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const clean = service.trim().toLowerCase();
+  if (!VAULT_SERVICE_RE.test(clean)) {
+    return { ok: false, status: 400, error: "Invalid vault service name" };
+  }
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  const r2 = env.DIALTONE_REGISTRY;
+  if (!kv || !r2) {
+    return { ok: false, status: 503, error: "Vault storage bindings are not configured" };
+  }
+  const metaRaw = await kv.get(`${VAULT_META_PREFIX}${clean}`);
+  let meta: VaultBlobMeta | null = null;
+  if (metaRaw) {
+    try {
+      meta = JSON.parse(metaRaw) as VaultBlobMeta;
+    } catch {
+      meta = null;
+    }
+  }
+  if (meta?.status === "revoked") {
+    return { ok: false, status: 410, error: `Vault key '${clean}' has been revoked` };
+  }
+  const obj = await r2.get(`vault/${clean}.bin`);
+  if (!obj) {
+    return { ok: false, status: 404, error: `Vault key '${clean}' not found` };
+  }
+  const rawBytes = new Uint8Array(await obj.arrayBuffer());
+  const fmt = meta?.format || "client-encrypted";
+  let payload: Uint8Array = rawBytes;
+  if (fmt === "worker-sealed-aes256gcm") {
+    payload = await unsealAtRest(env, `vault-secret:${clean}`, rawBytes);
+  }
+  const version = meta?.active_version || 1;
+  const sha256 = meta?.sha256 || toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", asArrayBufferBytes(rawBytes))));
+  if (recipientX25519Pub && recipientX25519Pub.trim().startsWith(PUB_PREFIX)) {
+    const sealed = await sealAuthBox1(recipientX25519Pub.trim(), payload);
+    return {
+      ok: true,
+      service: clean,
+      format: fmt,
+      version,
+      sha256,
+      sealed_b64: b64uEncode(sealed),
+    };
+  }
+  if (fmt === "worker-sealed-aes256gcm") {
+    return {
+      ok: true,
+      service: clean,
+      format: fmt,
+      version,
+      sha256,
+      plaintext: new TextDecoder().decode(payload),
+    };
+  }
+  // Client-encrypted AUTHBOX1 blob — return as base64 so agent with vault key can unseal.
+  return {
+    ok: true,
+    service: clean,
+    format: fmt,
+    version,
+    sha256,
+    raw_b64: b64uEncode(payload),
+  };
+}
+
 export function canonicalAdminLeaseMessage(lease: Omit<SignedAdminLease, "signature" | "approver_pubkey">): string {
   return [
     lease.schema,

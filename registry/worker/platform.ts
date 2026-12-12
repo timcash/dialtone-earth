@@ -384,7 +384,11 @@ header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:cen
 nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 nav .link{display:inline-flex;align-items:center;min-height:36px;padding:6px 10px;border:1px solid var(--line);background:#121212;color:#fff;text-decoration:none;white-space:nowrap}
 nav .link:hover,nav .link:focus-visible{border-color:#fff;background:#1d1d1d;outline:none}
-main{max-width:1320px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-right)) max(48px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));display:flex;flex-direction:column;gap:14px}
+main{max-width:1320px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-right)) calc(92px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));display:flex;flex-direction:column;gap:14px}
+.dt-bottom-bar{position:fixed;left:0;right:0;bottom:0;z-index:80;min-height:72px;padding:10px max(16px,env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));background:#080808;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:flex-end;gap:10px}
+.dt-bbar-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:52px;min-width:98px;padding:0 16px;border-radius:14px;border:1px solid var(--line);background:#141922;color:#fff;text-decoration:none;font-weight:700;font-size:14px;white-space:nowrap}
+.dt-bbar-btn:hover,.dt-bbar-btn.is-active{border-color:var(--ok);background:rgba(47,208,101,0.16)}
+.dt-bbar-dot{width:9px;height:9px;border-radius:999px;background:var(--ok);display:inline-block}
 .card{background:var(--panel);border:1px solid var(--line);padding:14px 16px;min-width:0}
 h2{margin:0 0 10px;font-size:14px;letter-spacing:0.05em}
 .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
@@ -406,7 +410,8 @@ pre{background:#090909;border:1px solid var(--line);padding:12px;overflow:auto;w
   header{flex-direction:column;align-items:stretch;padding:12px max(12px,env(safe-area-inset-right)) 12px max(12px,env(safe-area-inset-left))}
   nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px}
   nav .link{justify-content:center;min-height:44px;font-size:12px}
-  main{padding:12px max(12px,env(safe-area-inset-right)) max(44px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));gap:12px}
+  main{padding:12px max(12px,env(safe-area-inset-right)) calc(92px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));gap:12px}
+  .dt-bbar-btn{min-width:82px;padding:0 12px;font-size:13px}
   .card{padding:12px}
   .inline-form{flex-direction:column;align-items:stretch;gap:10px}
   input:not([type=checkbox]),select,textarea,button,.check-row{width:100%;min-height:44px;font-size:16px}
@@ -425,6 +430,16 @@ pre{background:#090909;border:1px solid var(--line);padding:12px;overflow:auto;w
   table.mobile-cards td.empty-cell::before{display:none}
 }
 `;
+
+function renderPlatformBottomBar(channel: string, email: string): string {
+  const ch = channel || "metal";
+  const userLabel = email ? email.split("@")[0] : "Sign In";
+  return `<footer class="dt-bottom-bar" aria-label="Workspace bottom bar">
+  <a class="dt-bbar-btn" href="/${encodeURIComponent(ch)}"><span class="dt-bbar-dot"></span><span>#${escapeHtml(ch)}</span></a>
+  <a class="dt-bbar-btn" href="/dialtone/admin"><span>${escapeHtml(userLabel)}</span></a>
+  <a class="dt-bbar-btn is-active" href="/"><span>Menu</span></a>
+</footer>`;
+}
 
 function renderAdminHtml(opts: {
   channel: RbacChannel;
@@ -1141,6 +1156,7 @@ function renderAdminHtml(opts: {
   });
 })();
 </script>
+${renderPlatformBottomBar(opts.channel.slug, opts.actorEmail)}
 </body></html>`;
 }
 
@@ -1202,6 +1218,7 @@ function renderDeploymentsHtml(opts: {
   document.querySelectorAll('.rb-btn').forEach((b) => b.addEventListener('click', () => call('/api/lanes/rollback', { rev: Number(b.dataset.rev) })));
 })();
 </script>
+${renderPlatformBottomBar("dialtone", opts.actorEmail)}
 </body></html>`;
 }
 
@@ -1226,7 +1243,9 @@ function renderScopedLogsHtml(opts: {
 <style>${PLATFORM_RESPONSIVE_CSS}</style></head><body>
 <header><div class="brand-bar"><strong>DIALTONE.EARTH // ${escapeHtml(opts.channel.toUpperCase())} LOGS</strong> <span class="brand-meta">(${escapeHtml(opts.actorEmail)})</span></div>
 <nav><a class="link" href="/${encodeURIComponent(opts.channel)}/admin">Admin</a><a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/deployments">Deployments</a></nav></header>
-<main>${body}</main></body></html>`;
+<main>${body}</main>
+${renderPlatformBottomBar(opts.channel, opts.actorEmail)}
+</body></html>`;
 }
 
 function parseOriginsForChannel(

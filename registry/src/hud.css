@@ -54,12 +54,12 @@ a {
 
 /* Full-app tiling window manager */
 .app-wm-shell {
+  --bottom-bar-h: 72px;
   display: flex;
   flex-direction: column;
 }
 
-.hud-shell.is-config-open .app-window-grid,
-.hud-shell.is-config-open .app-bottom-bar {
+.hud-shell.is-config-open .app-window-grid {
   opacity: 0.22;
   pointer-events: none;
 }
@@ -526,12 +526,15 @@ a {
   background: var(--err);
 }
 
-/* Visual Config Page */
+/* Visual Config Page — always stops above the dedicated bottom UI bar */
 .config-page {
   position: fixed;
-  inset: 0;
-  z-index: 10;
-  background: rgba(14, 14, 14, 0.88);
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--bottom-bar-h, 72px);
+  z-index: 20;
+  background: rgba(14, 14, 14, 0.94);
   overflow: auto;
 }
 
@@ -994,55 +997,111 @@ a {
   color: var(--muted);
 }
 
-/* ===== Large Finger-Friendly 4-Primitive Shell (Profile Top-Right + Menu Bottom-Right) ===== */
-.top-right-profile-dock {
-  position: fixed;
-  top: 12px;
-  right: 14px;
-  z-index: 60;
-  pointer-events: auto;
+/* ===== Dedicated Non-Overlapping Bottom UI Bar (Channel · User · Menu on Bottom-Right) ===== */
+.app-bottom-bar {
+  flex-shrink: 0;
+  min-height: var(--bottom-bar-h, 72px);
+  z-index: 50;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.bottom-chrome-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.bottom-chrome-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 52px;
+  min-width: 96px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(20, 25, 34, 0.96);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+:root[data-theme="light"] .bottom-chrome-btn {
+  background: rgba(236, 240, 246, 0.98);
+}
+
+.bottom-chrome-btn:hover,
+.bottom-chrome-btn.is-active {
+  border-color: var(--ok);
+  background: rgba(54, 214, 107, 0.14);
+}
+
+.bottom-channel-btn {
+  min-width: 104px;
+}
+
+.channel-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex-shrink: 0;
 }
 
 .user-profile-fab {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-height: 52px;
-  min-width: 112px;
-  padding: 0 18px 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border, #2d3440);
-  background: rgba(14, 18, 24, 0.92);
-  color: var(--text, #eef2f7);
+  min-width: 104px;
+  padding: 0 14px 0 9px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(20, 25, 34, 0.96);
+  color: var(--fg);
   font-family: inherit;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
   cursor: pointer;
-  backdrop-filter: blur(10px);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+
+:root[data-theme="light"] .user-profile-fab {
+  background: rgba(236, 240, 246, 0.98);
 }
 
 .user-profile-fab:hover,
 .user-profile-fab.is-active {
   border-color: var(--ok, #36d66b);
+  background: rgba(54, 214, 107, 0.14);
 }
 
 .profile-avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   border-radius: 999px;
   background: rgba(54, 214, 107, 0.18);
   border: 1px solid rgba(54, 214, 107, 0.55);
   color: var(--ok, #36d66b);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 800;
 }
 
 .profile-label {
-  max-width: 150px;
+  max-width: 120px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1079,11 +1138,24 @@ a {
 
 .corner-menu-btn {
   min-height: 52px !important;
-  min-width: 112px !important;
-  padding: 0 22px !important;
+  min-width: 102px !important;
+  padding: 0 20px !important;
   font-size: 15px !important;
   font-weight: 700 !important;
   border-radius: 14px !important;
+}
+
+@media (max-width: 680px) {
+  .bottom-cc {
+    display: none;
+  }
+  .bottom-chrome-btn,
+  .user-profile-fab,
+  .corner-menu-btn {
+    min-width: 78px !important;
+    padding: 0 12px !important;
+    font-size: 13px !important;
+  }
 }
 
 .big-btn {

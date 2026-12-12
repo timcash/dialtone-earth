@@ -1,15 +1,18 @@
+import {
+  actorCanReadRepo,
+  actorCanWriteRepo,
+  actorHasScope,
+  resolveUnifiedActor,
+  type UnifiedActor,
+} from "./agent-auth.ts";
 import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
-import { verifySessionCookie } from "./auth.ts";
 import { isPublicLiveHost } from "./live.ts";
 import {
   canReadRepo,
-  canWriteRepo,
   getRepoRole,
   hasAnyRepoAccess,
   isSiteSuperuser,
   loadRbacState,
-  normalizeEmail,
-  verifyCliBearerToken,
 } from "./rbac.ts";
 
 export interface R2ObjectBodyLike {
@@ -500,32 +503,13 @@ dialtone-earth code pull --repo ${escapeCodeHtml(repo.name)} --url https://${esc
   return new Response(html, { status: 200, headers });
 }
 
-interface RegistryActor {
-  authenticated: boolean;
-  email: string;
-  status: number;
-  error?: string;
-}
-
 async function resolveRegistryActor(
   request: Request,
   env: RegistryEnv,
   host: string,
   nowSec: number,
-): Promise<RegistryActor> {
-  const authHeader = (request.headers.get("Authorization") ?? "").trim();
-  if (authHeader.toLowerCase().startsWith("bearer ")) {
-    const cli = await verifyCliBearerToken(request, env);
-    if (cli.valid && cli.email) {
-      return { authenticated: true, email: normalizeEmail(cli.email), status: 200 };
-    }
-    return { authenticated: false, email: "", status: 401, error: "Invalid Bearer token" };
-  }
-  const session = await verifySessionCookie(request, env, host, nowSec);
-  if (session.valid && session.subject) {
-    return { authenticated: true, email: normalizeEmail(session.subject), status: 200 };
-  }
-  return { authenticated: false, email: "", status: 401, error: "Sign-in required" };
+): Promise<UnifiedActor> {
+  return resolveUnifiedActor(request, env, host, nowSec);
 }
 
 export async function handleRegistryRoute(
@@ -560,8 +544,8 @@ export async function handleRegistryRoute(
   const nowIso = new Date(nowSec * 1000).toISOString();
   const host = url.hostname.toLowerCase();
 
-  let cachedActor: RegistryActor | null = null;
-  const getActor = async (): Promise<RegistryActor> => {
+  let cachedActor: UnifiedActor | null = null;
+  const getActor = async (): Promise<UnifiedActor> => {
     if (!cachedActor) {
       cachedActor = await resolveRegistryActor(request, env, host, nowSec);
     }
@@ -580,29 +564,31 @@ export async function handleRegistryRoute(
     repo: string,
     access: "read" | "write",
     needKv = true,
-  ): Promise<{ denied: Response | null; actorEmail: string }> => {
+  ): Promise<{ denied: Response | null; actorEmail: string; actor: UnifiedActor }> => {
     const actor = await getActor();
     if (!actor.authenticated) {
       return {
         denied: jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders),
         actorEmail: "",
+        actor,
       };
     }
     const rbac = await getRbac();
     const allowed =
       access === "write"
-        ? canWriteRepo(env, rbac, actor.email, repo)
-        : canReadRepo(env, rbac, actor.email, repo);
+        ? actorCanWriteRepo(env, rbac, actor, repo) || actorHasScope(actor, `plugin:publish@${repo}`)
+        : actorCanReadRepo(env, rbac, actor, repo);
     if (!allowed) {
       return {
         denied: jsonResp(
           {
-            error: `Forbidden: ${access} permission on '${repo}' required (ask a superuser in /dialtone/admin)`,
+            error: `Forbidden: ${access} permission on '${repo}' required (scope: code:${access}@${repo})`,
           },
           403,
           securityHeaders,
         ),
-        actorEmail: actor.email,
+        actorEmail: actor.principal,
+        actor,
       };
     }
     if (needKv && !kv) {
@@ -612,17 +598,16 @@ export async function handleRegistryRoute(
           503,
           securityHeaders,
         ),
-        actorEmail: actor.email,
+        actorEmail: actor.principal,
+        actor,
       };
     }
-    return { denied: null, actorEmail: actor.email };
+    return { denied: null, actorEmail: actor.principal, actor };
   };
 
   // ===========================================================================
   // 1. HOSTED CODE / GIT REPOSITORY STORAGE (/api/code/*)
-  //    Superuser (timcash@gmail.com) has admin access to all repos; invited
-  //    collaborators have per-repo/plugin read, write, or admin permissions
-  //    managed from /dialtone/admin.
+  //    Supports human RBAC sessions + scoped LLM agent tokens (dtagent_...).
   // ===========================================================================
   if (path === "/api/code" && request.method === "GET") {
     const actor = await getActor();
@@ -630,9 +615,13 @@ export async function handleRegistryRoute(
       return jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders);
     }
     const rbac = await getRbac();
-    if (!hasAnyRepoAccess(env, rbac, actor.email)) {
+    const hasHumanAccess = actor.kind === "human" && hasAnyRepoAccess(env, rbac, actor.email);
+    const hasAgentCodeScope =
+      actor.kind === "agent" &&
+      actor.effective_scopes.some((s) => s === "*" || s.startsWith("code:") || s.startsWith("plugin:publish"));
+    if (!hasHumanAccess && !hasAgentCodeScope) {
       return jsonResp(
-        { error: "Forbidden: no repository access granted via /dialtone/admin" },
+        { error: "Forbidden: no repository access granted" },
         403,
         securityHeaders,
       );
@@ -640,7 +629,7 @@ export async function handleRegistryRoute(
     if (!kv) return jsonResp({ repos: [] }, 200, securityHeaders);
     const records = await listHostedCodeRepos(kv);
     const repos = records
-      .filter((r) => canReadRepo(env, rbac, actor.email, r.name))
+      .filter((r) => actorCanReadRepo(env, rbac, actor, r.name))
       .map((r) => ({
         name: r.name,
         default_branch: r.default_branch,
@@ -648,10 +637,17 @@ export async function handleRegistryRoute(
         head_subject: r.head_subject,
         updated_at: r.updated_at,
         tags: r.tags,
-        my_role: getRepoRole(env, rbac, actor.email, r.name),
+        my_role:
+          actor.kind === "human"
+            ? getRepoRole(env, rbac, actor.email, r.name)
+            : actorCanWriteRepo(env, rbac, actor, r.name)
+              ? "write"
+              : "read",
         bundle_url: `${url.origin}/api/code/${r.name}/bundle`,
+        tree_url: `${url.origin}/api/code/${r.name}/tree`,
+        commit_url: `${url.origin}/api/code/${r.name}/commit`,
       }));
-    return jsonResp({ repos }, 200, securityHeaders);
+    return jsonResp({ repos, principal: actor.principal }, 200, securityHeaders);
   }
 
   // GET /api/code/<repo>
@@ -838,6 +834,254 @@ export async function handleRegistryRoute(
         "X-Dialtone-Branch": obj.customMetadata?.branch || rec.default_branch || "main",
         ...(obj.customMetadata?.shallow ? { "X-Dialtone-Shallow": obj.customMetadata.shallow } : {}),
       },
+    );
+  }
+
+  // HTTP-only Code Tree / File / Commit API for non-git / non-Iroh LLMs:
+  //   GET  /api/code/<repo>/tree?branch=main
+  //   GET  /api/code/<repo>/file/<relpath>?branch=main
+  //   POST /api/code/<repo>/commit  { branch?, message, files: [{ path, content?, delete? }] }
+  const sanitizeCodeFilePath = (rawPath: string): string | null => {
+    const decoded = decodeURIComponent(rawPath).replace(/\\/g, "/").trim();
+    if (!decoded || decoded.startsWith("/") || decoded.endsWith("/") || decoded.length > 240) return null;
+    if (decoded.includes("\0")) return null;
+    const parts = decoded.split("/");
+    for (const seg of parts) {
+      if (!seg || seg === "." || seg === ".." || !/^[A-Za-z0-9._@+-]+$/.test(seg)) return null;
+    }
+    return parts.join("/");
+  };
+
+  interface HttpCodeTreeEntry {
+    path: string;
+    sha256: string;
+    bytes: number;
+    updated_at: string;
+    updated_by: string;
+  }
+  interface HttpCodeTreeIndex {
+    repo: string;
+    branch: string;
+    head_sha: string;
+    updated_at: string;
+    files: Record<string, HttpCodeTreeEntry>;
+  }
+
+  const codeTreeKey = (repo: string, branch: string) => `code:tree:v1:${repo}:${branch}`;
+
+  const codeTreeMatch = /^\/api\/code\/([^/]+)\/tree$/.exec(path);
+  if (codeTreeMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = codeTreeMatch[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const { denied, actorEmail } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
+    const rec = kv ? await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo)) : null;
+    const branch = (url.searchParams.get("branch") || rec?.default_branch || "main").trim();
+    if (!BRANCH_RE.test(branch)) {
+      return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
+    }
+    const tree = kv ? await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch)) : null;
+    const files = Object.values(tree?.files || {}).sort((a, b) => a.path.localeCompare(b.path));
+    return jsonResp(
+      {
+        ok: true,
+        repo,
+        branch,
+        principal: actorEmail,
+        head_sha: tree?.head_sha || rec?.head_sha || "",
+        head_subject: rec?.head_subject || "",
+        updated_at: tree?.updated_at || rec?.updated_at || null,
+        count: files.length,
+        files,
+        bundle_url: `${url.origin}/api/code/${repo}/bundle?branch=${encodeURIComponent(branch)}`,
+        commit_url: `${url.origin}/api/code/${repo}/commit`,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  const codeFileMatch = /^\/api\/code\/([^/]+)\/file\/(.+)$/.exec(path);
+  if (codeFileMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = codeFileMatch[1];
+    const relPath = sanitizeCodeFilePath(codeFileMatch[2]);
+    if (!REPO_RE.test(repo) || !relPath) {
+      return jsonResp({ error: "Invalid repo or file path" }, 400, securityHeaders);
+    }
+    const { denied } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
+    if (!kv || !r2) {
+      return jsonResp({ error: "Registry storage unavailable" }, 503, securityHeaders);
+    }
+    const rec = await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo));
+    const branch = (url.searchParams.get("branch") || rec?.default_branch || "main").trim();
+    if (!BRANCH_RE.test(branch)) {
+      return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
+    }
+    const r2Key = `code/${repo}/files/${branch}/${relPath}`;
+    const obj = await r2.get(r2Key);
+    if (!obj) {
+      return jsonResp({ error: `File '${relPath}' not found on ${repo}@${branch}` }, 404, securityHeaders);
+    }
+    const buf = await obj.arrayBuffer();
+    const content = new TextDecoder().decode(buf);
+    if (url.searchParams.get("raw") === "1") {
+      return new Response(content, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...securityHeaders,
+        },
+      });
+    }
+    const tree = await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch));
+    const meta = tree?.files?.[relPath];
+    return jsonResp(
+      {
+        ok: true,
+        repo,
+        branch,
+        path: relPath,
+        bytes: buf.byteLength,
+        sha256: meta?.sha256 || (await sha256Hex(buf)),
+        updated_at: meta?.updated_at || null,
+        updated_by: meta?.updated_by || null,
+        content,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  const codeCommitMatch = /^\/api\/code\/([^/]+)\/commit$/.exec(path);
+  if (codeCommitMatch && request.method === "POST") {
+    const repo = codeCommitMatch[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
+    if (denied) return denied;
+    if (!r2) {
+      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      branch?: string;
+      message?: string;
+      files?: Array<{ path?: string; content?: string; delete?: boolean }>;
+    };
+    const branch = String(body.branch || "main").trim();
+    if (!BRANCH_RE.test(branch)) {
+      return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
+    }
+    const message = String(body.message || "HTTP agent commit").trim().slice(0, 200);
+    const changes = Array.isArray(body.files) ? body.files : [];
+    if (changes.length === 0 || changes.length > 50) {
+      return jsonResp({ error: "files must contain 1..50 file changes" }, 400, securityHeaders);
+    }
+
+    const tree: HttpCodeTreeIndex = (await readJsonKv<HttpCodeTreeIndex>(kv!, codeTreeKey(repo, branch))) ?? {
+      repo,
+      branch,
+      head_sha: "",
+      updated_at: nowIso,
+      files: {},
+    };
+
+    const changedPaths: string[] = [];
+    const hashInputs: string[] = [repo, branch, message, actorEmail, nowIso];
+
+    for (const ch of changes) {
+      const relPath = sanitizeCodeFilePath(String(ch?.path || ""));
+      if (!relPath) {
+        return jsonResp({ error: `Invalid file path '${String(ch?.path || "")}'` }, 400, securityHeaders);
+      }
+      const r2Key = `code/${repo}/files/${branch}/${relPath}`;
+      if (ch.delete) {
+        if (r2.delete) await r2.delete(r2Key).catch(() => {});
+        delete tree.files[relPath];
+        changedPaths.push(`D ${relPath}`);
+        hashInputs.push(`D:${relPath}`);
+      } else {
+        const text = typeof ch.content === "string" ? ch.content : "";
+        const bytes = new TextEncoder().encode(text);
+        if (bytes.byteLength > 2 * 1024 * 1024) {
+          return jsonResp({ error: `File '${relPath}' exceeds 2MB HTTP commit limit` }, 413, securityHeaders);
+        }
+        const fileSha = await sha256Hex(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        await r2.put(r2Key, bytes, {
+          httpMetadata: { contentType: "text/plain; charset=utf-8", cacheControl: "no-store" },
+          customMetadata: { repo, branch, path: relPath, sha256: fileSha, author: actorEmail },
+        });
+        tree.files[relPath] = {
+          path: relPath,
+          sha256: fileSha,
+          bytes: bytes.byteLength,
+          updated_at: nowIso,
+          updated_by: actorEmail,
+        };
+        changedPaths.push(`M ${relPath}`);
+        hashInputs.push(`M:${relPath}:${fileSha}`);
+      }
+    }
+
+    const commitSha = (await sha256Hex(new TextEncoder().encode(hashInputs.join("\n")).buffer)).slice(0, 12);
+    tree.head_sha = commitSha;
+    tree.updated_at = nowIso;
+    await kv!.put(codeTreeKey(repo, branch), JSON.stringify(tree));
+
+    const existing = (await readJsonKv<StoredRepoRecord>(kv!, codeRepoKey(repo))) ?? {
+      name: repo,
+      default_branch: branch,
+      head_sha: commitSha,
+      head_subject: message,
+      updated_at: nowIso,
+      branches: {},
+      archives: {},
+      tags: [],
+      history: [],
+    };
+    const prevBranch = existing.branches[branch];
+    const commit: RepoCommitSummary = {
+      sha: commitSha,
+      branch,
+      subject: message,
+      author: actorEmail,
+      pushed_at: nowIso,
+      bundle_key: prevBranch?.bundle_key || `code/${repo}/files/${branch}`,
+      bundle_sha256: commitSha,
+      bundle_bytes: Object.values(tree.files).reduce((sum, f) => sum + f.bytes, 0),
+    };
+    existing.branches[branch] = commit;
+    if (branch === existing.default_branch || branch === "main") {
+      existing.default_branch = branch;
+      existing.head_sha = commitSha;
+      existing.head_subject = message;
+    }
+    existing.updated_at = nowIso;
+    existing.history = [
+      commit,
+      ...existing.history.filter((c) => c.sha !== commitSha || c.branch !== branch),
+    ].slice(0, 30);
+    await kv!.put(codeRepoKey(repo), JSON.stringify(existing));
+    await addToIndex(kv!, CODE_INDEX_KEY, repo);
+
+    return jsonResp(
+      {
+        ok: true,
+        repo,
+        branch,
+        sha: commitSha,
+        message,
+        author: actorEmail,
+        changed_files: changedPaths,
+        file_count: Object.keys(tree.files).length,
+        tree_url: `${url.origin}/api/code/${repo}/tree?branch=${encodeURIComponent(branch)}`,
+      },
+      200,
+      securityHeaders,
     );
   }
 

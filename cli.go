@@ -158,6 +158,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runShellFleet(args[1:], stdout, stderr)
 	case "dialtone":
 		err = runDialtoneFleet(args[1:], stdout, stderr)
+	case "agent":
+		err = runAgentCLI(args[1:], stdout, stderr)
 	case "dev":
 		err = runDev(args[1:], stdout, stderr)
 	default:
