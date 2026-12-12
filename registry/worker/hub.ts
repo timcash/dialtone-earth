@@ -6,17 +6,21 @@ import {
   hasAnyRepoAccess,
   isSiteSuperuser,
   isValidChannelSlug,
+  isValidEmail,
   loadRbacState,
   normalizeEmail,
   randomTokenHex,
   saveRbacState,
   verifyCliBearerToken,
+  type ChannelPluginAuth,
 } from "./rbac.ts";
 import {
+  deleteHostedPluginRecord,
   listHostedCodeRepos,
   listHostedPluginNames,
   readHostedPluginRecord,
   readLatestReleaseForRepo,
+  upsertHostedPluginRecord,
   type PublicPluginRecord,
   type StoredReleaseRecord,
   type StoredRepoRecord,
@@ -30,6 +34,17 @@ const HUB_TESTS_HISTORY_KEY = "hub:tests:history:v1";
 
 const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const JOIN_TOKEN_RE = /^jn_[a-f0-9]{16,64}$/;
+const PIN_VERSION_RE = /^(?:latest|v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?)$/;
+
+export function normalizePluginVersion(raw: string): string {
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === "latest") return "latest";
+  return clean.startsWith("v") ? clean.slice(1) : clean;
+}
+
+export function isValidPluginVersion(raw: string): boolean {
+  return PIN_VERSION_RE.test(raw.trim());
+}
 
 export interface NormalizedTargetAsset {
   asset: string;
@@ -94,6 +109,8 @@ export interface ChannelJoinTokenRecord {
   channel: string;
   label: string;
   plugins: string[];
+  /** Optional map of plugin slug -> pinned version ("0.2.0" or "latest"). */
+  plugin_versions?: Record<string, string>;
   dialtone_invite?: string;
   node_name?: string;
   created_by: string;
@@ -400,6 +417,31 @@ export async function listActiveJoinTokensForChannel(
 
 function renderJoinInstallSh(origin: string, rec: ChannelJoinTokenRecord): string {
   const pluginsList = rec.plugins.map((p) => p.replace(/[^a-z0-9-]/g, "")).filter(Boolean).join(" ");
+  const versions = rec.plugin_versions || {};
+  const installBlocks = rec.plugins
+    .map((rawP) => {
+      const p = rawP.replace(/[^a-z0-9-]/g, "");
+      if (!p) return "";
+      const ver = normalizePluginVersion(versions[p] || "latest");
+      const relPath = ver === "latest" ? "latest/download" : `download/v${ver}`;
+      const pinNote = ver === "latest" ? "latest" : `v${ver}`;
+      return `echo "[dialtone]   -> installing plugin '${p}' (${pinNote}) ..."
+if [ "${ver}" = "latest" ] && "$DT_BIN" plugin install "${p}" 2>/dev/null; then
+  echo "[dialtone]      installed '${p}' via dialtone daemon"
+else
+  TMPF="$(mktemp)"
+  DL_URL="\${ORIGIN}/releases/dialtone-${p}/${relPath}/dialtone-${p}-\${OS}-\${ARCH}"
+  if curl -fsSL -A "dialtone-join/1.0" "$DL_URL" -o "$TMPF" 2>/dev/null; then
+    chmod +x "$TMPF"
+    "$DT_BIN" plugin install "${p}" --file "$TMPF" || true
+  else
+    echo "[dialtone]      warning: binary for ${p}@${pinNote} ($TARGET) not yet published at $DL_URL"
+  fi
+  rm -f "$TMPF"
+fi`;
+    })
+    .filter(Boolean)
+    .join("\n");
   const inviteLine = rec.dialtone_invite
     ? `  "$DT_BIN" join '${rec.dialtone_invite.replace(/'/g, "'\\''")}'`
     : `  echo "[dialtone] No channel invite ticket attached; run: dialtone join <invite-or-secret> --channel ${rec.channel}"`;
@@ -426,27 +468,11 @@ if [ -x "$DT_BIN" ]; then
 ${inviteLine}${nodeFlag ? "" : ""}
 fi
 
-echo "[dialtone] 3/4 Installing default channel plugins (\${PLUGINS:-none}) ..."
+echo "[dialtone] 3/4 Installing authorized channel plugins (\${PLUGINS:-none}) ..."
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 TARGET="\${OS}/\${ARCH}"
-for P in $PLUGINS; do
-  [ -z "$P" ] && continue
-  echo "[dialtone]   -> installing plugin '$P' ..."
-  if "$DT_BIN" plugin install "$P" 2>/dev/null; then
-    echo "[dialtone]      installed '$P' via dialtone daemon"
-  else
-    TMPF="$(mktemp)"
-    DL_URL="\${ORIGIN}/releases/dialtone-\${P}/latest/download/dialtone-\${P}-\${OS}-\${ARCH}"
-    if curl -fsSL -A "dialtone-join/1.0" "$DL_URL" -o "$TMPF" 2>/dev/null; then
-      chmod +x "$TMPF"
-      "$DT_BIN" plugin install "$P" --file "$TMPF" || true
-    else
-      echo "[dialtone]      warning: binary for $P ($TARGET) not yet published at $DL_URL"
-    fi
-    rm -f "$TMPF"
-  fi
-done
+${installBlocks || 'echo "[dialtone]   (no default plugins configured for this channel)"'}
 
 echo "[dialtone] 4/4 Running Mode B plugin self-tests and reporting to \${ORIGIN}/api/tests/runs ..."
 for P in $PLUGINS; do
@@ -470,6 +496,16 @@ function renderJoinInstallPs1(origin: string, rec: ChannelJoinTokenRecord): stri
     .filter(Boolean)
     .map((p) => `"${p}"`)
     .join(", ");
+  const versions = rec.plugin_versions || {};
+  const versionMapEntries = rec.plugins
+    .map((rawP) => {
+      const p = rawP.replace(/[^a-z0-9-]/g, "");
+      if (!p) return "";
+      const ver = normalizePluginVersion(versions[p] || "latest");
+      return `"${p}" = "${ver}"`;
+    })
+    .filter(Boolean)
+    .join("; ");
   const inviteEsc = (rec.dialtone_invite || "").replace(/'/g, "''");
   return `# One-command zero-GitHub Windows onboarding for channel '${rec.channel}' (${rec.label || rec.token})
 # Expires: ${rec.expires_at}
@@ -478,6 +514,7 @@ $Origin = "${origin}"
 $Channel = "${rec.channel}"
 $JoinToken = "${rec.token}"
 $Plugins = @(${pluginsArr})
+$PluginVersions = @{ ${versionMapEntries} }
 $DtBin = Join-Path $HOME ".dialtone\\bin\\dialtone.exe"
 
 Write-Host "[dialtone] 1/4 Installing dialtone core from $Origin/releases/dialtone/install.ps1 ..."
@@ -486,17 +523,19 @@ irm "$Origin/releases/dialtone/install.ps1" | iex
 Write-Host "[dialtone] 2/4 Joining channel $Channel ..."
 ${inviteEsc ? `& $DtBin join '${inviteEsc}'` : `Write-Host "[dialtone] No channel invite attached; run: dialtone join <invite> --channel $Channel"`}
 
-Write-Host "[dialtone] 3/4 Installing default channel plugins ..."
+Write-Host "[dialtone] 3/4 Installing authorized channel plugins ..."
 foreach ($P in $Plugins) {
-  try {
-    & $DtBin plugin install $P
-  } catch {
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "dialtone-$P-windows-amd64.exe"
-    $dlUrl = "$Origin/releases/dialtone-$P/latest/download/dialtone-$P-windows-amd64.exe"
-    Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $tmp
-    & $DtBin plugin install $P --file $tmp
-    Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+  $ver = $PluginVersions[$P]
+  if (-not $ver) { $ver = "latest" }
+  $relPath = if ($ver -eq "latest") { "latest/download" } else { "download/v$ver" }
+  if ($ver -eq "latest") {
+    try { & $DtBin plugin install $P; continue } catch {}
   }
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "dialtone-$P-windows-amd64.exe"
+  $dlUrl = "$Origin/releases/dialtone-$P/$relPath/dialtone-$P-windows-amd64.exe"
+  Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $tmp
+  & $DtBin plugin install $P --file $tmp
+  Remove-Item -Force $tmp -ErrorAction SilentlyContinue
 }
 
 Write-Host "[dialtone] 4/4 Running Mode B self-tests ..."
@@ -815,7 +854,93 @@ export async function handleHubRoute(opts: {
     return htmlResp(renderPluginDetailHtml(url.origin, found), 200, securityHeaders);
   }
 
-  // --- 3. Channel Default Plugins & 1-Line VM Join Tokens (/api/c/<ch>/plugins, /api/c/<ch>/invites) ---
+  // --- 2b. Superuser Plugin Page Registry CRUD (/api/admin/dialtone/plugins) ---
+  if (path === "/api/admin/dialtone/plugins") {
+    const rbac = await loadRbacState(env);
+    const actor = await resolveHubActor(request, env, host, nowSec);
+    if (!actor.authenticated) {
+      return jsonResp({ error: "Sign-in required" }, 401, securityHeaders);
+    }
+    if (!isSiteSuperuser(env, rbac, actor.email)) {
+      return jsonResp({ error: "Forbidden: site superuser required to manage global plugin pages" }, 403, securityHeaders);
+    }
+    if (!kv) {
+      return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding required" }, 503, securityHeaders);
+    }
+    if (request.method === "GET") {
+      const items = await buildUnifiedCatalog(kv, url.origin);
+      return jsonResp({ ok: true, count: items.length, plugins: items }, 200, securityHeaders);
+    }
+    if (request.method === "POST" || request.method === "PUT") {
+      const body = (await request.json().catch(() => ({}))) as {
+        name?: string;
+        version?: string;
+        description?: string;
+        repo?: string;
+        owner_email?: string;
+      };
+      const slug = canonicalPluginSlug(String(body.name || ""));
+      if (!slug || !PLUGIN_SLUG_RE.test(slug)) {
+        return jsonResp({ error: "Valid plugin slug required (lowercase a-z, 0-9, hyphen)" }, 400, securityHeaders);
+      }
+      const rawVer = String(body.version || "0.1.0").trim();
+      if (!isValidPluginVersion(rawVer)) {
+        return jsonResp({ error: "Valid semver version required (e.g. 0.1.0)" }, 400, securityHeaders);
+      }
+      const version = normalizePluginVersion(rawVer) === "latest" ? "0.1.0" : normalizePluginVersion(rawVer);
+      const existing = await readHostedPluginRecord(kv, slug);
+      const repoSlug = cleanText(body.repo || existing?.repo || canonicalRepoSlug(slug), 80).toLowerCase();
+      const record: PublicPluginRecord = {
+        name: slug,
+        version,
+        description: cleanText(body.description ?? existing?.description ?? `Dialtone ${slug} plugin`, 280),
+        kind: slug === "dialtone" ? "core" : existing?.kind || "blob-binary",
+        protocols: existing?.protocols || [],
+        repo: repoSlug,
+        iroh_ticket: existing?.iroh_ticket || "",
+        blake3_hash: existing?.blake3_hash || "",
+        blob_digest: existing?.blob_digest || "",
+        bytes: existing?.bytes || 0,
+        updated_at: nowIso,
+        assets: existing?.assets || {},
+      };
+      await upsertHostedPluginRecord(kv, record);
+
+      const ownerEmail = normalizeEmail(String(body.owner_email || ""));
+      if (ownerEmail && isValidEmail(ownerEmail)) {
+        rbac.repos = rbac.repos || {};
+        rbac.repos[repoSlug] = rbac.repos[repoSlug] || {};
+        rbac.repos[repoSlug][ownerEmail] = {
+          email: ownerEmail,
+          repo: repoSlug,
+          role: "admin",
+          added_by: actor.email,
+          updated_at: nowIso,
+        };
+        await saveRbacState(env, rbac);
+      }
+      return jsonResp(
+        {
+          ok: true,
+          plugin: record,
+          page_url: `${url.origin}/p/${encodeURIComponent(slug)}`,
+          manifest_url: `${url.origin}/api/p/${encodeURIComponent(slug)}`,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+    if (request.method === "DELETE") {
+      const slug = canonicalPluginSlug(url.searchParams.get("name") || "");
+      if (!slug || !PLUGIN_SLUG_RE.test(slug)) {
+        return jsonResp({ error: "Valid name query param required" }, 400, securityHeaders);
+      }
+      const deleted = await deleteHostedPluginRecord(kv, slug);
+      return jsonResp({ ok: true, name: slug, deleted }, 200, securityHeaders);
+    }
+  }
+
+  // --- 3. Channel Authorized Plugins (Version-Pinned) & 1-Line VM Join Tokens (/api/c/<ch>/plugins, /api/c/<ch>/invites) ---
   const chPluginsMatch = /^\/api\/c\/([a-z0-9][a-z0-9-]{0,31})\/plugins$/.exec(path);
   if (chPluginsMatch) {
     const slug = chPluginsMatch[1];
@@ -834,11 +959,92 @@ export async function handleHubRoute(opts: {
     if (!ch) {
       return jsonResp({ error: `Channel '${slug}' not found` }, 404, securityHeaders);
     }
+    const syncDefaultPlugins = () => {
+      const authMap = ch.authorized_plugins || {};
+      ch.default_plugins = Object.values(authMap)
+        .filter((p) => p.default_install)
+        .map((p) => p.plugin)
+        .sort();
+    };
+    const listAuthorized = (): ChannelPluginAuth[] => {
+      const authMap = ch.authorized_plugins || {};
+      const out = new Map<string, ChannelPluginAuth>();
+      for (const p of ch.default_plugins || []) {
+        const clean = canonicalPluginSlug(p);
+        if (clean) {
+          out.set(clean, {
+            plugin: clean,
+            version: "latest",
+            default_install: true,
+            authorized_by: "channel",
+            updated_at: ch.updated_at,
+          });
+        }
+      }
+      for (const [k, v] of Object.entries(authMap)) {
+        const clean = canonicalPluginSlug(v?.plugin || k);
+        if (clean) out.set(clean, { ...v, plugin: clean });
+      }
+      return Array.from(out.values()).sort((a, b) => a.plugin.localeCompare(b.plugin));
+    };
+
     if (request.method === "GET") {
-      return jsonResp({ channel: slug, default_plugins: ch.default_plugins || [] }, 200, securityHeaders);
+      const authorized = listAuthorized();
+      return jsonResp(
+        {
+          channel: slug,
+          authorized_plugins: authorized,
+          default_plugins: authorized.filter((p) => p.default_install).map((p) => p.plugin),
+        },
+        200,
+        securityHeaders,
+      );
     }
     if (request.method === "POST" || request.method === "PUT") {
-      const body = (await request.json().catch(() => ({}))) as { plugins?: string[] };
+      const body = (await request.json().catch(() => ({}))) as {
+        plugin?: string;
+        version?: string;
+        default_install?: boolean;
+        plugins?: string[];
+      };
+      ch.authorized_plugins = ch.authorized_plugins || {};
+
+      // Single-plugin version-pinned authorization mode
+      if (typeof body.plugin === "string" && body.plugin.trim() !== "") {
+        const pluginSlug = canonicalPluginSlug(body.plugin);
+        if (!pluginSlug || pluginSlug === "dialtone" || !PLUGIN_SLUG_RE.test(pluginSlug)) {
+          return jsonResp({ error: "Valid plugin slug required" }, 400, securityHeaders);
+        }
+        const rawVer = String(body.version || "latest").trim();
+        if (!isValidPluginVersion(rawVer)) {
+          return jsonResp({ error: "Valid version required (e.g. 'latest' or '0.2.0')" }, 400, securityHeaders);
+        }
+        const pinnedVersion = normalizePluginVersion(rawVer);
+        const rec: ChannelPluginAuth = {
+          plugin: pluginSlug,
+          version: pinnedVersion,
+          default_install: body.default_install !== false,
+          authorized_by: actor.email,
+          updated_at: nowIso,
+        };
+        ch.authorized_plugins[pluginSlug] = rec;
+        syncDefaultPlugins();
+        ch.updated_at = nowIso;
+        await saveRbacState(env, rbac);
+        return jsonResp(
+          {
+            ok: true,
+            channel: slug,
+            authorization: rec,
+            authorized_plugins: listAuthorized(),
+            default_plugins: ch.default_plugins || [],
+          },
+          200,
+          securityHeaders,
+        );
+      }
+
+      // Backwards-compatible bulk default plugins update mode
       const rawList = Array.isArray(body.plugins) ? body.plugins : [];
       const cleaned = Array.from(
         new Set(
@@ -847,10 +1053,60 @@ export async function handleHubRoute(opts: {
             .filter((p) => p && p !== "dialtone" && PLUGIN_SLUG_RE.test(p)),
         ),
       ).sort();
+      const cleanedSet = new Set(cleaned);
+      // Mark plugins in list as authorized + default_install=true (preserving any pinned version),
+      // and clear default_install on unlisted ones.
+      for (const existing of Object.values(ch.authorized_plugins)) {
+        if (!cleanedSet.has(existing.plugin)) {
+          existing.default_install = false;
+        }
+      }
+      for (const p of cleaned) {
+        const prev = ch.authorized_plugins[p];
+        ch.authorized_plugins[p] = {
+          plugin: p,
+          version: prev?.version || "latest",
+          default_install: true,
+          authorized_by: actor.email,
+          updated_at: nowIso,
+        };
+      }
       ch.default_plugins = cleaned;
       ch.updated_at = nowIso;
       await saveRbacState(env, rbac);
-      return jsonResp({ ok: true, channel: slug, default_plugins: cleaned }, 200, securityHeaders);
+      return jsonResp(
+        {
+          ok: true,
+          channel: slug,
+          authorized_plugins: listAuthorized(),
+          default_plugins: cleaned,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+    if (request.method === "DELETE") {
+      const pluginSlug = canonicalPluginSlug(url.searchParams.get("plugin") || "");
+      if (!pluginSlug || !PLUGIN_SLUG_RE.test(pluginSlug)) {
+        return jsonResp({ error: "Valid plugin query param required" }, 400, securityHeaders);
+      }
+      if (ch.authorized_plugins && ch.authorized_plugins[pluginSlug]) {
+        delete ch.authorized_plugins[pluginSlug];
+      }
+      ch.default_plugins = (ch.default_plugins || []).filter((p) => canonicalPluginSlug(p) !== pluginSlug);
+      ch.updated_at = nowIso;
+      await saveRbacState(env, rbac);
+      return jsonResp(
+        {
+          ok: true,
+          channel: slug,
+          revoked: pluginSlug,
+          authorized_plugins: listAuthorized(),
+          default_plugins: ch.default_plugins,
+        },
+        200,
+        securityHeaders,
+      );
     }
   }
 
@@ -912,6 +1168,11 @@ export async function handleHubRoute(opts: {
             .filter((p) => p && p !== "dialtone" && PLUGIN_SLUG_RE.test(p)),
         ),
       );
+      const pluginVersions: Record<string, string> = {};
+      for (const p of plugins) {
+        const pinned = ch.authorized_plugins?.[p]?.version;
+        pluginVersions[p] = pinned ? normalizePluginVersion(pinned) : "latest";
+      }
       const token = `jn_${randomTokenHex(16)}`;
       const expiresUnix = nowSec + ttlSec;
       const rec: ChannelJoinTokenRecord = {
@@ -919,6 +1180,7 @@ export async function handleHubRoute(opts: {
         channel: slug,
         label: cleanText(body.label || `${slug}-vm`, 64) || `${slug}-vm`,
         plugins,
+        plugin_versions: pluginVersions,
         ...(body.dialtone_invite ? { dialtone_invite: String(body.dialtone_invite).trim().slice(0, 2048) } : {}),
         ...(body.node_name ? { node_name: cleanText(body.node_name, 64) } : {}),
         created_by: actor.email,
@@ -939,6 +1201,7 @@ export async function handleHubRoute(opts: {
           channel: slug,
           label: rec.label,
           plugins,
+          plugin_versions: pluginVersions,
           expires_at: rec.expires_at,
           join_url: `${url.origin}/join/${token}`,
           install_sh: installSh,

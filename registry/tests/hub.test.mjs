@@ -263,7 +263,8 @@ test("unified hub: /api/p catalog, channel default plugins, 1-line /join/<token>
   );
   assert.equal(metalAdmin.status, 200);
   const metalAdminHtml = await metalAdmin.text();
-  assert.match(metalAdminHtml, /VM QUICK-JOIN &amp; CHANNEL DEFAULT PLUGINS/);
+  assert.match(metalAdminHtml, /AUTHORIZED PLUGINS &amp; PINNED VERSIONS/);
+  assert.match(metalAdminHtml, /VM QUICK-JOIN BOOTSTRAP/);
   assert.match(metalAdminHtml, /gpu-vm-2/);
 
   // 8. Revoking the join token immediately returns 404 on /join/<token>/install.sh and 401 on test POST

@@ -174,6 +174,26 @@ export async function readHostedPluginRecord(
   return readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
 }
 
+export async function upsertHostedPluginRecord(
+  kv: KvNamespaceBinding,
+  record: PublicPluginRecord,
+): Promise<void> {
+  await kv.put(pluginRecordKey(record.name), JSON.stringify(record));
+  await addToIndex(kv, PLUGINS_INDEX_KEY, record.name);
+}
+
+export async function deleteHostedPluginRecord(
+  kv: KvNamespaceBinding,
+  name: string,
+): Promise<boolean> {
+  const existing = await readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
+  await kv.delete(pluginRecordKey(name));
+  const current = (await readJsonKv<string[]>(kv, PLUGINS_INDEX_KEY)) ?? [];
+  const next = current.filter((x) => x !== name);
+  await kv.put(PLUGINS_INDEX_KEY, JSON.stringify(next));
+  return Boolean(existing);
+}
+
 export async function readLatestReleaseForRepo(
   kv: KvNamespaceBinding | undefined,
   repo: string,

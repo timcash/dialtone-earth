@@ -22,11 +22,21 @@ export interface RepoPermission {
   invited_at?: string;
 }
 
+export interface ChannelPluginAuth {
+  plugin: string;
+  version: string;
+  default_install: boolean;
+  authorized_by: string;
+  updated_at: string;
+}
+
 export interface RbacChannel {
   slug: string;
   label: string;
   origins?: string[];
   default_plugins?: string[];
+  /** Per-channel authorized plugins with pinned version ("0.2.0" or "latest"). */
+  authorized_plugins?: Record<string, ChannelPluginAuth>;
   members: Record<string, RbacMember>;
   updated_at: string;
 }

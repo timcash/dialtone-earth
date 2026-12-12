@@ -1,14 +1,24 @@
 import {
   verifySessionCookie,
+  type KvNamespaceBinding,
   type MagicLinkDeps,
   type MagicLinkEnv,
   type SendEmailPayload,
 } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
 import {
+  isApnsConfigured,
+  listPushDevicesForEmail,
+  sendApprovalPushToEmails,
+  type PushEnv,
+} from "./push.ts";
+import {
   canAdminChannel,
+  getPkceSession,
+  isSiteSuperuser,
   isValidChannelSlug,
   loadRbacState,
+  normalizeEmail,
   randomTokenHex,
   sha256Base64Url,
   verifyCliBearerToken,
@@ -24,7 +34,7 @@ export type GrantType =
   | "admin_shell"
   | "vault_box";
 
-export interface GrantsEnv extends MagicLinkEnv, RbacEnv {
+export interface GrantsEnv extends MagicLinkEnv, RbacEnv, PushEnv {
   /** R2 bucket storing encrypted vault blobs (`vault/<service>.bin`). */
   DIALTONE_REGISTRY?: R2BucketBinding;
   /** Ed25519 private key (`ed25519sec_<b64u32>`) for signing offline-verifiable grant & admin leases. */
@@ -125,8 +135,10 @@ export interface ActiveGrantSummary {
 
 const GRANT_PREFIX = "grant:rec:";
 const GRANT_CLICK_PREFIX = "grant:click:";
+const GRANT_PENDING_INDEX_KEY = "grant:pending:v1";
 const GRANT_ACTIVE_INDEX_PREFIX = "grant:active:";
 const GRANT_REVOKED_NODE_PREFIX = "grant:revoked_node:";
+export const CLI_PENDING_INDEX_PREFIX = "cli:pending:v1:";
 const VAULT_INDEX_KEY = "vault:index";
 const VAULT_META_PREFIX = "vault:meta:";
 const VAULT_SERVICE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -769,6 +781,264 @@ async function resolveSuperuserEmail(
   return null;
 }
 
+async function resolveAuthenticatedEmail(
+  request: Request,
+  env: GrantsEnv,
+  host: string,
+  nowSec: number,
+): Promise<string | null> {
+  const cli = await verifyCliBearerToken(request, env);
+  if (cli.valid && cli.email) return normalizeEmail(cli.email);
+  const session = await verifySessionCookie(request, env, host, nowSec);
+  if (session.valid && session.subject) return normalizeEmail(session.subject);
+  return null;
+}
+
+const SUPERUSER_ONLY_GRANT_TYPES = new Set<GrantType>(["vault_box", "gcp_token", "cf_token"]);
+
+function canApproveGrantRecord(
+  env: GrantsEnv,
+  rbac: Awaited<ReturnType<typeof loadRbacState>>,
+  email: string,
+  rec: Pick<GrantRecord, "grant_type" | "channel">,
+): boolean {
+  if (isSiteSuperuser(env, rbac, email)) return true;
+  if (SUPERUSER_ONLY_GRANT_TYPES.has(rec.grant_type)) return false;
+  return canAdminChannel(env, rbac, email, rec.channel);
+}
+
+async function addPendingGrantId(kv: KvNamespaceBinding, grantId: string): Promise<void> {
+  const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
+  const ids: string[] = raw ? ((JSON.parse(raw) as string[]) || []) : [];
+  const next = [grantId, ...ids.filter((id) => id !== grantId)].slice(0, 100);
+  await kv.put(GRANT_PENDING_INDEX_KEY, JSON.stringify(next), { expirationTtl: PENDING_TTL_SEC * 2 });
+}
+
+async function removePendingGrantId(kv: KvNamespaceBinding, grantId: string): Promise<void> {
+  const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
+  if (!raw) return;
+  try {
+    const ids = (JSON.parse(raw) as string[]).filter((id) => id !== grantId);
+    await kv.put(GRANT_PENDING_INDEX_KEY, JSON.stringify(ids), { expirationTtl: PENDING_TTL_SEC * 2 });
+  } catch {
+    // ignore malformed index
+  }
+}
+
+async function listPendingGrantRecords(
+  kv: KvNamespaceBinding,
+  nowSec: number,
+): Promise<GrantRecord[]> {
+  const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
+  if (!raw) return [];
+  let ids: string[] = [];
+  try {
+    ids = JSON.parse(raw) as string[];
+  } catch {
+    return [];
+  }
+  const out: GrantRecord[] = [];
+  const liveIds: string[] = [];
+  for (const id of ids) {
+    const recRaw = await kv.get(`${GRANT_PREFIX}${id}`);
+    if (!recRaw) continue;
+    try {
+      const rec = JSON.parse(recRaw) as GrantRecord;
+      if (rec.status === "pending" && Date.parse(rec.expires_at) > nowSec * 1000) {
+        out.push(rec);
+        liveIds.push(id);
+      }
+    } catch {
+      // ignore malformed
+    }
+  }
+  if (liveIds.length !== ids.length) {
+    await kv.put(GRANT_PENDING_INDEX_KEY, JSON.stringify(liveIds), { expirationTtl: PENDING_TTL_SEC * 2 });
+  }
+  return out;
+}
+
+export interface PendingCliLoginSummary {
+  state: string;
+  email: string;
+  device_name: string;
+  verify_code: string;
+  channel: string;
+  created_at: string;
+}
+
+async function listPendingCliLoginsForEmail(
+  kv: KvNamespaceBinding,
+  email: string,
+): Promise<PendingCliLoginSummary[]> {
+  const norm = normalizeEmail(email);
+  const raw = await kv.get(`${CLI_PENDING_INDEX_PREFIX}${norm}`);
+  if (!raw) return [];
+  let states: string[] = [];
+  try {
+    states = JSON.parse(raw) as string[];
+  } catch {
+    return [];
+  }
+  const out: PendingCliLoginSummary[] = [];
+  const liveStates: string[] = [];
+  for (const st of states) {
+    const rec = await getPkceSession(kv, st);
+    if (rec && rec.status === "pending" && normalizeEmail(rec.email) === norm) {
+      out.push({
+        state: rec.state,
+        email: rec.email,
+        device_name: rec.device_name,
+        verify_code: rec.verify_code,
+        channel: rec.channel,
+        created_at: rec.created_at,
+      });
+      liveStates.push(st);
+    }
+  }
+  if (liveStates.length !== states.length) {
+    await kv.put(`${CLI_PENDING_INDEX_PREFIX}${norm}`, JSON.stringify(liveStates), { expirationTtl: 600 });
+  }
+  return out;
+}
+
+type CommitDecisionOutcome =
+  | { ok: true; status: "approved" | "denied"; rec: GrantRecord }
+  | { ok: false; statusCode: number; error: string };
+
+async function commitGrantDecision(opts: {
+  env: GrantsEnv;
+  kv: KvNamespaceBinding;
+  rec: GrantRecord;
+  decision: "approve" | "deny";
+  approver: string;
+  nowSec: number;
+  nowIso: string;
+  fetchImpl: typeof fetch;
+}): Promise<CommitDecisionOutcome> {
+  const { env, kv, rec, decision, approver, nowSec, nowIso, fetchImpl } = opts;
+  await removePendingGrantId(kv, rec.grant_id);
+
+  if (decision === "deny") {
+    rec.status = "denied";
+    await kv.put(`${GRANT_PREFIX}${rec.grant_id}`, JSON.stringify(rec), { expirationTtl: PICKUP_TTL_SEC });
+    return { ok: true, status: "denied", rec };
+  }
+
+  rec.status = "approved";
+  rec.approved_at = nowIso;
+  rec.approved_by = approver;
+  rec.expires_at = new Date((nowSec + rec.ttl_sec) * 1000).toISOString();
+  rec.lease = await signGrantLease(env, rec, approver, nowSec);
+  if (rec.grant_type === "admin_exec" || rec.grant_type === "admin_shell") {
+    rec.admin_lease = await signAdminLease(env, rec, nowSec);
+  }
+
+  if (rec.grant_type === "gcp_token" && env.GCP_MINTER_SA_JSON) {
+    if (!rec.x25519_pubkey) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: "Request missing ephemeral x25519_pubkey required to seal short-lived GCP token",
+      };
+    }
+    try {
+      const minted = await mintShortLivedGcpToken(env, rec.scope, rec.ttl_sec, nowSec, fetchImpl);
+      if (minted) {
+        const sealed = await sealAuthBox1(
+          rec.x25519_pubkey,
+          new TextEncoder().encode(JSON.stringify(minted)),
+        );
+        rec.sealed_payload_b64 = b64Encode(sealed);
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 502,
+        error: `Token mint failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  } else if (rec.grant_type === "cf_token" && env.CF_MINTER_PARENT_TOKEN) {
+    if (!rec.x25519_pubkey) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: "Request missing ephemeral x25519_pubkey required to seal short-lived Cloudflare token",
+      };
+    }
+    try {
+      const minted = await mintShortLivedCfToken(
+        env,
+        rec.scope,
+        rec.node_name,
+        rec.ttl_sec,
+        nowSec,
+        fetchImpl,
+      );
+      if (minted) {
+        const sealed = await sealAuthBox1(
+          rec.x25519_pubkey,
+          new TextEncoder().encode(JSON.stringify(minted)),
+        );
+        rec.sealed_payload_b64 = b64Encode(sealed);
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 502,
+        error: `Cloudflare token mint failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  } else if (rec.grant_type === "vault_box" && env.DIALTONE_REGISTRY) {
+    if (!rec.x25519_pubkey) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: "Request missing ephemeral x25519_pubkey required to seal vault blob",
+      };
+    }
+    const service = rec.scope.replace(/^vault:/i, "").trim().toLowerCase();
+    if (!VAULT_SERVICE_RE.test(service)) {
+      return { ok: false, statusCode: 400, error: "Invalid vault service name in scope" };
+    }
+    const obj = await env.DIALTONE_REGISTRY.get(`vault/${service}.bin`);
+    if (!obj) {
+      return { ok: false, statusCode: 404, error: `Vault blob for '${service}' not found in R2` };
+    }
+    const rawBytes = new Uint8Array(await obj.arrayBuffer());
+    const sealed = await sealAuthBox1(rec.x25519_pubkey, rawBytes);
+    rec.sealed_payload_b64 = b64Encode(sealed);
+  }
+
+  // Keep pickup window short when carrying sealed token; otherwise keep for lease TTL.
+  const kvTtl = rec.sealed_payload_b64 ? PICKUP_TTL_SEC : Math.max(PICKUP_TTL_SEC, rec.ttl_sec);
+  await kv.put(`${GRANT_PREFIX}${rec.grant_id}`, JSON.stringify(rec), { expirationTtl: kvTtl });
+
+  // Record nonsecret metadata in active channel grant index for /<channel>/admin.
+  const idxKey = `${GRANT_ACTIVE_INDEX_PREFIX}${rec.channel}`;
+  const existingRaw = await kv.get(idxKey);
+  const existing: ActiveGrantSummary[] = existingRaw
+    ? (JSON.parse(existingRaw) as ActiveGrantSummary[]).filter(
+        (g) => Date.parse(g.expires_at) > nowSec * 1000 && g.status === "approved",
+      )
+    : [];
+  existing.unshift({
+    grant_id: rec.grant_id,
+    node_id: rec.node_id,
+    node_name: rec.node_name,
+    channel: rec.channel,
+    grant_type: rec.grant_type,
+    scope: rec.scope,
+    status: "approved",
+    approved_at: nowIso,
+    expires_at: rec.expires_at,
+    approved_by: approver,
+  });
+  await kv.put(idxKey, JSON.stringify(existing.slice(0, 100)), { expirationTtl: MAX_LEASE_TTL_SEC });
+
+  return { ok: true, status: "approved", rec };
+}
+
 export async function handleGrantsRoute(opts: {
   request: Request;
   env: GrantsEnv;
@@ -917,7 +1187,7 @@ export async function handleGrantsRoute(opts: {
     return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
   }
 
-  // 2. Request a scoped, time-limited grant (emails OWNER_EMAIL with 1-tap confirmation page).
+  // 2. Request a scoped, time-limited grant (notifies iOS app via APNs + optional email fallback).
   if (path === "/api/grants/request" && request.method === "POST") {
     let body: {
       node_id?: string;
@@ -933,6 +1203,7 @@ export async function handleGrantsRoute(opts: {
       action?: string;
       mode?: string;
       cmd_sha256?: string;
+      notify?: string;
     };
     try {
       body = (await request.json()) as typeof body;
@@ -952,6 +1223,7 @@ export async function handleGrantsRoute(opts: {
     const adminAction = String(body.action || "").trim().toLowerCase();
     const adminMode = String(body.mode || "").trim().toLowerCase();
     const adminCmdSha256 = String(body.cmd_sha256 || "").trim().toLowerCase();
+    const notifyMode = String(body.notify || "auto").trim().toLowerCase();
     const rawTtl = typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec) ? Math.floor(body.ttl_sec) : 1800;
     const ttlSec = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, rawTtl));
 
@@ -1009,29 +1281,75 @@ export async function handleGrantsRoute(opts: {
 
     await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PENDING_TTL_SEC });
     await kv.put(await clickTokenKvKey(clickToken), grantId, { expirationTtl: PENDING_TTL_SEC });
+    await addPendingGrantId(kv, grantId);
 
+    // Determine target approver emails: site superuser + (for non-vault grants) channel admins.
     const ownerEmail = getOwnerEmail(env);
-    const fromEmail = (env.MAGIC_LINK_FROM || `auth@${host}`).trim();
-    const reviewUrl = `${url.origin}/auth/grant?token=${encodeURIComponent(clickToken)}`;
-    await sendGrantEmail(env, deps, {
-      from: { email: fromEmail, name: "dialtone.earth" },
-      to: ownerEmail,
-      subject: `Approve ${grantType} (${channel}): ${nodeName} -> ${scope}`,
-      text: [
-        `Temporary access request on ${host}`,
-        `Node: ${nodeName} (${nodeId})`,
-        `Channel: ${channel}`,
-        `Type: ${grantType}`,
-        `Scope: ${scope}`,
-        `TTL: ${ttlSec}s`,
-        reason ? `Reason: ${reason}` : "",
-        "",
-        `Review & approve (1-tap confirmation page): ${reviewUrl}`,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      html: renderGrantApprovalEmailHtml({ host, rec, reviewUrl }),
-    });
+    const approverEmails = new Set<string>([ownerEmail]);
+    if (!SUPERUSER_ONLY_GRANT_TYPES.has(grantType)) {
+      const rbac = await loadRbacState(env);
+      const ch = rbac.channels[channel];
+      if (ch?.members) {
+        for (const m of Object.values(ch.members)) {
+          if (m.role === "admin" && m.email) approverEmails.add(normalizeEmail(m.email));
+        }
+      }
+    }
+
+    const ttlMin = Math.max(1, Math.round(ttlSec / 60));
+    const pushResult =
+      notifyMode === "email"
+        ? { attempted: 0, delivered: 0, prefer_app_only: false, apns_configured: isApnsConfigured(env), errors: [] }
+        : await sendApprovalPushToEmails({
+            env,
+            emails: Array.from(approverEmails),
+            payload: {
+              kind: "grant",
+              title: `Approve ${grantType} (${ttlMin}m)`,
+              subtitle: `${nodeName} on ${channel}`,
+              body: reason ? `${scope} — ${reason}` : `Scope: ${scope}`,
+              badge: 1,
+              grant_id: grantId,
+              node_name: nodeName,
+              channel,
+              grant_type: grantType,
+              scope,
+              ttl_sec: ttlSec,
+              reason,
+            },
+            fetchImpl,
+            nowSec,
+          });
+
+    const skipEmail =
+      notifyMode === "app" ||
+      (notifyMode === "auto" && pushResult.delivered > 0 && pushResult.prefer_app_only);
+
+    let emailSent = false;
+    if (!skipEmail) {
+      const fromEmail = (env.MAGIC_LINK_FROM || `auth@${host}`).trim();
+      const reviewUrl = `${url.origin}/auth/grant?token=${encodeURIComponent(clickToken)}`;
+      await sendGrantEmail(env, deps, {
+        from: { email: fromEmail, name: "dialtone.earth" },
+        to: ownerEmail,
+        subject: `Approve ${grantType} (${channel}): ${nodeName} -> ${scope}`,
+        text: [
+          `Temporary access request on ${host}`,
+          `Node: ${nodeName} (${nodeId})`,
+          `Channel: ${channel}`,
+          `Type: ${grantType}`,
+          `Scope: ${scope}`,
+          `TTL: ${ttlSec}s`,
+          reason ? `Reason: ${reason}` : "",
+          "",
+          `Approve in the Dialtone iOS app OR via browser confirmation page: ${reviewUrl}`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        html: renderGrantApprovalEmailHtml({ host, rec, reviewUrl }),
+      });
+      emailSent = true;
+    }
 
     return jsonResp(
       {
@@ -1040,6 +1358,124 @@ export async function handleGrantsRoute(opts: {
         status: "pending",
         ttl_sec: ttlSec,
         expires_in_sec: PENDING_TTL_SEC,
+        push_sent: pushResult.delivered,
+        push_attempted: pushResult.attempted,
+        email_sent: emailSent,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // 2b. Native iOS / mobile / CLI pending approvals queue (no email required).
+  if (path === "/api/grants/pending" && request.method === "GET") {
+    const actorEmail = await resolveAuthenticatedEmail(request, env, host, nowSec);
+    if (!actorEmail) {
+      return jsonResp({ error: "Sign-in or Bearer CLI/iOS token required" }, 401, securityHeaders);
+    }
+    const rbac = await loadRbacState(env);
+    const [allPending, cliLogins, pushDevices] = await Promise.all([
+      listPendingGrantRecords(kv, nowSec),
+      listPendingCliLoginsForEmail(kv, actorEmail),
+      listPushDevicesForEmail(kv, actorEmail),
+    ]);
+    const visibleGrants = allPending
+      .filter((rec) => canApproveGrantRecord(env, rbac, actorEmail, rec))
+      .map((rec) => ({
+        grant_id: rec.grant_id,
+        node_id: rec.node_id,
+        node_name: rec.node_name,
+        channel: rec.channel,
+        grant_type: rec.grant_type,
+        scope: rec.scope,
+        reason: rec.reason,
+        ttl_sec: rec.ttl_sec,
+        status: rec.status,
+        created_at: rec.created_at,
+        expires_at: rec.expires_at,
+        ...(rec.admin_target ? { admin_target: rec.admin_target } : {}),
+        ...(rec.admin_action ? { admin_action: rec.admin_action } : {}),
+        ...(rec.admin_mode ? { admin_mode: rec.admin_mode } : {}),
+      }));
+    return jsonResp(
+      {
+        ok: true,
+        email: actorEmail,
+        is_superuser: isSiteSuperuser(env, rbac, actorEmail),
+        apns_configured: isApnsConfigured(env),
+        registered_push_devices: pushDevices.length,
+        prefer_app_only: pushDevices.some((d) => d.prefer_app_only),
+        pending_count: visibleGrants.length + cliLogins.length,
+        grants: visibleGrants,
+        cli_logins: cliLogins,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // 2c. Direct authenticated 1-tap Approve / Deny from iOS app (or notification action).
+  if (path === "/api/grants/decide" && request.method === "POST") {
+    const actorEmail = await resolveAuthenticatedEmail(request, env, host, nowSec);
+    if (!actorEmail) {
+      return jsonResp({ error: "Sign-in or Bearer CLI/iOS token required" }, 401, securityHeaders);
+    }
+    let body: { grant_id?: string; decision?: string; ttl_sec?: number };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
+    }
+    const grantId = String(body.grant_id || "").trim();
+    const decision = String(body.decision || "").trim().toLowerCase();
+    if (!grantId || (decision !== "approve" && decision !== "deny")) {
+      return jsonResp({ error: "grant_id and decision ('approve' | 'deny') are required" }, 400, securityHeaders);
+    }
+    const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
+    if (!rawRec) {
+      await removePendingGrantId(kv, grantId);
+      return jsonResp({ error: "Grant request not found or expired" }, 404, securityHeaders);
+    }
+    const rec = JSON.parse(rawRec) as GrantRecord;
+    const rbac = await loadRbacState(env);
+    if (!canApproveGrantRecord(env, rbac, actorEmail, rec)) {
+      return jsonResp(
+        { error: `Forbidden: account '${actorEmail}' cannot approve ${rec.grant_type} on '${rec.channel}'` },
+        403,
+        securityHeaders,
+      );
+    }
+    if (rec.status !== "pending") {
+      await removePendingGrantId(kv, grantId);
+      return jsonResp({ error: `Grant already ${rec.status}`, status: rec.status }, 409, securityHeaders);
+    }
+    if (typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec)) {
+      rec.ttl_sec = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, Math.floor(body.ttl_sec)));
+    }
+    const outcome = await commitGrantDecision({
+      env,
+      kv,
+      rec,
+      decision: decision as "approve" | "deny",
+      approver: actorEmail,
+      nowSec,
+      nowIso,
+      fetchImpl,
+    });
+    if (!outcome.ok) {
+      return jsonResp({ error: outcome.error }, outcome.statusCode, securityHeaders);
+    }
+    return jsonResp(
+      {
+        ok: true,
+        grant_id: outcome.rec.grant_id,
+        status: outcome.status,
+        node_name: outcome.rec.node_name,
+        channel: outcome.rec.channel,
+        grant_type: outcome.rec.grant_type,
+        scope: outcome.rec.scope,
+        approved_by: actorEmail,
+        expires_at: outcome.rec.expires_at,
       },
       200,
       securityHeaders,
@@ -1114,154 +1550,24 @@ export async function handleGrantsRoute(opts: {
         return htmlResp(renderGrantConfirmPage({ valid: false, error: "Request already resolved" }), 409, securityHeaders);
       }
 
-      const approver = getOwnerEmail(env);
-      if (decision === "deny") {
-        rec.status = "denied";
-        await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PICKUP_TTL_SEC });
-        return htmlResp(renderGrantConfirmPage({ valid: true, rec, doneStatus: "denied" }), 200, securityHeaders);
-      }
-
-      rec.status = "approved";
-      rec.approved_at = nowIso;
-      rec.approved_by = approver;
-      rec.expires_at = new Date((nowSec + rec.ttl_sec) * 1000).toISOString();
-      rec.lease = await signGrantLease(env, rec, approver, nowSec);
-      if (rec.grant_type === "admin_exec" || rec.grant_type === "admin_shell") {
-        rec.admin_lease = await signAdminLease(env, rec, nowSec);
-      }
-
-      if (rec.grant_type === "gcp_token" && env.GCP_MINTER_SA_JSON) {
-        if (!rec.x25519_pubkey) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: "Request missing ephemeral x25519_pubkey required to seal short-lived GCP token",
-            }),
-            400,
-            securityHeaders,
-          );
-        }
-        try {
-          const minted = await mintShortLivedGcpToken(env, rec.scope, rec.ttl_sec, nowSec, fetchImpl);
-          if (minted) {
-            const sealed = await sealAuthBox1(
-              rec.x25519_pubkey,
-              new TextEncoder().encode(JSON.stringify(minted)),
-            );
-            rec.sealed_payload_b64 = b64Encode(sealed);
-          }
-        } catch (err) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: `Token mint failed: ${err instanceof Error ? err.message : String(err)}`,
-            }),
-            502,
-            securityHeaders,
-          );
-        }
-      } else if (rec.grant_type === "cf_token" && env.CF_MINTER_PARENT_TOKEN) {
-        if (!rec.x25519_pubkey) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: "Request missing ephemeral x25519_pubkey required to seal short-lived Cloudflare token",
-            }),
-            400,
-            securityHeaders,
-          );
-        }
-        try {
-          const minted = await mintShortLivedCfToken(
-            env,
-            rec.scope,
-            rec.node_name,
-            rec.ttl_sec,
-            nowSec,
-            fetchImpl,
-          );
-          if (minted) {
-            const sealed = await sealAuthBox1(
-              rec.x25519_pubkey,
-              new TextEncoder().encode(JSON.stringify(minted)),
-            );
-            rec.sealed_payload_b64 = b64Encode(sealed);
-          }
-        } catch (err) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: `Cloudflare token mint failed: ${err instanceof Error ? err.message : String(err)}`,
-            }),
-            502,
-            securityHeaders,
-          );
-        }
-      } else if (rec.grant_type === "vault_box" && env.DIALTONE_REGISTRY) {
-        if (!rec.x25519_pubkey) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: "Request missing ephemeral x25519_pubkey required to seal vault blob",
-            }),
-            400,
-            securityHeaders,
-          );
-        }
-        const service = rec.scope.replace(/^vault:/i, "").trim().toLowerCase();
-        if (!VAULT_SERVICE_RE.test(service)) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: "Invalid vault service name in scope",
-            }),
-            400,
-            securityHeaders,
-          );
-        }
-        const obj = await env.DIALTONE_REGISTRY.get(`vault/${service}.bin`);
-        if (!obj) {
-          return htmlResp(
-            renderGrantConfirmPage({
-              valid: false,
-              error: `Vault blob for '${service}' not found in R2`,
-            }),
-            404,
-            securityHeaders,
-          );
-        }
-        const rawBytes = new Uint8Array(await obj.arrayBuffer());
-        const sealed = await sealAuthBox1(rec.x25519_pubkey, rawBytes);
-        rec.sealed_payload_b64 = b64Encode(sealed);
-      }
-
-      // Keep pickup window short when carrying sealed token; otherwise keep for lease TTL.
-      const kvTtl = rec.sealed_payload_b64 ? PICKUP_TTL_SEC : Math.max(PICKUP_TTL_SEC, rec.ttl_sec);
-      await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: kvTtl });
-
-      // Record nonsecret metadata in active channel grant index for /<channel>/admin.
-      const idxKey = `${GRANT_ACTIVE_INDEX_PREFIX}${rec.channel}`;
-      const existingRaw = await kv.get(idxKey);
-      const existing: ActiveGrantSummary[] = existingRaw
-        ? (JSON.parse(existingRaw) as ActiveGrantSummary[]).filter(
-            (g) => Date.parse(g.expires_at) > nowSec * 1000 && g.status === "approved",
-          )
-        : [];
-      existing.unshift({
-        grant_id: rec.grant_id,
-        node_id: rec.node_id,
-        node_name: rec.node_name,
-        channel: rec.channel,
-        grant_type: rec.grant_type,
-        scope: rec.scope,
-        status: "approved",
-        approved_at: nowIso,
-        expires_at: rec.expires_at,
-        approved_by: approver,
+      const outcome = await commitGrantDecision({
+        env,
+        kv,
+        rec,
+        decision: decision as "approve" | "deny",
+        approver: getOwnerEmail(env),
+        nowSec,
+        nowIso,
+        fetchImpl,
       });
-      await kv.put(idxKey, JSON.stringify(existing.slice(0, 100)), { expirationTtl: MAX_LEASE_TTL_SEC });
-
-      return htmlResp(renderGrantConfirmPage({ valid: true, rec, doneStatus: "approved" }), 200, securityHeaders);
+      if (!outcome.ok) {
+        return htmlResp(renderGrantConfirmPage({ valid: false, error: outcome.error }), outcome.statusCode, securityHeaders);
+      }
+      return htmlResp(
+        renderGrantConfirmPage({ valid: true, rec: outcome.rec, doneStatus: outcome.status }),
+        200,
+        securityHeaders,
+      );
     }
 
     return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);

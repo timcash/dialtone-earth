@@ -12,6 +12,7 @@ import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
 import { handlePlatformRoute } from "./platform.ts";
+import { handlePushRoute } from "./push.ts";
 import { canViewChannel, loadRbacState, verifyCliBearerToken } from "./rbac.ts";
 import { handleRegistryRoute, type RegistryEnv } from "./registry.ts";
 import { handleStagingRoute } from "./staging.ts";
@@ -112,6 +113,19 @@ export async function handleGatewayRequest(
   const verifyJwt = deps.verifyJwt ?? verifyCloudflareAccessJwt;
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
+
+  if (url.pathname.startsWith("/api/push/")) {
+    const pushResp = await handlePushRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      fetchImpl,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (pushResp) {
+      return pushResp;
+    }
+  }
 
   if (
     url.pathname === "/auth/grant" ||

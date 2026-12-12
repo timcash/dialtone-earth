@@ -4,8 +4,22 @@ import {
   type SendEmailPayload,
 } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
-import { listActiveGrantsForChannels, type ActiveGrantSummary } from "./grants.ts";
-import { listActiveJoinTokensForChannel, type ChannelJoinTokenRecord } from "./hub.ts";
+import {
+  CLI_PENDING_INDEX_PREFIX,
+  listActiveGrantsForChannels,
+  type ActiveGrantSummary,
+} from "./grants.ts";
+import {
+  isApnsConfigured,
+  listPushDevicesForEmail,
+  sendApprovalPushToEmails,
+} from "./push.ts";
+import {
+  buildUnifiedCatalog,
+  listActiveJoinTokensForChannel,
+  type ChannelJoinTokenRecord,
+  type UnifiedPluginManifest,
+} from "./hub.ts";
 import {
   handleLanesApi,
   readLaneManifest,
@@ -42,6 +56,7 @@ import {
   sha256Base64Url,
   SUPERUSER_CHANNEL,
   verifyCliBearerToken,
+  type ChannelPluginAuth,
   type RbacChannel,
   type RbacRole,
   type RbacState,
@@ -401,7 +416,11 @@ function renderAdminHtml(opts: {
   channel: RbacChannel;
   isSuperuserPage: boolean;
   allChannels: RbacChannel[];
+  catalog: UnifiedPluginManifest[];
+  channelAuthorizedPlugins: ChannelPluginAuth[];
   devices: Array<{ device_id: string; email: string; device_name: string; channel: string; created_at: string }>;
+  pushDevices: Array<{ device_id: string; device_name: string; environment: string; prefer_app_only: boolean; updated_at: string }>;
+  apnsConfigured: boolean;
   grants: ActiveGrantSummary[];
   hostedRepos: StoredRepoRecord[];
   hostedPlugins: string[];
@@ -536,26 +555,71 @@ function renderAdminHtml(opts: {
       </section>`
     : "";
 
-  const defaultPluginsStr = (opts.channel.default_plugins || []).join(", ");
-  const joinTokenRows = opts.joinTokens
+  const catalogPluginsOnly = opts.catalog.filter((p) => p.name !== "dialtone");
+  const catalogOptionHtml = catalogPluginsOnly
     .map(
-      (j) => `<tr>
-        <td data-label="LABEL"><strong>${escapeHtml(j.label)}</strong></td>
-        <td data-label="PLUGINS"><code>${escapeHtml(j.plugins.join(", ") || "none")}</code></td>
-        <td data-label="1-LINE INSTALL"><code>curl -fsSL ${escapeHtml(opts.origin)}/join/${escapeHtml(j.token)}/install.sh | sh</code></td>
-        <td data-label="EXPIRES" class="muted">${escapeHtml(j.expires_at)}</td>
-        <td class="action-cell"><a class="link" href="/join/${encodeURIComponent(j.token)}">Open</a> <button class="rm-join-token secondary" data-token="${escapeHtml(j.token)}">Revoke</button></td>
+      (p) =>
+        `<option value="${escapeHtml(p.name)}" data-version="${escapeHtml(p.version || "latest")}">${escapeHtml(p.name)} (${escapeHtml(p.version ? "v" + p.version : "latest")})</option>`,
+    )
+    .join("");
+
+  const authorizedPluginRows = opts.channelAuthorizedPlugins
+    .map(
+      (ap) => `<tr>
+        <td data-label="PLUGIN"><a class="link" href="/p/${encodeURIComponent(ap.plugin)}"><code>${escapeHtml(ap.plugin)}</code></a></td>
+        <td data-label="PINNED VERSION"><code>${escapeHtml(ap.version === "latest" ? "latest" : "v" + ap.version)}</code></td>
+        <td data-label="AUTO-INSTALL ON JOIN">${ap.default_install ? '<span class="ok">YES</span>' : '<span class="muted">manual</span>'}</td>
+        <td data-label="AUTHORIZED BY" class="muted">${escapeHtml(ap.authorized_by)}</td>
+        <td data-label="UPDATED" class="muted">${escapeHtml(ap.updated_at)}</td>
+        <td class="action-cell"><button class="rm-auth-plugin secondary" data-plugin="${escapeHtml(ap.plugin)}">Revoke</button></td>
       </tr>`,
     )
     .join("");
 
-  const vmQuickJoinSection = `<section class="card">
-    <h2>VM QUICK-JOIN &amp; CHANNEL DEFAULT PLUGINS (<code>/${escapeHtml(slug)}</code>)</h2>
-    <p class="muted">Configure default plugins installed automatically when a new VM joins <code>${escapeHtml(slug)}</code>, and mint a 1-line zero-GitHub bootstrap link.</p>
-    <form id="default-plugins-form" class="inline-form" style="margin-bottom:12px;">
-      <input name="plugins" autocapitalize="none" autocorrect="off" value="${escapeHtml(defaultPluginsStr)}" placeholder="e.g. shell, video, robot-chat" style="min-width:260px;" />
-      <button type="submit">Save Default Plugins</button>
+  const channelPluginsSection = `<section class="card">
+    <h2>AUTHORIZED PLUGINS &amp; PINNED VERSIONS (<code>/${escapeHtml(slug)}</code>)</h2>
+    <p class="muted">Channel admins control which plugins and exact versions are authorized on <code>${escapeHtml(slug)}</code>. Global plugin pages are managed separately by the site superuser.</p>
+    <div class="table-wrap">
+    <table class="mobile-cards" id="channel-plugins-table">
+      <thead><tr><th>PLUGIN</th><th>PINNED VERSION</th><th>AUTO-INSTALL ON JOIN</th><th>AUTHORIZED BY</th><th>UPDATED</th><th>ACTION</th></tr></thead>
+      <tbody>${authorizedPluginRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No plugins authorized on this channel yet. Authorize a plugin below.</td></tr>'}</tbody>
+    </table>
+    </div>
+    <form id="authorize-plugin-form" class="inline-form">
+      <select name="plugin_select" id="authorize-plugin-select" aria-label="Catalog plugin">
+        <option value="">-- select plugin --</option>
+        ${catalogOptionHtml}
+      </select>
+      <input name="plugin_custom" autocapitalize="none" autocorrect="off" placeholder="or custom plugin slug" />
+      <input name="version" id="authorize-plugin-version" autocapitalize="none" autocorrect="off" value="latest" placeholder="0.2.0 or latest" required />
+      <label class="check-row"><input type="checkbox" name="default_install" checked /> <span>Auto-install on VM join</span></label>
+      <button type="submit">Authorize Plugin Version</button>
     </form>
+  </section>`;
+
+  const joinTokenRows = opts.joinTokens
+    .map((j) => {
+      const pluginSummary = j.plugins.length
+        ? j.plugins
+            .map((p) => {
+              const pv = j.plugin_versions?.[p];
+              return pv && pv !== "latest" ? `${p}@${pv}` : p;
+            })
+            .join(", ")
+        : "none";
+      return `<tr>
+        <td data-label="LABEL"><strong>${escapeHtml(j.label)}</strong></td>
+        <td data-label="PLUGINS"><code>${escapeHtml(pluginSummary)}</code></td>
+        <td data-label="1-LINE INSTALL"><code>curl -fsSL ${escapeHtml(opts.origin)}/join/${escapeHtml(j.token)}/install.sh | sh</code></td>
+        <td data-label="EXPIRES" class="muted">${escapeHtml(j.expires_at)}</td>
+        <td class="action-cell"><a class="link" href="/join/${encodeURIComponent(j.token)}">Open</a> <button class="rm-join-token secondary" data-token="${escapeHtml(j.token)}">Revoke</button></td>
+      </tr>`;
+    })
+    .join("");
+
+  const vmQuickJoinSection = `<section class="card">
+    <h2>VM QUICK-JOIN BOOTSTRAP (<code>/${escapeHtml(slug)}</code>)</h2>
+    <p class="muted">Mint a 1-line zero-GitHub bootstrap link that installs <code>dialtone</code> plus every version-pinned auto-install plugin authorized above.</p>
     <form id="mint-join-form" class="inline-form" style="margin-bottom:12px;">
       <input name="label" autocapitalize="none" autocorrect="off" placeholder="VM label (e.g. gpu-vm-2)" />
       <input name="dialtone_invite" autocapitalize="none" autocorrect="off" placeholder="optional dialtone-invite-v2:... ticket" />
@@ -575,29 +639,89 @@ function renderAdminHtml(opts: {
     </div>
   </section>`;
 
+  const channelsTableRows = opts.allChannels
+    .map((c) => {
+      const chMembers = Object.values(c.members || {});
+      const admins = chMembers.filter((m) => m.role === "admin").map((m) => m.email);
+      const authCount = Object.keys(c.authorized_plugins || {}).length || (c.default_plugins || []).length;
+      const liveHref = c.slug === SUPERUSER_CHANNEL ? "/" : `/${encodeURIComponent(c.slug)}`;
+      const liveLabel = c.slug === SUPERUSER_CHANNEL ? "/" : `/${c.slug}`;
+      return `<tr>
+        <td data-label="CHANNEL"><code>${escapeHtml(c.slug)}</code></td>
+        <td data-label="LABEL">${escapeHtml(c.label)}</td>
+        <td data-label="CHANNEL ADMINS"><code>${escapeHtml(admins.join(", ") || "owner")}</code></td>
+        <td data-label="MEMBERS">${chMembers.length}</td>
+        <td data-label="PLUGINS">${authCount}</td>
+        <td data-label="UPDATED" class="muted">${escapeHtml((c.updated_at || "").slice(0, 19).replace("T", " "))}</td>
+        <td data-label="PAGES"><a class="link" href="${liveHref}">${escapeHtml(liveLabel)}</a> · <a class="link" href="/${encodeURIComponent(c.slug)}/admin">Admin</a> · <a class="link" href="/c/${encodeURIComponent(c.slug)}/tests">Tests</a> · <a class="link" href="/${encodeURIComponent(c.slug)}/logs">Logs</a></td>
+        <td class="action-cell">
+          <form class="assign-ch-admin-form" data-channel="${escapeHtml(c.slug)}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <input name="email" type="email" placeholder="admin@example.com" style="min-width:150px;padding:6px 8px;" required />
+            <button type="submit" class="secondary" style="padding:6px 10px;">Set Admin</button>
+          </form>
+        </td>
+      </tr>`;
+    })
+    .join("");
+
   const channelsSection = opts.isSuperuserPage
     ? `<section class="card">
-        <h2>ALL CHANNELS (SITE SUPERUSER)</h2>
+        <h2>CHANNELS DATABASE (SITE SUPERUSER)</h2>
+        <p class="muted">Create channels and assign per-channel admins who manage only their channel's users and version-pinned plugins at <code>/&lt;channel&gt;/admin</code>.</p>
         <div class="table-wrap">
-        <table class="mobile-cards">
-          <thead><tr><th>CHANNEL</th><th>MEMBERS</th><th>LIVE VIEW</th><th>SCOPED ADMIN</th><th>LOGS</th></tr></thead>
-          <tbody>${opts.allChannels
-            .map(
-              (c) => `<tr>
-                <td data-label="CHANNEL"><code>${escapeHtml(c.slug)}</code> (${escapeHtml(c.label)})</td>
-                <td data-label="MEMBERS">${Object.keys(c.members || {}).length}</td>
-                <td data-label="LIVE VIEW">${c.slug === SUPERUSER_CHANNEL ? '<a class="link" href="/">/</a>' : `<a class="link" href="/${encodeURIComponent(c.slug)}">/${escapeHtml(c.slug)}</a>`}</td>
-                <td data-label="SCOPED ADMIN"><a class="link" href="/${encodeURIComponent(c.slug)}/admin">/${escapeHtml(c.slug)}/admin</a></td>
-                <td data-label="LOGS"><a class="link" href="/${encodeURIComponent(c.slug)}/logs">/${escapeHtml(c.slug)}/logs</a></td>
-              </tr>`,
-            )
-            .join("")}</tbody>
+        <table class="mobile-cards" id="channels-table">
+          <thead><tr><th>CHANNEL</th><th>LABEL</th><th>CHANNEL ADMINS</th><th>MEMBERS</th><th>PLUGINS</th><th>UPDATED</th><th>PAGES</th><th>ASSIGN ADMIN</th></tr></thead>
+          <tbody>${channelsTableRows}</tbody>
         </table>
         </div>
         <form id="create-channel-form" class="inline-form">
-          <input name="slug" placeholder="new-channel-slug" autocapitalize="none" autocorrect="off" required />
+          <input name="slug" placeholder="channel-slug (e.g. factory)" autocapitalize="none" autocorrect="off" required />
           <input name="label" placeholder="Channel display label" />
+          <input name="admin_email" type="email" inputmode="email" autocapitalize="none" placeholder="channel-admin@example.com (optional)" />
           <button type="submit">Create Channel</button>
+        </form>
+      </section>`
+    : "";
+
+  const pluginDbRows = opts.catalog
+    .map((p) => {
+      const targetCount = Object.keys(p.targets || {}).length;
+      const testBadge = p.latest_test
+        ? p.latest_test.ok
+          ? `<span class="ok">PASS (${p.latest_test.pass}/${p.latest_test.pass + p.latest_test.fail})</span>`
+          : `<span class="err">FAIL (${p.latest_test.pass}/${p.latest_test.pass + p.latest_test.fail})</span>`
+        : `<span class="muted">-</span>`;
+      return `<tr>
+        <td data-label="PLUGIN"><a class="link" href="/p/${encodeURIComponent(p.name)}"><code>${escapeHtml(p.name)}</code></a></td>
+        <td data-label="REPO"><code>${escapeHtml(p.repo)}</code></td>
+        <td data-label="VERSION"><code>${escapeHtml(p.version ? "v" + p.version : "-")}</code></td>
+        <td data-label="DESCRIPTION" class="muted">${escapeHtml(p.description || "-")}</td>
+        <td data-label="BINARIES">${targetCount} OS</td>
+        <td data-label="HEAD"><code>${escapeHtml(p.head_sha ? p.head_sha.slice(0, 8) : "-")}</code></td>
+        <td data-label="TEST">${testBadge}</td>
+        <td data-label="PAGE"><a class="link" href="/p/${encodeURIComponent(p.name)}">/p/${escapeHtml(p.name)}</a></td>
+        <td class="action-cell">${p.name === "dialtone" ? '<span class="muted">core</span>' : `<button class="rm-plugin-page secondary" data-name="${escapeHtml(p.name)}">Delete</button>`}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const pluginsDatabaseSection = opts.isSuperuserPage
+    ? `<section class="card">
+        <h2>PLUGINS DATABASE (SITE SUPERUSER)</h2>
+        <p class="muted">Global plugin pages hosted at <code>/p/&lt;plugin&gt;</code> &amp; <code>/api/p/&lt;plugin&gt;</code>. Channels authorize specific versions independently on their own <code>/&lt;channel&gt;/admin</code> page.</p>
+        <div class="table-wrap">
+        <table class="mobile-cards" id="plugins-table">
+          <thead><tr><th>PLUGIN</th><th>REPO</th><th>VERSION</th><th>DESCRIPTION</th><th>BINARIES</th><th>HEAD</th><th>TEST</th><th>PAGE</th><th>ACTION</th></tr></thead>
+          <tbody>${pluginDbRows || '<tr class="empty-row"><td colspan="9" class="muted empty-cell">No plugin pages yet. Create one below.</td></tr>'}</tbody>
+        </table>
+        </div>
+        <form id="create-plugin-form" class="inline-form">
+          <input name="name" placeholder="plugin slug (e.g. lidar)" autocapitalize="none" autocorrect="off" required />
+          <input name="version" placeholder="version (e.g. 0.1.0)" value="0.1.0" autocapitalize="none" autocorrect="off" required />
+          <input name="description" placeholder="Short description for /p/<plugin>" style="min-width:220px;" />
+          <input name="repo" placeholder="repo slug (optional, default dialtone-<slug>)" autocapitalize="none" autocorrect="off" />
+          <input name="owner_email" type="email" inputmode="email" autocapitalize="none" placeholder="repo admin email (optional)" />
+          <button type="submit">Create / Update Plugin Page</button>
         </form>
       </section>`
     : "";
@@ -621,6 +745,8 @@ function renderAdminHtml(opts: {
 </header>
 <main>
   <div id="msg" role="status" aria-live="polite"></div>
+  ${channelsSection}
+  ${pluginsDatabaseSection}
   <section class="card">
     <h2>${escapeHtml(slug.toUpperCase())} MEMBERS &amp; ROLES</h2>
     <div class="table-wrap">
@@ -640,9 +766,9 @@ function renderAdminHtml(opts: {
       <button type="submit">Add / Update Member</button>
     </form>
   </section>
+  ${channelPluginsSection}
   ${vmQuickJoinSection}
   ${reposAccessSection}
-  ${channelsSection}
   <section class="card">
     <h2>CHANNEL CLOUD ORIGINS (GOOGLE VMs / TUNNELS)</h2>
     <p class="muted">One HTTPS origin URL per line (optional; overrides or extends MESH_ORIGINS_MAP for <code>/${escapeHtml(slug)}</code>).</p>
@@ -653,7 +779,7 @@ function renderAdminHtml(opts: {
   </section>
   <section class="card">
     <h2>TEMPORARY GRANTS &amp; NODE LOCKOUT (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
-    <p class="muted">Active time-limited cloud/channel grants approved via 1-tap email. Clicking Revoke locks out the node immediately.</p>
+    <p class="muted">Active time-limited cloud/channel grants approved via iOS app or 1-tap email. Clicking Revoke locks out the node immediately.</p>
     <div class="table-wrap">
     <table class="mobile-cards">
       <thead><tr><th>NODE</th><th>CHANNEL</th><th>TYPE</th><th>SCOPE</th><th>EXPIRES</th><th>ACTION</th></tr></thead>
@@ -662,11 +788,38 @@ function renderAdminHtml(opts: {
     </div>
   </section>
   <section class="card">
-    <h2>CLI DEVICES (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
+    <h2>IOS APPROVER APP &amp; PUSH NOTIFICATIONS</h2>
+    <p class="muted">Approve grants and CLI logins straight from the Dialtone iOS app without email. APNs remote push: <strong>${opts.apnsConfigured ? '<span class="ok">CONFIGURED</span>' : '<span class="muted">IN-APP / LOCAL POLLING (add APNS_KEY_P8 + APNS_KEY_ID for remote lock-screen push)</span>'}</strong></p>
+    <div class="inline-form" style="margin-bottom:10px;">
+      <button id="pair-ios-btn" type="button">Pair Dialtone iOS App (1-Tap Link)</button>
+      <button id="test-ios-push-btn" type="button" class="secondary">Send Test Push</button>
+    </div>
+    <div id="ios-pair-out" style="display:none;margin-bottom:10px;"></div>
+    <div class="table-wrap">
+    <table class="mobile-cards">
+      <thead><tr><th>DEVICE</th><th>ENV</th><th>SKIP EMAIL</th><th>UPDATED</th><th>ACTION</th></tr></thead>
+      <tbody>${
+        opts.pushDevices
+          .map(
+            (d) => `<tr>
+              <td data-label="DEVICE"><strong>${escapeHtml(d.device_name)}</strong> <code class="muted">${escapeHtml(d.device_id)}</code></td>
+              <td data-label="ENV"><code>${escapeHtml(d.environment)}</code></td>
+              <td data-label="SKIP EMAIL">${d.prefer_app_only ? '<span class="ok">APP ONLY</span>' : "app + email"}</td>
+              <td data-label="UPDATED" class="muted">${escapeHtml(d.updated_at)}</td>
+              <td class="action-cell"><button class="rm-push-device secondary" data-id="${escapeHtml(d.device_id)}">Unregister</button></td>
+            </tr>`,
+          )
+          .join("") || '<tr class="empty-row"><td colspan="5" class="muted empty-cell">No iOS push devices registered yet. Tap "Pair Dialtone iOS App" above from your iPhone.</td></tr>'
+      }</tbody>
+    </table>
+    </div>
+  </section>
+  <section class="card">
+    <h2>CLI &amp; MOBILE DEVICES (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
     <div class="table-wrap">
     <table class="mobile-cards">
       <thead><tr><th>DEVICE ID</th><th>EMAIL</th><th>DEVICE NAME</th><th>CHANNEL</th><th>CREATED</th><th>ACTION</th></tr></thead>
-      <tbody>${deviceRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No active CLI tokens.</td></tr>'}</tbody>
+      <tbody>${deviceRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No active CLI/mobile tokens.</td></tr>'}</tbody>
     </table>
     </div>
   </section>
@@ -682,6 +835,26 @@ function renderAdminHtml(opts: {
     if (reload) location.reload();
     return d;
   };
+  document.getElementById('pair-ios-btn')?.addEventListener('click', async () => {
+    const res = await postJson('/api/admin/ios/pair-link', 'POST', { device_name: 'iphone-approver', channel: slug }, false);
+    if (res && res.pair_url) {
+      const box = document.getElementById('ios-pair-out');
+      box.style.display = 'block';
+      box.innerHTML = '<p style="margin:0 0 6px;"><a class="link" href="' + res.pair_url.replace(/"/g, '&quot;') + '"><strong>Open in Dialtone iOS App (1-Tap Pair)</strong></a></p><pre>' + res.pair_url.replace(/</g, '&lt;') + '</pre>';
+      msg.style.color = '#44f58f';
+      msg.textContent = 'Minted iOS pairing link (device ' + res.device_id + '). Open it on your iPhone.';
+    }
+  });
+  document.getElementById('test-ios-push-btn')?.addEventListener('click', async () => {
+    const res = await postJson('/api/push/test', 'POST', {}, false);
+    if (res) {
+      msg.style.color = res.delivered > 0 ? '#44f58f' : '#f5a623';
+      msg.textContent = 'Push test: delivered ' + res.delivered + '/' + res.attempted + (res.errors?.length ? ' (' + res.errors[0] + ')' : '');
+    }
+  });
+  document.querySelectorAll('.rm-push-device').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/push/register?device_id=' + encodeURIComponent(b.dataset.id), 'DELETE'));
+  });
   document.getElementById('add-member-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -694,11 +867,30 @@ function renderAdminHtml(opts: {
   document.querySelectorAll('.rm-member').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/members?email=' + encodeURIComponent(b.dataset.email), 'DELETE'));
   });
-  document.getElementById('default-plugins-form')?.addEventListener('submit', (e) => {
+  document.getElementById('authorize-plugin-select')?.addEventListener('change', (e) => {
+    const opt = e.target.selectedOptions?.[0];
+    const verInput = document.getElementById('authorize-plugin-version');
+    if (opt && opt.dataset.version && verInput) {
+      verInput.value = opt.dataset.version;
+    }
+  });
+  document.getElementById('authorize-plugin-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
-    const raw = String(new FormData(e.target).get('plugins') || '');
-    const plugins = raw.split(',').map((s) => s.trim()).filter(Boolean);
-    postJson('/api/c/' + encodeURIComponent(slug) + '/plugins', 'POST', { plugins });
+    const fd = new FormData(e.target);
+    const plugin = String(fd.get('plugin_custom') || fd.get('plugin_select') || '').trim();
+    if (!plugin) {
+      msg.style.color = '#ef4136';
+      msg.textContent = 'Select a plugin or enter a plugin slug.';
+      return;
+    }
+    postJson('/api/c/' + encodeURIComponent(slug) + '/plugins', 'POST', {
+      plugin,
+      version: String(fd.get('version') || 'latest').trim(),
+      default_install: fd.get('default_install') === 'on',
+    });
+  });
+  document.querySelectorAll('.rm-auth-plugin').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/c/' + encodeURIComponent(slug) + '/plugins?plugin=' + encodeURIComponent(b.dataset.plugin), 'DELETE'));
   });
   document.getElementById('mint-join-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -760,7 +952,36 @@ function renderAdminHtml(opts: {
   document.getElementById('create-channel-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    postJson('/api/admin/dialtone/channels', 'POST', { slug: fd.get('slug'), label: fd.get('label') });
+    postJson('/api/admin/dialtone/channels', 'POST', {
+      slug: fd.get('slug'),
+      label: fd.get('label'),
+      admin_email: fd.get('admin_email') || undefined,
+    });
+  });
+  document.querySelectorAll('.assign-ch-admin-form').forEach((f) => {
+    f.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const ch = f.dataset.channel;
+      const fd = new FormData(f);
+      postJson('/api/admin/' + encodeURIComponent(ch) + '/members', 'POST', {
+        email: fd.get('email'),
+        role: 'admin',
+      });
+    });
+  });
+  document.getElementById('create-plugin-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    postJson('/api/admin/dialtone/plugins', 'POST', {
+      name: fd.get('name'),
+      version: fd.get('version'),
+      description: fd.get('description'),
+      repo: fd.get('repo') || undefined,
+      owner_email: fd.get('owner_email') || undefined,
+    });
+  });
+  document.querySelectorAll('.rm-plugin-page').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/admin/dialtone/plugins?name=' + encodeURIComponent(b.dataset.name), 'DELETE'));
   });
 })();
 </script>
@@ -1021,20 +1242,124 @@ export async function handlePlatformRoute({
         status: "pending",
         created_at: nowIso,
       });
-      const verifyUrl = `${url.origin}/auth/cli-verify?state=${encodeURIComponent(state)}`;
-      const deliveryMap = parseDeliveryMap(env.MAGIC_LINK_DELIVERY_MAP);
-      const deliverTo = deliveryMap[email] || email;
-      const fromAddr = (env.MAGIC_LINK_FROM || `login@${host}`).trim();
-      await sendPlatformEmail(env, deps, {
-        from: { email: fromAddr, name: "dialtone.earth CLI" },
-        to: deliverTo,
-        subject: `Sign in CLI (${verifyCode}) on ${host}`,
-        text: `Confirm CLI sign-in for ${email} on device ${deviceName}.\n\nVerification code: ${verifyCode}\n\nClick to confirm: ${verifyUrl}\n`,
-        html: `<p>Confirm CLI sign-in for <strong>${escapeHtml(email)}</strong> on device <code>${escapeHtml(deviceName)}</code>.</p><p>Verification code: <strong>${escapeHtml(verifyCode)}</strong></p><p><a href="${escapeHtml(verifyUrl)}">Confirm &amp; Sign In CLI</a></p>`,
+      const pendKey = `${CLI_PENDING_INDEX_PREFIX}${email}`;
+      const existingPendRaw = await kv.get(pendKey);
+      const existingPend: string[] = existingPendRaw ? ((JSON.parse(existingPendRaw) as string[]) || []) : [];
+      await kv.put(pendKey, JSON.stringify([state, ...existingPend.filter((s) => s !== state)].slice(0, 20)), {
+        expirationTtl: 600,
       });
+
+      const pushRes = await sendApprovalPushToEmails({
+        env,
+        emails: [email],
+        payload: {
+          kind: "cli_login",
+          title: `Approve CLI Sign-In (${verifyCode})`,
+          subtitle: `${deviceName} on ${host}`,
+          body: `Tap Approve to sign in ${email} on ${deviceName}.`,
+          badge: 1,
+          state,
+          verify_code: verifyCode,
+          node_name: deviceName,
+          channel,
+        },
+        fetchImpl,
+        nowSec,
+      });
+
+      if (!(pushRes.delivered > 0 && pushRes.prefer_app_only)) {
+        const verifyUrl = `${url.origin}/auth/cli-verify?state=${encodeURIComponent(state)}`;
+        const deliveryMap = parseDeliveryMap(env.MAGIC_LINK_DELIVERY_MAP);
+        const deliverTo = deliveryMap[email] || email;
+        const fromAddr = (env.MAGIC_LINK_FROM || `login@${host}`).trim();
+        await sendPlatformEmail(env, deps, {
+          from: { email: fromAddr, name: "dialtone.earth CLI" },
+          to: deliverTo,
+          subject: `Sign in CLI (${verifyCode}) on ${host}`,
+          text: `Confirm CLI sign-in for ${email} on device ${deviceName}.\n\nVerification code: ${verifyCode}\n\nApprove in the Dialtone iOS app OR click: ${verifyUrl}\n`,
+          html: `<p>Confirm CLI sign-in for <strong>${escapeHtml(email)}</strong> on device <code>${escapeHtml(deviceName)}</code>.</p><p>Verification code: <strong>${escapeHtml(verifyCode)}</strong></p><p><a href="${escapeHtml(verifyUrl)}">Confirm &amp; Sign In CLI</a></p>`,
+        });
+      }
     }
     // Never reveal allowlist membership on unknown emails.
     return jsonResp({ ok: true, state, verify_code: verifyCode, expires_in_sec: 600 }, 200, securityHeaders);
+  }
+
+  if (path === "/api/cli/auth/decide" && request.method === "POST") {
+    if (!kv) {
+      return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding required" }, 503, securityHeaders);
+    }
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ error: "Sign-in or Bearer CLI/iOS token required" }, 401, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as { state?: string; decision?: string };
+    const stateParam = String(body.state || "").trim();
+    const decision = String(body.decision || "").trim().toLowerCase();
+    if (!stateParam || (decision !== "approve" && decision !== "deny")) {
+      return jsonResp({ error: "state and decision ('approve' | 'deny') are required" }, 400, securityHeaders);
+    }
+    const rec = await getPkceSession(kv, stateParam);
+    if (!rec) {
+      return jsonResp({ error: "CLI sign-in request not found or expired" }, 404, securityHeaders);
+    }
+    if (normalizeEmail(rec.email) !== ident.email && !ident.isSuperuser) {
+      return jsonResp({ error: "Forbidden: cannot decide CLI sign-in for another account" }, 403, securityHeaders);
+    }
+    const pendKey = `${CLI_PENDING_INDEX_PREFIX}${normalizeEmail(rec.email)}`;
+    const existingPendRaw = await kv.get(pendKey);
+    if (existingPendRaw) {
+      const next = (JSON.parse(existingPendRaw) as string[]).filter((s) => s !== stateParam);
+      await kv.put(pendKey, JSON.stringify(next), { expirationTtl: 600 });
+    }
+    if (decision === "deny") {
+      await deletePkceSession(kv, stateParam);
+      return jsonResp({ ok: true, state: stateParam, status: "denied" }, 200, securityHeaders);
+    }
+    rec.status = "approved";
+    rec.approved_at = nowIso;
+    await putPkceSession(kv, rec);
+    return jsonResp(
+      { ok: true, state: stateParam, status: "approved", email: rec.email, device_name: rec.device_name },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (path === "/api/admin/ios/pair-link" && request.method === "POST") {
+    if (!kv) {
+      return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding required" }, 503, securityHeaders);
+    }
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ error: "Sign-in required" }, 401, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as { device_name?: string; channel?: string };
+    const deviceName = String(body.device_name || "ios-approver").trim().slice(0, 64) || "ios-approver";
+    const channel = String(body.channel || SUPERUSER_CHANNEL).trim().toLowerCase();
+    const { token, device } = await mintCliDeviceToken(env, {
+      email: ident.email,
+      deviceName,
+      channel: isValidChannelSlug(channel) ? channel : SUPERUSER_CHANNEL,
+      nowIso,
+    });
+    const pairUrl =
+      `dialtone://pair?host=${encodeURIComponent(url.origin)}` +
+      `&email=${encodeURIComponent(ident.email)}` +
+      `&token=${encodeURIComponent(token)}`;
+    return jsonResp(
+      {
+        ok: true,
+        device_id: device.device_id,
+        email: ident.email,
+        pair_url: pairUrl,
+        token,
+      },
+      200,
+      securityHeaders,
+    );
   }
 
   if (path === "/auth/cli-verify") {
@@ -1397,11 +1722,21 @@ export async function handlePlatformRoute({
         return jsonResp({ channels: Object.values(rbac.channels) }, 200, securityHeaders);
       }
       if (request.method === "POST") {
-        const body = (await request.json().catch(() => ({}))) as { slug?: string; label?: string };
+        const body = (await request.json().catch(() => ({}))) as {
+          slug?: string;
+          label?: string;
+          admin_email?: string;
+        };
         const newSlug = String(body.slug || "").trim().toLowerCase();
         if (!isValidChannelSlug(newSlug)) {
           return jsonResp({ error: `Invalid or reserved channel slug: ${newSlug}` }, 400, securityHeaders);
         }
+        const rawAdminEmail = String(body.admin_email || "").trim();
+        const adminEmail = rawAdminEmail ? normalizeEmail(rawAdminEmail) : "";
+        if (rawAdminEmail && !isValidEmail(adminEmail)) {
+          return jsonResp({ error: `Invalid channel admin email: ${rawAdminEmail}` }, 400, securityHeaders);
+        }
+        let changed = false;
         if (!rbac.channels[newSlug]) {
           rbac.channels[newSlug] = {
             slug: newSlug,
@@ -1416,6 +1751,23 @@ export async function handlePlatformRoute({
             },
             updated_at: nowIso,
           };
+          changed = true;
+        } else if (body.label && String(body.label).trim()) {
+          rbac.channels[newSlug].label = String(body.label).trim().slice(0, 80);
+          rbac.channels[newSlug].updated_at = nowIso;
+          changed = true;
+        }
+        if (adminEmail) {
+          rbac.channels[newSlug].members[adminEmail] = {
+            email: adminEmail,
+            role: "admin",
+            added_by: ident.email,
+            updated_at: nowIso,
+          };
+          rbac.channels[newSlug].updated_at = nowIso;
+          changed = true;
+        }
+        if (changed) {
           await saveRbacState(env, rbac);
         }
         return jsonResp({ ok: true, channel: rbac.channels[newSlug] }, 200, securityHeaders);
@@ -1674,12 +2026,34 @@ export async function handlePlatformRoute({
       : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
     const allChannels = Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug));
     const grantChannels = isSuperPage ? allChannels.map((c) => c.slug) : [slug];
-    const [activeGrants, hostedRepos, hostedPlugins, joinTokens] = await Promise.all([
+    const [activeGrants, hostedRepos, hostedPlugins, joinTokens, catalog, pushDevices] = await Promise.all([
       listActiveGrantsForChannels(kv, grantChannels, nowSec),
       isSuperPage ? listHostedCodeRepos(kv) : Promise.resolve([]),
       isSuperPage ? listHostedPluginNames(kv) : Promise.resolve([]),
       listActiveJoinTokensForChannel(kv, slug, nowSec),
+      buildUnifiedCatalog(kv, url.origin),
+      listPushDevicesForEmail(kv, ident.email),
     ]);
+    const authPluginsMap = new Map<string, ChannelPluginAuth>();
+    for (const p of ch.default_plugins || []) {
+      const clean = p.trim().toLowerCase().replace(/^dialtone-/, "");
+      if (clean) {
+        authPluginsMap.set(clean, {
+          plugin: clean,
+          version: "latest",
+          default_install: true,
+          authorized_by: "channel",
+          updated_at: ch.updated_at,
+        });
+      }
+    }
+    for (const [k, v] of Object.entries(ch.authorized_plugins || {})) {
+      const clean = (v?.plugin || k).trim().toLowerCase().replace(/^dialtone-/, "");
+      if (clean) authPluginsMap.set(clean, { ...v, plugin: clean });
+    }
+    const channelAuthorizedPlugins = Array.from(authPluginsMap.values()).sort((a, b) =>
+      a.plugin.localeCompare(b.plugin),
+    );
     const repoPermissions: RepoPermission[] = [];
     if (isSuperPage) {
       for (const [repoSlug, members] of Object.entries(rbac.repos || {})) {
@@ -1694,7 +2068,11 @@ export async function handlePlatformRoute({
         channel: ch,
         isSuperuserPage: isSuperPage,
         allChannels,
+        catalog,
+        channelAuthorizedPlugins,
         devices: visibleDevices,
+        pushDevices,
+        apnsConfigured: isApnsConfigured(env),
         grants: activeGrants,
         hostedRepos,
         hostedPlugins,
