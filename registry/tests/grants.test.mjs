@@ -194,6 +194,13 @@ test("1-tap confirmation email grant flow mints signed Ed25519 lease + AUTHBOX1 
   const linkMatch = emails[0].text.match(/https:\/\/test\.dialtone\.earth\/auth\/grant\?token=([a-f0-9]+)/);
   assert.ok(linkMatch, "email should contain review URL");
   const clickToken = linkMatch[1];
+  assert.equal(
+    await kv.get(`grant:click:${clickToken}`),
+    null,
+    "plaintext click token must never be stored directly as a KV key",
+  );
+  const expectedClickHash = crypto.createHash("sha256").update(clickToken).digest("hex");
+  assert.equal(await kv.get(`grant:click:${expectedClickHash}`), reqJson.grant_id);
 
   // 2. Link scanner (HEAD / preview bot) is rejected and does NOT approve
   const headResp = await handleGatewayRequest(

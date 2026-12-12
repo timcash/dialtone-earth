@@ -17,9 +17,6 @@
   // test.dialtone.earth runs 100% on Cloudflare Edge (KV + R2 + */10 cron + POST /api/tests/run)
   // and optional GCP VM cloud origins in MESH_ORIGINS_MAP — zero Legion/Rosie/Build-1 VPC tunnel dependency.
   "triggers": { "crons": ["*/10 * * * *"] },
-  "vars": {
-    "AGENT_LOGIN_KEYS": "{\"legion\":\"e6lpN9L6+OFtT1Yd4eDWZndA1R25Dj4nNoU5f2G8Rls=\",\"rosie\":\"761mOPk5JltLwm89InvgTdyM3k+KqQmK5srX+CFk8hA=\"}"
-  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

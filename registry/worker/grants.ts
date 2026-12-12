@@ -213,6 +213,14 @@ function asArrayBufferBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
+async function clickTokenKvKey(clickToken: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    asArrayBufferBytes(new TextEncoder().encode(clickToken)),
+  );
+  return `${GRANT_CLICK_PREFIX}${toHex(new Uint8Array(digest))}`;
+}
+
 /** Wire-identical AUTHBOX1 sealing (X25519 + HKDF-SHA256 + AES-256-GCM) matching timcash/auth/internal/authbox. */
 export async function sealAuthBox1(
   recipientAuthPub: string,
@@ -781,7 +789,7 @@ export async function handleGrantsRoute(opts: {
     };
 
     await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PENDING_TTL_SEC });
-    await kv.put(`${GRANT_CLICK_PREFIX}${clickToken}`, grantId, { expirationTtl: PENDING_TTL_SEC });
+    await kv.put(await clickTokenKvKey(clickToken), grantId, { expirationTtl: PENDING_TTL_SEC });
 
     const ownerEmail = getOwnerEmail(env);
     const fromEmail = (env.MAGIC_LINK_FROM || `auth@${host}`).trim();
@@ -831,7 +839,7 @@ export async function handleGrantsRoute(opts: {
       if (!clickToken) {
         return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
       }
-      const grantId = await kv.get(`${GRANT_CLICK_PREFIX}${clickToken}`);
+      const grantId = await kv.get(await clickTokenKvKey(clickToken));
       if (!grantId) {
         return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
       }
@@ -870,12 +878,13 @@ export async function handleGrantsRoute(opts: {
       if (!clickToken || (decision !== "approve" && decision !== "deny")) {
         return htmlResp(renderGrantConfirmPage({ valid: false, error: "Invalid decision" }), 400, securityHeaders);
       }
-      const grantId = await kv.get(`${GRANT_CLICK_PREFIX}${clickToken}`);
+      const clickKvKey = await clickTokenKvKey(clickToken);
+      const grantId = await kv.get(clickKvKey);
       if (!grantId) {
         return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
       }
       // Single-use click token burned immediately.
-      await kv.delete(`${GRANT_CLICK_PREFIX}${clickToken}`);
+      await kv.delete(clickKvKey);
 
       const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
       if (!rawRec) {
