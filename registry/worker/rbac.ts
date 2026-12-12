@@ -636,6 +636,7 @@ export async function revokeCliDeviceByToken(
 export async function verifyCliBearerToken(
   request: Request,
   env: RbacEnv,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<CliTokenIdentity> {
   const invalid: CliTokenIdentity = {
     valid: false,
@@ -678,7 +679,54 @@ export async function verifyCliBearerToken(
   }
   const tokenHash = await sha256HexString(provided);
   const raw = await env.DIALTONE_AUTH_TOKENS.get(CLI_TOKEN_PREFIX + tokenHash);
-  if (!raw) return invalid;
+  if (!raw) {
+    // test.dialtone.earth runs on an isolated KV namespace; allow valid dialtone.earth-issued
+    // superuser/test-access dtcli_ tokens so one iOS/CLI pairing works seamlessly on both hosts.
+    let reqHost = "";
+    try {
+      reqHost = new URL(request.url).hostname.toLowerCase();
+    } catch {
+      reqHost = "";
+    }
+    if (reqHost === "test.dialtone.earth" && provided.length >= 24) {
+      try {
+        const whoamiResp = await fetchImpl("https://dialtone.earth/api/cli/auth/whoami", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${provided}`, Accept: "application/json" },
+        });
+        if (whoamiResp.ok) {
+          const whoami = (await whoamiResp.json()) as {
+            authenticated?: boolean;
+            email?: string;
+            device_id?: string;
+            is_superuser?: boolean;
+            test_access?: boolean;
+            channels?: string[];
+          };
+          const email = normalizeEmail(String(whoami.email || ""));
+          const owner = getOwnerEmail(env);
+          if (whoami.authenticated && email && (whoami.is_superuser || whoami.test_access || email === owner)) {
+            const isSuper = Boolean(whoami.is_superuser || email === owner);
+            return {
+              valid: true,
+              email,
+              isSuperuser: isSuper,
+              role: isSuper ? "admin" : "editor",
+              testAccess: true,
+              channels: Array.isArray(whoami.channels) && whoami.channels.length > 0
+                ? whoami.channels
+                : listUserChannels(env, state, email),
+              deviceId: String(whoami.device_id || "federated-prod-cli"),
+              via: "cli-token",
+            };
+          }
+        }
+      } catch {
+        // fail closed
+      }
+    }
+    return invalid;
+  }
   try {
     const rec = JSON.parse(raw) as CliDeviceRecord;
     const email = normalizeEmail(rec.email);

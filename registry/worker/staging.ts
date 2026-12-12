@@ -133,7 +133,7 @@ export async function handleStagingRoute({
       authorizedOwner = true;
       actorEmail = ownerEmail;
     } else {
-      const cli = await verifyCliBearerToken(request, env);
+      const cli = await verifyCliBearerToken(request, env, fetchImpl);
       if (cli.valid && cli.testAccess) {
         authorizedOwner = true;
         actorEmail = cli.email;
