@@ -26,6 +26,7 @@ export interface RbacChannel {
   slug: string;
   label: string;
   origins?: string[];
+  default_plugins?: string[];
   members: Record<string, RbacMember>;
   updated_at: string;
 }
@@ -84,9 +85,11 @@ const CHANNEL_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const RESERVED_TOP_SLUGS = new Set([
+  "admin",
   "api",
   "assets",
   "auth",
+  "c",
   "code",
   "diagnostics",
   "enroll",
@@ -94,12 +97,15 @@ const RESERVED_TOP_SLUGS = new Set([
   "favicon.svg",
   "install.ps1",
   "install.sh",
+  "join",
   "land.h3.json",
   "login",
   "logs",
   "networks",
+  "p",
   "releases",
   "screenshots",
+  "tests",
 ]);
 
 export function isValidChannelSlug(slug: string): boolean {

@@ -5,6 +5,7 @@ import {
 } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
 import { listActiveGrantsForChannels, type ActiveGrantSummary } from "./grants.ts";
+import { listActiveJoinTokensForChannel, type ChannelJoinTokenRecord } from "./hub.ts";
 import {
   handleLanesApi,
   readLaneManifest,
@@ -405,6 +406,8 @@ function renderAdminHtml(opts: {
   hostedRepos: StoredRepoRecord[];
   hostedPlugins: string[];
   repoPermissions: RepoPermission[];
+  joinTokens: ChannelJoinTokenRecord[];
+  origin: string;
   actorEmail: string;
 }): string {
   const slug = opts.channel.slug;
@@ -533,6 +536,45 @@ function renderAdminHtml(opts: {
       </section>`
     : "";
 
+  const defaultPluginsStr = (opts.channel.default_plugins || []).join(", ");
+  const joinTokenRows = opts.joinTokens
+    .map(
+      (j) => `<tr>
+        <td data-label="LABEL"><strong>${escapeHtml(j.label)}</strong></td>
+        <td data-label="PLUGINS"><code>${escapeHtml(j.plugins.join(", ") || "none")}</code></td>
+        <td data-label="1-LINE INSTALL"><code>curl -fsSL ${escapeHtml(opts.origin)}/join/${escapeHtml(j.token)}/install.sh | sh</code></td>
+        <td data-label="EXPIRES" class="muted">${escapeHtml(j.expires_at)}</td>
+        <td class="action-cell"><a class="link" href="/join/${encodeURIComponent(j.token)}">Open</a> <button class="rm-join-token secondary" data-token="${escapeHtml(j.token)}">Revoke</button></td>
+      </tr>`,
+    )
+    .join("");
+
+  const vmQuickJoinSection = `<section class="card">
+    <h2>VM QUICK-JOIN &amp; CHANNEL DEFAULT PLUGINS (<code>/${escapeHtml(slug)}</code>)</h2>
+    <p class="muted">Configure default plugins installed automatically when a new VM joins <code>${escapeHtml(slug)}</code>, and mint a 1-line zero-GitHub bootstrap link.</p>
+    <form id="default-plugins-form" class="inline-form" style="margin-bottom:12px;">
+      <input name="plugins" autocapitalize="none" autocorrect="off" value="${escapeHtml(defaultPluginsStr)}" placeholder="e.g. shell, video, robot-chat" style="min-width:260px;" />
+      <button type="submit">Save Default Plugins</button>
+    </form>
+    <form id="mint-join-form" class="inline-form" style="margin-bottom:12px;">
+      <input name="label" autocapitalize="none" autocorrect="off" placeholder="VM label (e.g. gpu-vm-2)" />
+      <input name="dialtone_invite" autocapitalize="none" autocorrect="off" placeholder="optional dialtone-invite-v2:... ticket" />
+      <select name="ttl_sec" aria-label="TTL">
+        <option value="3600" selected>1 hour</option>
+        <option value="86400">24 hours</option>
+        <option value="604800">7 days</option>
+      </select>
+      <button type="submit">Mint 1-Line VM Join Link</button>
+    </form>
+    <pre id="join-result" style="display:none;"></pre>
+    <div class="table-wrap">
+    <table class="mobile-cards">
+      <thead><tr><th>LABEL</th><th>PLUGINS</th><th>1-LINE INSTALL</th><th>EXPIRES</th><th>ACTION</th></tr></thead>
+      <tbody>${joinTokenRows || '<tr class="empty-row"><td colspan="5" class="muted empty-cell">No active VM join links. Mint one above to onboard a new VM in one command.</td></tr>'}</tbody>
+    </table>
+    </div>
+  </section>`;
+
   const channelsSection = opts.isSuperuserPage
     ? `<section class="card">
         <h2>ALL CHANNELS (SITE SUPERUSER)</h2>
@@ -570,8 +612,10 @@ function renderAdminHtml(opts: {
   <div class="brand-bar"><strong>DIALTONE.EARTH // ${escapeHtml(slug.toUpperCase())} ADMIN</strong> <span class="brand-meta">(${opts.isSuperuserPage ? "SITE SUPERUSER" : "SCOPED CHANNEL ADMIN"} | ${escapeHtml(opts.actorEmail)})</span></div>
   <nav>
     ${slug === SUPERUSER_CHANNEL ? '<a class="link" href="/">Home</a>' : `<a class="link" href="/${encodeURIComponent(slug)}">Live /${escapeHtml(slug)}</a>`}
+    <a class="link" href="/p">Plugins</a>
+    <a class="link" href="/tests">Tests</a>
     <a class="link" href="/${encodeURIComponent(slug)}/logs">Logs</a>
-    ${opts.isSuperuserPage ? '<a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/deployments">Deployments</a><a class="link" href="https://test.dialtone.earth/">Test Workbench</a>' : '<a class="link" href="/dialtone/admin">Superuser Admin</a>'}
+    ${opts.isSuperuserPage ? '<a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/deployments">Deployments</a><a class="link" href="https://test.dialtone.earth/">Test Workbench</a>' : '<a class="link" href="/admin">Superuser Admin</a>'}
     <a class="link" href="/auth/logout">Sign out</a>
   </nav>
 </header>
@@ -596,6 +640,7 @@ function renderAdminHtml(opts: {
       <button type="submit">Add / Update Member</button>
     </form>
   </section>
+  ${vmQuickJoinSection}
   ${reposAccessSection}
   ${channelsSection}
   <section class="card">
@@ -630,12 +675,12 @@ function renderAdminHtml(opts: {
 (() => {
   const slug = ${JSON.stringify(slug)};
   const msg = document.getElementById('msg');
-  const postJson = async (url, method, body) => {
+  const postJson = async (url, method, body, reload = true) => {
     const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { msg.style.color = '#ef4136'; msg.textContent = d.error || ('HTTP ' + r.status); return false; }
-    location.reload();
-    return true;
+    if (!r.ok) { msg.style.color = '#ef4136'; msg.textContent = d.error || ('HTTP ' + r.status); return null; }
+    if (reload) location.reload();
+    return d;
   };
   document.getElementById('add-member-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -648,6 +693,31 @@ function renderAdminHtml(opts: {
   });
   document.querySelectorAll('.rm-member').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/members?email=' + encodeURIComponent(b.dataset.email), 'DELETE'));
+  });
+  document.getElementById('default-plugins-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const raw = String(new FormData(e.target).get('plugins') || '');
+    const plugins = raw.split(',').map((s) => s.trim()).filter(Boolean);
+    postJson('/api/c/' + encodeURIComponent(slug) + '/plugins', 'POST', { plugins });
+  });
+  document.getElementById('mint-join-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const res = await postJson('/api/c/' + encodeURIComponent(slug) + '/invites', 'POST', {
+      label: fd.get('label'),
+      dialtone_invite: fd.get('dialtone_invite') || undefined,
+      ttl_sec: Number(fd.get('ttl_sec') || 3600),
+    }, false);
+    if (res && res.one_liner_sh) {
+      const box = document.getElementById('join-result');
+      box.style.display = 'block';
+      box.textContent = '# Linux / macOS:\n' + res.one_liner_sh + '\n\n# Windows PowerShell:\n' + res.one_liner_ps1;
+      msg.style.color = '#44f58f';
+      msg.textContent = 'Minted VM join link (' + res.token + ') — refresh page to see it in table.';
+    }
+  });
+  document.querySelectorAll('.rm-join-token').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/c/' + encodeURIComponent(slug) + '/invites?token=' + encodeURIComponent(b.dataset.token), 'DELETE'));
   });
   document.getElementById('repo-invite-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1604,10 +1674,11 @@ export async function handlePlatformRoute({
       : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
     const allChannels = Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug));
     const grantChannels = isSuperPage ? allChannels.map((c) => c.slug) : [slug];
-    const [activeGrants, hostedRepos, hostedPlugins] = await Promise.all([
+    const [activeGrants, hostedRepos, hostedPlugins, joinTokens] = await Promise.all([
       listActiveGrantsForChannels(kv, grantChannels, nowSec),
       isSuperPage ? listHostedCodeRepos(kv) : Promise.resolve([]),
       isSuperPage ? listHostedPluginNames(kv) : Promise.resolve([]),
+      listActiveJoinTokensForChannel(kv, slug, nowSec),
     ]);
     const repoPermissions: RepoPermission[] = [];
     if (isSuperPage) {
@@ -1628,6 +1699,8 @@ export async function handlePlatformRoute({
         hostedRepos,
         hostedPlugins,
         repoPermissions,
+        joinTokens,
+        origin: url.origin,
         actorEmail: ident.email,
       }),
       200,

@@ -166,6 +166,33 @@ export async function listHostedPluginNames(
   return Array.from(nameSet).sort();
 }
 
+export async function readHostedPluginRecord(
+  kv: KvNamespaceBinding | undefined,
+  name: string,
+): Promise<PublicPluginRecord | null> {
+  if (!kv || !name) return null;
+  return readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
+}
+
+export async function readLatestReleaseForRepo(
+  kv: KvNamespaceBinding | undefined,
+  repo: string,
+): Promise<StoredReleaseRecord | null> {
+  if (!kv || !repo) return null;
+  const latestCh = await readJsonKv<ReleaseChannelRecord>(kv, releaseChannelKey(repo, "latest"));
+  if (latestCh?.tag) {
+    const rec = await readJsonKv<StoredReleaseRecord>(kv, releaseRecordKey(repo, latestCh.tag));
+    if (rec) return rec;
+  }
+  const tags = (await readJsonKv<string[]>(kv, releasesIndexKey(repo))) ?? [];
+  if (tags.length === 0) return null;
+  const recs = (
+    await Promise.all(tags.map((t) => readJsonKv<StoredReleaseRecord>(kv, releaseRecordKey(repo, t))))
+  ).filter((r): r is StoredReleaseRecord => Boolean(r));
+  recs.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return recs[0] ?? null;
+}
+
 export interface ReleaseChannelRecord {
   repo: string;
   channel: string;

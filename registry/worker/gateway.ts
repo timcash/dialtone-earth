@@ -8,6 +8,7 @@ import {
 import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
 import { handleEnrollRoute } from "./enroll.ts";
 import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
+import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
 import { handlePlatformRoute } from "./platform.ts";
@@ -174,6 +175,21 @@ export async function handleGatewayRequest(
   );
   if (bootstrapResponse) {
     return bootstrapResponse;
+  }
+
+  // Unified zero-GitHub hub routes: /admin, /p*, /api/p*, /c/<ch>*, /api/c/<ch>/{plugins,invites},
+  // /join/<token>*, /tests, /api/tests/{runs,latest}.
+  {
+    const hubNowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+    const hubResp = await handleHubRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: hubNowSec,
+    });
+    if (hubResp) {
+      return hubResp;
+    }
   }
 
   // LoopClimber-adapted platform routes: /dialtone/admin, /<channel>/admin, /<channel> (e.g. /metal),

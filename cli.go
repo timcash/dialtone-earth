@@ -80,10 +80,11 @@ Flags:
   dev --port <port>        Serve the dashboard on another port
 
 How the Cloudflare + Iroh workflow works (zero GitHub, zero Tailscale):
-  code push [--live] [--no-mirror]        Pack git bundle + archives to Cloudflare R2, then best-effort mirror main -> GitHub
-  code pull / code clone <repo> [dir]     Sync or clone a repository directly from dialtone.earth R2
-  release tag v0.6.0 --build [--live --target prod|test]  Tag HEAD, cross-compile 6 binaries + .sha256 to R2, deploy
-  plugins list / plugins info <name>      Discover public Dialtone plugins & live iroh-blobs:// tickets
+  auth login <email>                      1-tap PKCE email sign-in (works for superuser & invited plugin contributors)
+  code push [--live]                      Pack git bundle + archives directly to dialtone.earth R2
+  code pull / code clone <repo> [dir]     Sync or clone any hosted repo/plugin directly from dialtone.earth R2
+  release tag v0.6.0 --build [--live --target prod|test]  Tag HEAD, cross-compile binaries + .sha256 to R2, deploy
+  plugins list / plugins info <name>      Discover Dialtone plugins & live iroh-blobs:// tickets
   plugins publish <name> --from-local     Publish an installed local Dialtone plugin to dialtone.earth
   live watch                              Watch edits -> run synced CDP browser tests -> deploy on pass
 
