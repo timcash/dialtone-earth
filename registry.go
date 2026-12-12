@@ -389,12 +389,13 @@ func pushCodeBundle(dir, repo, branch, tag, baseURL, token string, includeArchiv
 		repo, branch, sha[:minInt(10, len(sha))], pushResp.BundleURL, pushResp.BundleBytes, pushResp.BundleSHA256[:minInt(12, len(pushResp.BundleSHA256))])
 
 	if includeArchives {
+		safeBranch := strings.ReplaceAll(branch, "/", "-")
 		for _, spec := range []struct {
 			format string
 			name   string
 		}{
-			{"tar.gz", branch + ".tar.gz"},
-			{"zip", branch + ".zip"},
+			{"tar.gz", safeBranch + ".tar.gz"},
+			{"zip", safeBranch + ".zip"},
 		} {
 			archPath := filepath.Join(tmpDir, spec.name)
 			if _, err := runGitOutput(dir, "archive", "--format="+spec.format, "--prefix="+repo+"/", "-o", archPath, "HEAD"); err != nil {
