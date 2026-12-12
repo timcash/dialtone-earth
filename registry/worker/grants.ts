@@ -1,0 +1,1400 @@
+import {
+  verifySessionCookie,
+  type MagicLinkDeps,
+  type MagicLinkEnv,
+  type SendEmailPayload,
+} from "./auth.ts";
+import { getOwnerEmail } from "./live.ts";
+import {
+  canAdminChannel,
+  isValidChannelSlug,
+  loadRbacState,
+  randomTokenHex,
+  sha256Base64Url,
+  verifyCliBearerToken,
+  type RbacEnv,
+} from "./rbac.ts";
+import type { R2BucketBinding } from "./registry.ts";
+
+export type GrantType =
+  | "channel_join"
+  | "gcp_token"
+  | "cf_token"
+  | "admin_exec"
+  | "admin_shell"
+  | "vault_box";
+
+export interface GrantsEnv extends MagicLinkEnv, RbacEnv {
+  /** R2 bucket storing encrypted vault blobs (`vault/<service>.bin`). */
+  DIALTONE_REGISTRY?: R2BucketBinding;
+  /** Ed25519 private key (`ed25519sec_<b64u32>`) for signing offline-verifiable grant & admin leases. */
+  LEASE_SIGNING_KEY?: string;
+  /** Optional GCP Service Account JSON with Service Account Token Creator for short-lived impersonated tokens. */
+  GCP_MINTER_SA_JSON?: string;
+  /** Optional JSON map of scope/project alias -> target GCP service account email to impersonate. */
+  GCP_MINTER_TARGET_MAP?: string;
+  /** Optional Cloudflare parent token with ONLY "API Tokens: Edit" permission for minting <=1h child tokens. */
+  CF_MINTER_PARENT_TOKEN?: string;
+  /** Optional JSON map of scope alias -> { name, policies } allowlisted for Cloudflare child token minting. */
+  CF_MINTER_POLICY_MAP?: string;
+}
+
+export interface GrantsDeps extends MagicLinkDeps {
+  fetchImpl?: typeof fetch;
+}
+
+export interface SignedGrantLease {
+  schema: "dialtone.grant.lease.v1";
+  grant_id: string;
+  node_id: string;
+  node_name: string;
+  channel: string;
+  grant_type: GrantType;
+  scope: string;
+  issued_at_unix: number;
+  expires_at_unix: number;
+  approver: string;
+  approver_pubkey: string;
+  signature: string;
+}
+
+/** Wire-identical to dialtone/src/admin_lease.rs (`dialtone.admin.lease.v1`). */
+export interface SignedAdminLease {
+  schema: "dialtone.admin.lease.v1";
+  nonce: string;
+  caller_id: string;
+  target: string;
+  action: string; // "exec" | "shell" | "any"
+  mode: string; // "once" | "window"
+  cmd_sha256: string;
+  issued_at_unix: number;
+  expires_at_unix: number;
+  signature: string; // base64url nopad 64-byte Ed25519 sig
+  approver_pubkey: string;
+}
+
+export interface VaultBlobMeta {
+  service: string;
+  key: string;
+  sha256: string;
+  bytes: number;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface GrantRecord {
+  grant_id: string;
+  node_id: string;
+  node_name: string;
+  channel: string;
+  grant_type: GrantType;
+  scope: string;
+  reason: string;
+  ttl_sec: number;
+  code_challenge: string;
+  x25519_pubkey?: string;
+  admin_target?: string;
+  admin_action?: string;
+  admin_mode?: string;
+  admin_cmd_sha256?: string;
+  status: "pending" | "approved" | "denied" | "revoked" | "expired";
+  created_at: string;
+  expires_at: string;
+  approved_at?: string;
+  approved_by?: string;
+  revoked_at?: string;
+  revoked_by?: string;
+  lease?: SignedGrantLease;
+  admin_lease?: SignedAdminLease;
+  /** AUTHBOX1 ciphertext sealed to the VM's ephemeral X25519 pubkey; purged immediately on pickup. */
+  sealed_payload_b64?: string;
+}
+
+export interface ActiveGrantSummary {
+  grant_id: string;
+  node_id: string;
+  node_name: string;
+  channel: string;
+  grant_type: GrantType;
+  scope: string;
+  status: GrantRecord["status"];
+  approved_at: string;
+  expires_at: string;
+  approved_by: string;
+}
+
+const GRANT_PREFIX = "grant:rec:";
+const GRANT_CLICK_PREFIX = "grant:click:";
+const GRANT_ACTIVE_INDEX_PREFIX = "grant:active:";
+const GRANT_REVOKED_NODE_PREFIX = "grant:revoked_node:";
+const VAULT_INDEX_KEY = "vault:index";
+const VAULT_META_PREFIX = "vault:meta:";
+const VAULT_SERVICE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MAX_VAULT_BLOB_BYTES = 512 * 1024;
+
+const PENDING_TTL_SEC = 600; // 10 min to approve email
+const PICKUP_TTL_SEC = 90; // 90s max window for VM to pick up sealed payload
+const MIN_LEASE_TTL_SEC = 60;
+const MAX_LEASE_TTL_SEC = 3600;
+
+const VALID_GRANT_TYPES = new Set<GrantType>([
+  "channel_join",
+  "gcp_token",
+  "cf_token",
+  "admin_exec",
+  "admin_shell",
+  "vault_box",
+]);
+
+const NODE_ID_RE = /^[a-f0-9]{16,64}$/i;
+const NODE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
+const SCOPE_RE = /^[a-zA-Z0-9._:/,@=-]{1,256}$/;
+const PUB_PREFIX = "authpub1_";
+const ED25519_SEC_PREFIX = "ed25519sec_";
+const AUTHBOX_MAGIC = new TextEncoder().encode("AUTHBOX1\n");
+const AUTHBOX_HKDF_INFO = new TextEncoder().encode("timcash-authbox-v1");
+const AUTHBOX_AAD = new TextEncoder().encode("AUTHBOX1");
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+const PREVIEW_BOT_RE =
+  /(apple-pubsub|slackbot|facebookexternalhit|whatsapp|discordbot|twitterbot|googleimageproxy|bingpreview|linkpreview|curl\/|python-requests|go-http-client)/i;
+
+const GRANT_CSP =
+  "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      case "'":
+        return "&#039;";
+      default:
+        return ch;
+    }
+  });
+}
+
+function grantHeaders(
+  securityHeaders: Record<string, string>,
+  contentType: string,
+): Headers {
+  const headers = new Headers(securityHeaders);
+  headers.set("Content-Security-Policy", GRANT_CSP);
+  headers.set("Content-Type", contentType);
+  headers.set("Cache-Control", "private, no-store");
+  headers.set("X-Robots-Tag", "noindex, nofollow");
+  return headers;
+}
+
+function jsonResp(
+  payload: unknown,
+  status: number,
+  securityHeaders: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(payload, null, 2), {
+    status,
+    headers: grantHeaders(securityHeaders, "application/json; charset=utf-8"),
+  });
+}
+
+function htmlResp(
+  html: string,
+  status: number,
+  securityHeaders: Record<string, string>,
+): Response {
+  return new Response(html, {
+    status,
+    headers: grantHeaders(securityHeaders, "text/html; charset=utf-8"),
+  });
+}
+
+function b64uDecode(input: string): Uint8Array<ArrayBuffer> {
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function b64uEncode(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64Encode(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function asArrayBufferBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  copy.set(bytes);
+  return copy;
+}
+
+async function clickTokenKvKey(clickToken: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    asArrayBufferBytes(new TextEncoder().encode(clickToken)),
+  );
+  return `${GRANT_CLICK_PREFIX}${toHex(new Uint8Array(digest))}`;
+}
+
+/** Wire-identical AUTHBOX1 sealing (X25519 + HKDF-SHA256 + AES-256-GCM) matching timcash/auth/internal/authbox. */
+export async function sealAuthBox1(
+  recipientAuthPub: string,
+  plaintext: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!recipientAuthPub.startsWith(PUB_PREFIX)) {
+    throw new Error("x25519_pubkey must start with authpub1_");
+  }
+  const peerPubRaw = b64uDecode(recipientAuthPub.slice(PUB_PREFIX.length));
+  if (peerPubRaw.length !== 32) {
+    throw new Error("x25519_pubkey must decode to 32 bytes");
+  }
+  const peerKey = await crypto.subtle.importKey(
+    "raw",
+    peerPubRaw,
+    { name: "X25519" },
+    false,
+    [],
+  );
+  const eph = (await crypto.subtle.generateKey(
+    { name: "X25519" },
+    true,
+    ["deriveBits"],
+  )) as CryptoKeyPair;
+  const ephPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const shared = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "X25519", public: peerKey }, eph.privateKey, 256),
+  );
+  const hkdfBase = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+  const salt = new Uint8Array(new ArrayBuffer(64));
+  salt.set(ephPubRaw, 0);
+  salt.set(peerPubRaw, 32);
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info: AUTHBOX_HKDF_INFO },
+    hkdfBase,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"],
+  );
+  const nonce = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(12)));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: AUTHBOX_AAD },
+      aesKey,
+      asArrayBufferBytes(plaintext),
+    ),
+  );
+  const out = new Uint8Array(new ArrayBuffer(AUTHBOX_MAGIC.length + 32 + 12 + ct.length));
+  out.set(AUTHBOX_MAGIC, 0);
+  out.set(ephPubRaw, AUTHBOX_MAGIC.length);
+  out.set(nonce, AUTHBOX_MAGIC.length + 32);
+  out.set(ct, AUTHBOX_MAGIC.length + 44);
+  return out;
+}
+
+async function importLeaseSigningKey(raw: string): Promise<{ privateKey: CryptoKey; pubHex: string }> {
+  const clean = raw.trim();
+  if (!clean.startsWith(ED25519_SEC_PREFIX)) {
+    throw new Error("LEASE_SIGNING_KEY must start with ed25519sec_");
+  }
+  const seed = b64uDecode(clean.slice(ED25519_SEC_PREFIX.length));
+  if (seed.length !== 32) {
+    throw new Error("LEASE_SIGNING_KEY seed must be 32 bytes");
+  }
+  const pkcs8 = new Uint8Array(new ArrayBuffer(ED25519_PKCS8_PREFIX.length + 32));
+  pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+  pkcs8.set(seed, ED25519_PKCS8_PREFIX.length);
+  const privateKey = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, true, ["sign"]);
+  const jwk = (await crypto.subtle.exportKey("jwk", privateKey)) as { x?: string };
+  if (!jwk.x) throw new Error("failed to export Ed25519 public key");
+  const pubHex = toHex(b64uDecode(jwk.x));
+  return { privateKey, pubHex };
+}
+
+export function canonicalGrantLeaseMessage(lease: Omit<SignedGrantLease, "signature">): string {
+  return [
+    lease.schema,
+    lease.grant_id,
+    lease.node_id,
+    lease.node_name,
+    lease.channel,
+    lease.grant_type,
+    lease.scope,
+    String(lease.issued_at_unix),
+    String(lease.expires_at_unix),
+    lease.approver,
+    lease.approver_pubkey,
+  ].join("\n");
+}
+
+async function signGrantLease(
+  env: GrantsEnv,
+  rec: GrantRecord,
+  approver: string,
+  nowSec: number,
+): Promise<SignedGrantLease | undefined> {
+  const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
+  if (!rawKey) return undefined;
+  const { privateKey, pubHex } = await importLeaseSigningKey(rawKey);
+  const unsigned: Omit<SignedGrantLease, "signature"> = {
+    schema: "dialtone.grant.lease.v1",
+    grant_id: rec.grant_id,
+    node_id: rec.node_id,
+    node_name: rec.node_name,
+    channel: rec.channel,
+    grant_type: rec.grant_type,
+    scope: rec.scope,
+    issued_at_unix: nowSec,
+    expires_at_unix: nowSec + rec.ttl_sec,
+    approver,
+    approver_pubkey: `ed25519:${pubHex}`,
+  };
+  const msg = asArrayBufferBytes(new TextEncoder().encode(canonicalGrantLeaseMessage(unsigned)));
+  const sigBytes = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, msg));
+  return {
+    ...unsigned,
+    signature: toHex(sigBytes),
+  };
+}
+
+export function canonicalAdminLeaseMessage(lease: Omit<SignedAdminLease, "signature" | "approver_pubkey">): string {
+  return [
+    lease.schema,
+    lease.nonce,
+    lease.caller_id,
+    lease.target,
+    lease.action,
+    lease.mode,
+    lease.cmd_sha256,
+    String(lease.issued_at_unix),
+    String(lease.expires_at_unix),
+  ].join("|");
+}
+
+async function signAdminLease(
+  env: GrantsEnv,
+  rec: GrantRecord,
+  nowSec: number,
+): Promise<SignedAdminLease | undefined> {
+  const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
+  if (!rawKey) return undefined;
+  const { privateKey, pubHex } = await importLeaseSigningKey(rawKey);
+  const action =
+    rec.admin_action ||
+    (rec.grant_type === "admin_shell" ? "shell" : "exec");
+  const mode = rec.admin_mode === "window" ? "window" : "once";
+  const target = (rec.admin_target || rec.scope || rec.node_name).trim();
+  const cmdSha = (rec.admin_cmd_sha256 || "").trim().toLowerCase();
+  const unsigned: Omit<SignedAdminLease, "signature" | "approver_pubkey"> = {
+    schema: "dialtone.admin.lease.v1",
+    nonce: rec.grant_id,
+    caller_id: rec.node_id,
+    target,
+    action,
+    mode,
+    cmd_sha256: mode === "once" ? cmdSha : "",
+    issued_at_unix: nowSec,
+    expires_at_unix: nowSec + rec.ttl_sec,
+  };
+  const msg = asArrayBufferBytes(new TextEncoder().encode(canonicalAdminLeaseMessage(unsigned)));
+  const sigBytes = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, msg));
+  return {
+    ...unsigned,
+    signature: b64uEncode(sigBytes),
+    approver_pubkey: `ed25519:${pubHex}`,
+  };
+}
+
+function pemToDer(pem: string): Uint8Array<ArrayBuffer> {
+  const stripped = pem
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/\s+/g, "");
+  const bin = atob(stripped);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function mintShortLivedGcpToken(
+  env: GrantsEnv,
+  scopeSpec: string,
+  ttlSec: number,
+  nowSec: number,
+  fetchImpl: typeof fetch,
+): Promise<{ access_token: string; expire_time: string; target_sa: string; scopes: string[] } | null> {
+  const saRaw = (env.GCP_MINTER_SA_JSON ?? "").trim();
+  if (!saRaw) return null;
+  const sa = JSON.parse(saRaw) as {
+    client_email?: string;
+    private_key?: string;
+    token_uri?: string;
+  };
+  if (!sa.client_email || !sa.private_key) {
+    throw new Error("GCP_MINTER_SA_JSON missing client_email or private_key");
+  }
+
+  let targetMap: Record<string, { service_account: string; scopes: string[] }> = {};
+  if (env.GCP_MINTER_TARGET_MAP) {
+    targetMap = JSON.parse(env.GCP_MINTER_TARGET_MAP) as typeof targetMap;
+  }
+  const target = targetMap[scopeSpec];
+  if (!target?.service_account || !Array.isArray(target.scopes) || target.scopes.length === 0) {
+    throw new Error(`GCP scope '${scopeSpec}' is not allowlisted in GCP_MINTER_TARGET_MAP`);
+  }
+
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pemToDer(sa.private_key),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const tokenUri = sa.token_uri || "https://oauth2.googleapis.com/token";
+  const header = b64uEncode(new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const claim = b64uEncode(
+    new TextEncoder().encode(
+      JSON.stringify({
+        iss: sa.client_email,
+        scope: "https://www.googleapis.com/auth/cloud-platform",
+        aud: tokenUri,
+        iat: nowSec,
+        exp: nowSec + 300,
+      }),
+    ),
+  );
+  const signingInput = `${header}.${claim}`;
+  const sig = new Uint8Array(
+    await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      key,
+      asArrayBufferBytes(new TextEncoder().encode(signingInput)),
+    ),
+  );
+  const assertion = `${signingInput}.${b64uEncode(sig)}`;
+
+  const tokResp = await fetchImpl(tokenUri, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }).toString(),
+  });
+  if (!tokResp.ok) {
+    throw new Error(`GCP minter token exchange failed: HTTP ${tokResp.status}`);
+  }
+  const tokJson = (await tokResp.json()) as { access_token?: string };
+  if (!tokJson.access_token) {
+    throw new Error("GCP minter token exchange returned no access_token");
+  }
+
+  const impUrl = `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(target.service_account)}:generateAccessToken`;
+  const impResp = await fetchImpl(impUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${tokJson.access_token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      scope: target.scopes,
+      lifetime: `${Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, ttlSec))}s`,
+    }),
+  });
+  if (!impResp.ok) {
+    throw new Error(`GCP impersonation failed: HTTP ${impResp.status}`);
+  }
+  const impJson = (await impResp.json()) as { accessToken?: string; expireTime?: string };
+  if (!impJson.accessToken) {
+    throw new Error("GCP impersonation returned no accessToken");
+  }
+  return {
+    access_token: impJson.accessToken,
+    expire_time: impJson.expireTime || new Date((nowSec + ttlSec) * 1000).toISOString(),
+    target_sa: target.service_account,
+    scopes: target.scopes,
+  };
+}
+
+async function mintShortLivedCfToken(
+  env: GrantsEnv,
+  scopeSpec: string,
+  nodeName: string,
+  ttlSec: number,
+  nowSec: number,
+  fetchImpl: typeof fetch,
+): Promise<{ access_token: string; token_id: string; expires_on: string; scope: string } | null> {
+  const parent = (env.CF_MINTER_PARENT_TOKEN ?? "").trim();
+  if (!parent) return null;
+
+  let policyMap: Record<string, { name?: string; policies: unknown[] }> = {};
+  if (env.CF_MINTER_POLICY_MAP) {
+    policyMap = JSON.parse(env.CF_MINTER_POLICY_MAP) as typeof policyMap;
+  }
+  const entry = policyMap[scopeSpec];
+  if (!entry || !Array.isArray(entry.policies) || entry.policies.length === 0) {
+    throw new Error(`Cloudflare scope '${scopeSpec}' is not allowlisted in CF_MINTER_POLICY_MAP`);
+  }
+
+  const clampedTtl = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, ttlSec));
+  const expiresOn = new Date((nowSec + clampedTtl) * 1000).toISOString();
+  const resp = await fetchImpl("https://api.cloudflare.com/client/v4/user/tokens", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${parent}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      name: `${entry.name || scopeSpec} (${nodeName})`,
+      policies: entry.policies,
+      expires_on: expiresOn,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Cloudflare child token mint failed: HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as {
+    success?: boolean;
+    result?: { id?: string; value?: string; expires_on?: string };
+  };
+  if (!data.success || !data.result?.value) {
+    throw new Error("Cloudflare child token API returned no token value");
+  }
+  return {
+    access_token: data.result.value,
+    token_id: data.result.id || "",
+    expires_on: data.result.expires_on || expiresOn,
+    scope: scopeSpec,
+  };
+}
+
+/** List active non-expired grants across one or more channels (metadata only — zero secret bytes). */
+export async function listActiveGrantsForChannels(
+  kv: MagicLinkEnv["DIALTONE_AUTH_TOKENS"],
+  channels: string[],
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<ActiveGrantSummary[]> {
+  if (!kv) return [];
+  const out: ActiveGrantSummary[] = [];
+  const seen = new Set<string>();
+  for (const ch of channels) {
+    const raw = await kv.get(`${GRANT_ACTIVE_INDEX_PREFIX}${ch}`);
+    if (!raw) continue;
+    try {
+      const list = JSON.parse(raw) as ActiveGrantSummary[];
+      for (const item of list) {
+        if (!item?.grant_id || seen.has(item.grant_id)) continue;
+        if (Date.parse(item.expires_at) > nowSec * 1000) {
+          seen.add(item.grant_id);
+          out.push(item);
+        }
+      }
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  return out;
+}
+
+async function sendGrantEmail(
+  env: GrantsEnv,
+  deps: GrantsDeps,
+  payload: SendEmailPayload,
+): Promise<void> {
+  if (deps.sendEmail) {
+    await deps.sendEmail(payload);
+    return;
+  }
+  if (env.SEND_EMAIL) {
+    await env.SEND_EMAIL.send(payload);
+    return;
+  }
+  console.error("[grants] SEND_EMAIL binding is not configured");
+}
+
+function renderGrantApprovalEmailHtml(opts: {
+  host: string;
+  rec: GrantRecord;
+  reviewUrl: string;
+}): string {
+  const { host, rec, reviewUrl } = opts;
+  const ttlMin = Math.round(rec.ttl_sec / 60);
+  return `<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#111111;color:#ececec;font-family:ui-monospace,Menlo,Consolas,monospace;">
+  <div style="max-width:520px;margin:0 auto;background:#191919;border:1px solid #2e2e2e;border-radius:10px;padding:24px;">
+    <p style="margin:0 0 6px;font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#9c9c9c;">DIALTONE // EARTH &mdash; TEMPORARY ACCESS REQUEST</p>
+    <h1 style="margin:0 0 14px;font-size:18px;color:#ffffff;">Approve ${escapeHtml(rec.grant_type)} on ${escapeHtml(rec.channel)}</h1>
+    <table style="width:100%;border-collapse:collapse;font-size:13px;margin:0 0 18px;">
+      <tr><td style="padding:6px 0;color:#9c9c9c;width:110px;">Node</td><td style="padding:6px 0;color:#ffffff;"><strong>${escapeHtml(rec.node_name)}</strong> (${escapeHtml(rec.node_id.slice(0, 16))}...)</td></tr>
+      <tr><td style="padding:6px 0;color:#9c9c9c;">Channel</td><td style="padding:6px 0;color:#ffffff;">${escapeHtml(rec.channel)}</td></tr>
+      <tr><td style="padding:6px 0;color:#9c9c9c;">Type</td><td style="padding:6px 0;color:#ffffff;">${escapeHtml(rec.grant_type)}</td></tr>
+      <tr><td style="padding:6px 0;color:#9c9c9c;">Scope</td><td style="padding:6px 0;color:#ffffff;"><code>${escapeHtml(rec.scope)}</code></td></tr>
+      <tr><td style="padding:6px 0;color:#9c9c9c;">TTL</td><td style="padding:6px 0;color:#ffffff;">${ttlMin} min (${rec.ttl_sec}s)</td></tr>
+      ${rec.reason ? `<tr><td style="padding:6px 0;color:#9c9c9c;">Reason</td><td style="padding:6px 0;color:#d4d4d4;">${escapeHtml(rec.reason)}</td></tr>` : ""}
+    </table>
+    <p style="margin:0 0 14px;">
+      <a href="${escapeHtml(reviewUrl)}" style="display:inline-block;padding:12px 20px;background:#f4f4f4;color:#111111;text-decoration:none;border-radius:8px;font-weight:700;font-size:14px;">Review &amp; Approve on ${escapeHtml(host)}</a>
+    </p>
+    <p style="margin:0;font-size:12px;color:#9c9c9c;">Opening this link shows a confirmation page (link scanners cannot auto-approve). Request expires in 10 minutes.</p>
+  </div>
+</body>
+</html>`;
+}
+
+function renderGrantConfirmPage(opts: {
+  valid: boolean;
+  rec?: GrantRecord;
+  token?: string;
+  doneStatus?: "approved" | "denied";
+  error?: string;
+}): string {
+  const { valid, rec, token, doneStatus, error } = opts;
+  let body = "";
+  if (!valid || !rec) {
+    body = `<h1>Invalid or Expired Request</h1><p>${escapeHtml(error || "This approval link has expired or was already used.")}</p>`;
+  } else if (doneStatus === "approved") {
+    body = `<h1>Approved</h1>
+      <p>Temporary grant <code>${escapeHtml(rec.grant_id)}</code> for <strong>${escapeHtml(rec.node_name)}</strong> on <strong>${escapeHtml(rec.channel)}</strong> is approved (expires ${escapeHtml(rec.expires_at)}).</p>
+      <p>The waiting agent will pick up its sealed grant automatically. You can close this tab.</p>`;
+  } else if (doneStatus === "denied") {
+    body = `<h1>Denied</h1>
+      <p>Request <code>${escapeHtml(rec.grant_id)}</code> from <strong>${escapeHtml(rec.node_name)}</strong> was denied. You can close this tab.</p>`;
+  } else {
+    const ttlMin = Math.round(rec.ttl_sec / 60);
+    body = `<h1>Approve Temporary Access?</h1>
+      <dl class="meta">
+        <div><dt>Node</dt><dd><strong>${escapeHtml(rec.node_name)}</strong> <code>${escapeHtml(rec.node_id.slice(0, 16))}...</code></dd></div>
+        <div><dt>Channel</dt><dd>${escapeHtml(rec.channel)}</dd></div>
+        <div><dt>Grant Type</dt><dd>${escapeHtml(rec.grant_type)}</dd></div>
+        <div><dt>Scope</dt><dd><code>${escapeHtml(rec.scope)}</code></dd></div>
+        <div><dt>Expires After</dt><dd>${ttlMin} min (${rec.ttl_sec}s)</dd></div>
+        ${rec.reason ? `<div><dt>Reason</dt><dd>${escapeHtml(rec.reason)}</dd></div>` : ""}
+      </dl>
+      <form method="POST" action="/auth/grant" class="actions">
+        <input type="hidden" name="token" value="${escapeHtml(token || "")}" />
+        <button type="submit" name="decision" value="approve" class="btn primary">Approve (${ttlMin}m)</button>
+        <button type="submit" name="decision" value="deny" class="btn danger">Deny</button>
+      </form>`;
+  }
+
+  return `<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Grant Approval - dialtone.earth</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: #111; color: #ececec; display: grid; place-items: center; padding: 20px; }
+    main { width: 100%; max-width: 480px; background: #191919; border: 1px solid #2e2e2e; border-radius: 10px; padding: 24px; }
+    .kicker { margin: 0 0 6px; font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: #9c9c9c; }
+    h1 { margin: 0 0 14px; font-size: 1.25rem; }
+    p { margin: 0 0 12px; font-size: 0.86rem; color: #b5b5b5; line-height: 1.5; }
+    dl.meta { margin: 0 0 18px; border-top: 1px solid #2e2e2e; }
+    dl.meta > div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid #252525; font-size: 0.84rem; }
+    dt { color: #9c9c9c; flex: 0 0 110px; }
+    dd { margin: 0; text-align: right; word-break: break-all; }
+    .actions { display: grid; gap: 10px; }
+    .btn { width: 100%; padding: 12px 14px; border-radius: 8px; border: 1px solid #2e2e2e; font: inherit; font-weight: 700; cursor: pointer; }
+    .btn.primary { background: #f4f4f4; color: #111; border-color: #f4f4f4; }
+    .btn.danger { background: transparent; color: #f87171; border-color: #5c2626; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="kicker">DIALTONE // EARTH &mdash; GRANT BROKER</p>
+    ${body}
+  </main>
+</body>
+</html>`;
+}
+
+async function resolveAdminEmail(
+  request: Request,
+  env: GrantsEnv,
+  host: string,
+  channel: string,
+  nowSec: number,
+): Promise<string | null> {
+  const rbac = await loadRbacState(env);
+  const cli = await verifyCliBearerToken(request, env);
+  if (cli.valid && cli.email && canAdminChannel(env, rbac, cli.email, channel)) {
+    return cli.email;
+  }
+  const session = await verifySessionCookie(request, env, host, nowSec);
+  if (session.valid && session.subject && canAdminChannel(env, rbac, session.subject, channel)) {
+    return session.subject;
+  }
+  return null;
+}
+
+async function resolveSuperuserEmail(
+  request: Request,
+  env: GrantsEnv,
+  host: string,
+  nowSec: number,
+): Promise<string | null> {
+  const owner = getOwnerEmail(env).toLowerCase();
+  const cli = await verifyCliBearerToken(request, env);
+  if (cli.valid && cli.email && cli.email.toLowerCase() === owner) {
+    return cli.email;
+  }
+  const session = await verifySessionCookie(request, env, host, nowSec);
+  if (session.valid && session.subject && session.subject.toLowerCase() === owner) {
+    return session.subject;
+  }
+  return null;
+}
+
+export async function handleGrantsRoute(opts: {
+  request: Request;
+  env: GrantsEnv;
+  securityHeaders: Record<string, string>;
+  deps?: GrantsDeps;
+  nowSec?: number;
+}): Promise<Response | null> {
+  const { request, env, securityHeaders, deps = {} } = opts;
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+  const nowIso = new Date(nowSec * 1000).toISOString();
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const host = url.hostname.toLowerCase();
+
+  if (
+    path !== "/auth/grant" &&
+    !path.startsWith("/api/grants/") &&
+    path !== "/api/vault" &&
+    !path.startsWith("/api/vault/")
+  ) {
+    return null;
+  }
+
+  // 1. Public Ed25519 verifying key for offline verification on dialtone nodes.
+  if (path === "/api/grants/pubkey" && (request.method === "GET" || request.method === "HEAD")) {
+    const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
+    if (!rawKey) {
+      return jsonResp({ error: "LEASE_SIGNING_KEY not configured" }, 404, securityHeaders);
+    }
+    try {
+      const { pubHex } = await importLeaseSigningKey(rawKey);
+      return jsonResp({ pubkey: `ed25519:${pubHex}`, schema: "dialtone.grant.lease.v1" }, 200, securityHeaders);
+    } catch (err) {
+      return jsonResp(
+        { error: err instanceof Error ? err.message : "invalid LEASE_SIGNING_KEY" },
+        500,
+        securityHeaders,
+      );
+    }
+  }
+
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  if (!kv) {
+    return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding required" }, 503, securityHeaders);
+  }
+
+  // 1b. Owner-only encrypted R2 Vault (/api/vault/services, /api/vault/blobs/<service>).
+  // Blobs are client-side encrypted before upload; Worker never decrypts vault secrets.
+  if (path === "/api/vault" || path === "/api/vault/services") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+    }
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    const idxRaw = await kv.get(VAULT_INDEX_KEY);
+    const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+    const services: VaultBlobMeta[] = [];
+    for (const name of names) {
+      const mRaw = await kv.get(`${VAULT_META_PREFIX}${name}`);
+      if (mRaw) {
+        try {
+          services.push(JSON.parse(mRaw) as VaultBlobMeta);
+        } catch {
+          // skip corrupt metadata
+        }
+      }
+    }
+    return jsonResp({ services }, 200, securityHeaders);
+  }
+
+  const vaultBlobMatch = /^\/api\/vault\/blobs\/([^/]+)$/.exec(path);
+  if (vaultBlobMatch) {
+    const service = vaultBlobMatch[1].trim().toLowerCase();
+    if (!VAULT_SERVICE_RE.test(service)) {
+      return jsonResp({ error: "Invalid vault service name" }, 400, securityHeaders);
+    }
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    const r2 = env.DIALTONE_REGISTRY;
+    if (!r2) {
+      return jsonResp({ error: "DIALTONE_REGISTRY R2 binding required" }, 503, securityHeaders);
+    }
+    const r2Key = `vault/${service}.bin`;
+    if (request.method === "PUT") {
+      const buf = new Uint8Array(await request.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_VAULT_BLOB_BYTES) {
+        return jsonResp(
+          { error: `Vault blob must be 1..${MAX_VAULT_BLOB_BYTES} bytes` },
+          400,
+          securityHeaders,
+        );
+      }
+      const digest = await crypto.subtle.digest("SHA-256", asArrayBufferBytes(buf));
+      const sha256 = toHex(new Uint8Array(digest));
+      await r2.put(r2Key, asArrayBufferBytes(buf), {
+        httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
+        customMetadata: { sha256, service },
+      });
+      const meta: VaultBlobMeta = {
+        service,
+        key: r2Key,
+        sha256,
+        bytes: buf.byteLength,
+        updated_at: nowIso,
+        updated_by: superuser,
+      };
+      await kv.put(`${VAULT_META_PREFIX}${service}`, JSON.stringify(meta));
+      const idxRaw = await kv.get(VAULT_INDEX_KEY);
+      const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+      if (!names.includes(service)) {
+        names.push(service);
+        names.sort();
+        await kv.put(VAULT_INDEX_KEY, JSON.stringify(names));
+      }
+      return jsonResp({ ok: true, ...meta }, 200, securityHeaders);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      const obj = await r2.get(r2Key);
+      if (!obj) {
+        return jsonResp({ error: "Vault blob not found" }, 404, securityHeaders);
+      }
+      const bytes = await obj.arrayBuffer();
+      const headers = grantHeaders(securityHeaders, "application/octet-stream");
+      if (obj.customMetadata?.sha256) {
+        headers.set("X-Dialtone-Sha256", obj.customMetadata.sha256);
+      }
+      return new Response(request.method === "HEAD" ? null : bytes, { status: 200, headers });
+    }
+    if (request.method === "DELETE") {
+      if (r2.delete) {
+        await r2.delete(r2Key);
+      }
+      await kv.delete(`${VAULT_META_PREFIX}${service}`);
+      const idxRaw = await kv.get(VAULT_INDEX_KEY);
+      if (idxRaw) {
+        const filtered = (JSON.parse(idxRaw) as string[]).filter((s) => s !== service);
+        await kv.put(VAULT_INDEX_KEY, JSON.stringify(filtered));
+      }
+      return jsonResp({ ok: true, deleted: service }, 200, securityHeaders);
+    }
+    return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+  }
+
+  // 2. Request a scoped, time-limited grant (emails OWNER_EMAIL with 1-tap confirmation page).
+  if (path === "/api/grants/request" && request.method === "POST") {
+    let body: {
+      node_id?: string;
+      node_name?: string;
+      channel?: string;
+      grant_type?: string;
+      scope?: string;
+      reason?: string;
+      ttl_sec?: number;
+      code_challenge?: string;
+      x25519_pubkey?: string;
+      target?: string;
+      action?: string;
+      mode?: string;
+      cmd_sha256?: string;
+    };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
+    }
+
+    const nodeId = String(body.node_id || "").trim().toLowerCase();
+    const nodeName = String(body.node_name || "").trim();
+    const channel = String(body.channel || "").trim().toLowerCase();
+    const grantType = String(body.grant_type || "").trim() as GrantType;
+    const scope = String(body.scope || "").trim();
+    const reason = String(body.reason || "").trim().slice(0, 200);
+    const codeChallenge = String(body.code_challenge || "").trim();
+    const x25519Pubkey = String(body.x25519_pubkey || "").trim();
+    const adminTarget = String(body.target || "").trim().slice(0, 128);
+    const adminAction = String(body.action || "").trim().toLowerCase();
+    const adminMode = String(body.mode || "").trim().toLowerCase();
+    const adminCmdSha256 = String(body.cmd_sha256 || "").trim().toLowerCase();
+    const rawTtl = typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec) ? Math.floor(body.ttl_sec) : 1800;
+    const ttlSec = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, rawTtl));
+
+    if (!NODE_ID_RE.test(nodeId)) {
+      return jsonResp({ error: "Valid hex node_id is required" }, 400, securityHeaders);
+    }
+    if (!NODE_NAME_RE.test(nodeName)) {
+      return jsonResp({ error: "Valid node_name is required" }, 400, securityHeaders);
+    }
+    if (!isValidChannelSlug(channel)) {
+      return jsonResp({ error: "Valid channel slug is required" }, 400, securityHeaders);
+    }
+    if (!VALID_GRANT_TYPES.has(grantType)) {
+      return jsonResp({ error: "Unsupported grant_type" }, 400, securityHeaders);
+    }
+    if (!SCOPE_RE.test(scope)) {
+      return jsonResp({ error: "Valid scope is required" }, 400, securityHeaders);
+    }
+    if (codeChallenge.length < 32 || codeChallenge.length > 128) {
+      return jsonResp({ error: "Valid PKCE code_challenge is required" }, 400, securityHeaders);
+    }
+    if (x25519Pubkey && !x25519Pubkey.startsWith(PUB_PREFIX)) {
+      return jsonResp({ error: "x25519_pubkey must start with authpub1_" }, 400, securityHeaders);
+    }
+
+    // Refuse requests from explicitly revoked nodes fail-closed.
+    const revokedNode = await kv.get(`${GRANT_REVOKED_NODE_PREFIX}${channel}:${nodeId}`);
+    if (revokedNode) {
+      return jsonResp({ error: "Node is revoked on this channel" }, 403, securityHeaders);
+    }
+
+    const grantId = `gr_${randomTokenHex(12)}`;
+    const clickToken = randomTokenHex(24);
+    const rec: GrantRecord = {
+      grant_id: grantId,
+      node_id: nodeId,
+      node_name: nodeName,
+      channel,
+      grant_type: grantType,
+      scope,
+      reason,
+      ttl_sec: ttlSec,
+      code_challenge: codeChallenge,
+      ...(x25519Pubkey ? { x25519_pubkey: x25519Pubkey } : {}),
+      ...(adminTarget ? { admin_target: adminTarget } : {}),
+      ...(adminAction === "exec" || adminAction === "shell" || adminAction === "any"
+        ? { admin_action: adminAction }
+        : {}),
+      ...(adminMode === "once" || adminMode === "window" ? { admin_mode: adminMode } : {}),
+      ...(/^[a-f0-9]{64}$/.test(adminCmdSha256) ? { admin_cmd_sha256: adminCmdSha256 } : {}),
+      status: "pending",
+      created_at: nowIso,
+      expires_at: new Date((nowSec + PENDING_TTL_SEC) * 1000).toISOString(),
+    };
+
+    await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PENDING_TTL_SEC });
+    await kv.put(await clickTokenKvKey(clickToken), grantId, { expirationTtl: PENDING_TTL_SEC });
+
+    const ownerEmail = getOwnerEmail(env);
+    const fromEmail = (env.MAGIC_LINK_FROM || `auth@${host}`).trim();
+    const reviewUrl = `${url.origin}/auth/grant?token=${encodeURIComponent(clickToken)}`;
+    await sendGrantEmail(env, deps, {
+      from: { email: fromEmail, name: "dialtone.earth" },
+      to: ownerEmail,
+      subject: `Approve ${grantType} (${channel}): ${nodeName} -> ${scope}`,
+      text: [
+        `Temporary access request on ${host}`,
+        `Node: ${nodeName} (${nodeId})`,
+        `Channel: ${channel}`,
+        `Type: ${grantType}`,
+        `Scope: ${scope}`,
+        `TTL: ${ttlSec}s`,
+        reason ? `Reason: ${reason}` : "",
+        "",
+        `Review & approve (1-tap confirmation page): ${reviewUrl}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      html: renderGrantApprovalEmailHtml({ host, rec, reviewUrl }),
+    });
+
+    return jsonResp(
+      {
+        ok: true,
+        grant_id: grantId,
+        status: "pending",
+        ttl_sec: ttlSec,
+        expires_in_sec: PENDING_TTL_SEC,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // 3. Scanner-proof confirmation page: GET displays details, POST commits approval/denial.
+  if (path === "/auth/grant") {
+    const ua = request.headers.get("User-Agent") || "";
+    if (request.method === "HEAD" || PREVIEW_BOT_RE.test(ua)) {
+      return new Response("Link preview blocked", { status: 403, headers: grantHeaders(securityHeaders, "text/plain") });
+    }
+
+    if (request.method === "GET") {
+      const clickToken = (url.searchParams.get("token") || "").trim();
+      if (!clickToken) {
+        return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
+      }
+      const grantId = await kv.get(await clickTokenKvKey(clickToken));
+      if (!grantId) {
+        return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
+      }
+      const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
+      if (!rawRec) {
+        return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
+      }
+      const rec = JSON.parse(rawRec) as GrantRecord;
+      if (rec.status !== "pending") {
+        return htmlResp(
+          renderGrantConfirmPage({
+            valid: true,
+            rec,
+            doneStatus: rec.status === "approved" ? "approved" : "denied",
+          }),
+          200,
+          securityHeaders,
+        );
+      }
+      return htmlResp(renderGrantConfirmPage({ valid: true, rec, token: clickToken }), 200, securityHeaders);
+    }
+
+    if (request.method === "POST") {
+      let clickToken = "";
+      let decision = "";
+      const ct = (request.headers.get("Content-Type") || "").toLowerCase();
+      if (ct.includes("application/json")) {
+        const parsed = (await request.json().catch(() => ({}))) as { token?: string; decision?: string };
+        clickToken = String(parsed.token || "").trim();
+        decision = String(parsed.decision || "").trim().toLowerCase();
+      } else {
+        const form = new URLSearchParams(await request.text());
+        clickToken = (form.get("token") || "").trim();
+        decision = (form.get("decision") || "").trim().toLowerCase();
+      }
+      if (!clickToken || (decision !== "approve" && decision !== "deny")) {
+        return htmlResp(renderGrantConfirmPage({ valid: false, error: "Invalid decision" }), 400, securityHeaders);
+      }
+      const clickKvKey = await clickTokenKvKey(clickToken);
+      const grantId = await kv.get(clickKvKey);
+      if (!grantId) {
+        return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
+      }
+      // Single-use click token burned immediately.
+      await kv.delete(clickKvKey);
+
+      const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
+      if (!rawRec) {
+        return htmlResp(renderGrantConfirmPage({ valid: false }), 400, securityHeaders);
+      }
+      const rec = JSON.parse(rawRec) as GrantRecord;
+      if (rec.status !== "pending") {
+        return htmlResp(renderGrantConfirmPage({ valid: false, error: "Request already resolved" }), 409, securityHeaders);
+      }
+
+      const approver = getOwnerEmail(env);
+      if (decision === "deny") {
+        rec.status = "denied";
+        await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PICKUP_TTL_SEC });
+        return htmlResp(renderGrantConfirmPage({ valid: true, rec, doneStatus: "denied" }), 200, securityHeaders);
+      }
+
+      rec.status = "approved";
+      rec.approved_at = nowIso;
+      rec.approved_by = approver;
+      rec.expires_at = new Date((nowSec + rec.ttl_sec) * 1000).toISOString();
+      rec.lease = await signGrantLease(env, rec, approver, nowSec);
+      if (rec.grant_type === "admin_exec" || rec.grant_type === "admin_shell") {
+        rec.admin_lease = await signAdminLease(env, rec, nowSec);
+      }
+
+      if (rec.grant_type === "gcp_token" && env.GCP_MINTER_SA_JSON) {
+        if (!rec.x25519_pubkey) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Request missing ephemeral x25519_pubkey required to seal short-lived GCP token",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        try {
+          const minted = await mintShortLivedGcpToken(env, rec.scope, rec.ttl_sec, nowSec, fetchImpl);
+          if (minted) {
+            const sealed = await sealAuthBox1(
+              rec.x25519_pubkey,
+              new TextEncoder().encode(JSON.stringify(minted)),
+            );
+            rec.sealed_payload_b64 = b64Encode(sealed);
+          }
+        } catch (err) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: `Token mint failed: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+            502,
+            securityHeaders,
+          );
+        }
+      } else if (rec.grant_type === "cf_token" && env.CF_MINTER_PARENT_TOKEN) {
+        if (!rec.x25519_pubkey) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Request missing ephemeral x25519_pubkey required to seal short-lived Cloudflare token",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        try {
+          const minted = await mintShortLivedCfToken(
+            env,
+            rec.scope,
+            rec.node_name,
+            rec.ttl_sec,
+            nowSec,
+            fetchImpl,
+          );
+          if (minted) {
+            const sealed = await sealAuthBox1(
+              rec.x25519_pubkey,
+              new TextEncoder().encode(JSON.stringify(minted)),
+            );
+            rec.sealed_payload_b64 = b64Encode(sealed);
+          }
+        } catch (err) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: `Cloudflare token mint failed: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+            502,
+            securityHeaders,
+          );
+        }
+      } else if (rec.grant_type === "vault_box" && env.DIALTONE_REGISTRY) {
+        if (!rec.x25519_pubkey) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Request missing ephemeral x25519_pubkey required to seal vault blob",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        const service = rec.scope.replace(/^vault:/i, "").trim().toLowerCase();
+        if (!VAULT_SERVICE_RE.test(service)) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Invalid vault service name in scope",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        const obj = await env.DIALTONE_REGISTRY.get(`vault/${service}.bin`);
+        if (!obj) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: `Vault blob for '${service}' not found in R2`,
+            }),
+            404,
+            securityHeaders,
+          );
+        }
+        const rawBytes = new Uint8Array(await obj.arrayBuffer());
+        const sealed = await sealAuthBox1(rec.x25519_pubkey, rawBytes);
+        rec.sealed_payload_b64 = b64Encode(sealed);
+      }
+
+      // Keep pickup window short when carrying sealed token; otherwise keep for lease TTL.
+      const kvTtl = rec.sealed_payload_b64 ? PICKUP_TTL_SEC : Math.max(PICKUP_TTL_SEC, rec.ttl_sec);
+      await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: kvTtl });
+
+      // Record nonsecret metadata in active channel grant index for /<channel>/admin.
+      const idxKey = `${GRANT_ACTIVE_INDEX_PREFIX}${rec.channel}`;
+      const existingRaw = await kv.get(idxKey);
+      const existing: ActiveGrantSummary[] = existingRaw
+        ? (JSON.parse(existingRaw) as ActiveGrantSummary[]).filter(
+            (g) => Date.parse(g.expires_at) > nowSec * 1000 && g.status === "approved",
+          )
+        : [];
+      existing.unshift({
+        grant_id: rec.grant_id,
+        node_id: rec.node_id,
+        node_name: rec.node_name,
+        channel: rec.channel,
+        grant_type: rec.grant_type,
+        scope: rec.scope,
+        status: "approved",
+        approved_at: nowIso,
+        expires_at: rec.expires_at,
+        approved_by: approver,
+      });
+      await kv.put(idxKey, JSON.stringify(existing.slice(0, 100)), { expirationTtl: MAX_LEASE_TTL_SEC });
+
+      return htmlResp(renderGrantConfirmPage({ valid: true, rec, doneStatus: "approved" }), 200, securityHeaders);
+    }
+
+    return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+  }
+
+  // 4. PKCE-verified one-shot poll by the waiting VM.
+  if (path === "/api/grants/poll" && request.method === "POST") {
+    let body: { grant_id?: string; code_verifier?: string };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
+    }
+    const grantId = String(body.grant_id || "").trim();
+    const verifier = String(body.code_verifier || "").trim();
+    if (!grantId || verifier.length < 32) {
+      return jsonResp({ error: "grant_id and code_verifier are required" }, 400, securityHeaders);
+    }
+    const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
+    if (!rawRec) {
+      return jsonResp({ status: "expired" }, 404, securityHeaders);
+    }
+    const rec = JSON.parse(rawRec) as GrantRecord;
+    const computedChallenge = await sha256Base64Url(verifier);
+    if (computedChallenge !== rec.code_challenge) {
+      return jsonResp({ error: "Invalid PKCE code_verifier" }, 401, securityHeaders);
+    }
+    if (rec.status === "pending") {
+      return jsonResp({ status: "pending", grant_id: rec.grant_id }, 200, securityHeaders);
+    }
+    if (rec.status === "denied" || rec.status === "revoked") {
+      await kv.delete(`${GRANT_PREFIX}${grantId}`);
+      return jsonResp({ status: rec.status, grant_id: rec.grant_id }, 200, securityHeaders);
+    }
+
+    // One-shot delivery: purge sealed ciphertext from KV immediately on pickup.
+    const sealed = rec.sealed_payload_b64;
+    await kv.delete(`${GRANT_PREFIX}${grantId}`);
+
+    return jsonResp(
+      {
+        status: "approved",
+        grant_id: rec.grant_id,
+        node_id: rec.node_id,
+        node_name: rec.node_name,
+        channel: rec.channel,
+        grant_type: rec.grant_type,
+        scope: rec.scope,
+        expires_at: rec.expires_at,
+        ...(rec.lease ? { lease: rec.lease } : {}),
+        ...(rec.admin_lease ? { admin_lease: rec.admin_lease } : {}),
+        ...(sealed ? { sealed_payload_b64: sealed } : {}),
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // 5. Superuser / channel-admin list active grants.
+  if (path === "/api/grants/active" && request.method === "GET") {
+    const channel = (url.searchParams.get("channel") || "metal").trim().toLowerCase();
+    if (!isValidChannelSlug(channel)) {
+      return jsonResp({ error: "Invalid channel" }, 400, securityHeaders);
+    }
+    const admin = await resolveAdminEmail(request, env, host, channel, nowSec);
+    if (!admin) {
+      return jsonResp({ error: "Channel admin or superuser auth required" }, 401, securityHeaders);
+    }
+    const raw = await kv.get(`${GRANT_ACTIVE_INDEX_PREFIX}${channel}`);
+    const list: ActiveGrantSummary[] = raw
+      ? (JSON.parse(raw) as ActiveGrantSummary[]).filter((g) => Date.parse(g.expires_at) > nowSec * 1000)
+      : [];
+    return jsonResp({ channel, grants: list }, 200, securityHeaders);
+  }
+
+  // 6. Superuser / channel-admin instant revocation (grant_id and/or node_id lockout).
+  if (path === "/api/grants/revoke" && request.method === "POST") {
+    let body: { channel?: string; grant_id?: string; node_id?: string };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
+    }
+    const channel = String(body.channel || "metal").trim().toLowerCase();
+    if (!isValidChannelSlug(channel)) {
+      return jsonResp({ error: "Invalid channel" }, 400, securityHeaders);
+    }
+    const admin = await resolveAdminEmail(request, env, host, channel, nowSec);
+    if (!admin) {
+      return jsonResp({ error: "Channel admin or superuser auth required" }, 401, securityHeaders);
+    }
+    const grantId = String(body.grant_id || "").trim();
+    const nodeId = String(body.node_id || "").trim().toLowerCase();
+    if (!grantId && !nodeId) {
+      return jsonResp({ error: "grant_id or node_id is required" }, 400, securityHeaders);
+    }
+
+    if (grantId) {
+      const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
+      if (rawRec) {
+        const rec = JSON.parse(rawRec) as GrantRecord;
+        rec.status = "revoked";
+        rec.revoked_at = nowIso;
+        rec.revoked_by = admin;
+        delete rec.sealed_payload_b64;
+        await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PICKUP_TTL_SEC });
+      }
+    }
+    if (nodeId && NODE_ID_RE.test(nodeId)) {
+      await kv.put(
+        `${GRANT_REVOKED_NODE_PREFIX}${channel}:${nodeId}`,
+        JSON.stringify({ node_id: nodeId, channel, revoked_at: nowIso, revoked_by: admin }),
+      );
+    }
+
+    const idxKey = `${GRANT_ACTIVE_INDEX_PREFIX}${channel}`;
+    const existingRaw = await kv.get(idxKey);
+    if (existingRaw) {
+      const updated = (JSON.parse(existingRaw) as ActiveGrantSummary[]).map((g) => {
+        if ((grantId && g.grant_id === grantId) || (nodeId && g.node_id === nodeId)) {
+          return { ...g, status: "revoked" as const };
+        }
+        return g;
+      });
+      await kv.put(idxKey, JSON.stringify(updated), { expirationTtl: MAX_LEASE_TTL_SEC });
+    }
+
+    return jsonResp(
+      { ok: true, channel, revoked_grant_id: grantId || null, revoked_node_id: nodeId || null, by: admin },
+      200,
+      securityHeaders,
+    );
+  }
+
+  return jsonResp({ error: "Grants route not found" }, 404, securityHeaders);
+}

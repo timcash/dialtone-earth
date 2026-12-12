@@ -251,6 +251,17 @@ export async function handleStagingRoute({
     }
   }
 
+  // Owner verified: serve Edge platform admin routes (/dialtone/admin, /<channel>/admin, /api/admin/*)
+  // directly via handlePlatformRoute instead of proxying them to MESH_ORIGINS_MAP.
+  if (
+    url.pathname === "/dialtone/admin" ||
+    url.pathname === "/dialtone/admin/" ||
+    /^\/[a-z0-9][a-z0-9-]{0,31}\/admin\/?$/.test(url.pathname) ||
+    url.pathname.startsWith("/api/admin/")
+  ) {
+    return null;
+  }
+
   // Explicit Cloudflare Edge E2E trigger (?target=edge): executes directly inside the Worker
   // without touching any workstation or cloud VM origin.
   if (
@@ -329,6 +340,15 @@ export async function handleStagingRoute({
         if (upstream.status >= 502 && upstream.status <= 504) {
           lastUpstreamResp = upstream;
           continue;
+        }
+        // Cloudflare blocks direct-IP Worker fetches with HTTP 403 "error code: 1003".
+        // Treat that as an unusable origin so staging falls back cleanly to the Edge UI.
+        if (upstream.status === 403) {
+          const preview = await upstream.clone().text();
+          if (preview.includes("error code: 1003")) {
+            lastUpstreamResp = upstream;
+            continue;
+          }
         }
         const outHeaders = stagingHeaders(
           securityHeaders,

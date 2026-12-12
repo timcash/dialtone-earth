@@ -43,6 +43,17 @@ Flags for "cloud serve":
   --publish-live           Explicitly allow publishing to a non-localhost URL
   --live-token-file <path> Path to LIVE_CONTROL_TOKEN file for --publish-live
   --no-tasks               Disable dialtone-task mutations from diagnostic loops (default: true)
+
+Mesh snapshot publisher (pushes read-only mesh JSON to the Worker's Durable Object so
+metal.dialtone.earth needs no tunnel; HMAC-signed per node; only changed snapshots are sent):
+  --publish-mesh <dur>          Publish interval, e.g. 5s (default 0 = off unless mesh-publish.json enables it)
+  --publish-mesh-url <url>      Worker base URL (e.g. https://dialtone.earth or https://test.dialtone.earth)
+  --publish-mesh-channel <ch>   Channel slug (default: metal)
+  --publish-mesh-node <name>    This node's ingest key name (default: detected mesh node name)
+  --publish-mesh-key-file <p>   File with this node's ingest key (or MESH_INGEST_KEY env); never printed
+  --publish-mesh-live           Explicitly allow publishing to a non-localhost URL
+  --publish-mesh-config <path>  JSON config re-read every tick; overrides the flags when present
+                                (default: <data-dir>/mesh-publish.json, written by 'mesh publish on|off')
 `
 
 var (
@@ -142,6 +153,13 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 	publishLive := fs.Bool("publish-live", false, "Allow publishing diagnostic reports to non-localhost URL")
 	liveTokenFile := fs.String("live-token-file", "", "Path to LIVE_CONTROL_TOKEN file for --publish-live")
 	noTasks := fs.Bool("no-tasks", true, "Disable dialtone-task mutations from diagnostic loops")
+	publishMesh := fs.Duration("publish-mesh", 0, "Mesh snapshot publish interval (0 = off unless config file enables it)")
+	publishMeshURL := fs.String("publish-mesh-url", "", "Worker base URL for mesh snapshot ingest")
+	publishMeshChannel := fs.String("publish-mesh-channel", "metal", "Channel slug for mesh snapshots")
+	publishMeshNode := fs.String("publish-mesh-node", "", "Node name for the ingest key (default: detected node)")
+	publishMeshKeyFile := fs.String("publish-mesh-key-file", "", "Path to this node's mesh ingest key")
+	publishMeshLive := fs.Bool("publish-mesh-live", false, "Allow mesh snapshot publishing to a non-localhost URL")
+	publishMeshConfig := fs.String("publish-mesh-config", "", "Publisher JSON config (default <data-dir>/mesh-publish.json)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -212,6 +230,26 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 		go srvObj.backgroundDiagLoop(ctx, stdout, stderr)
 	}
 
+	meshCfgPath := strings.TrimSpace(*publishMeshConfig)
+	if meshCfgPath == "" {
+		meshCfgPath = filepath.Join(dataDir, meshPublishConfigName)
+	}
+	meshPub := srvObj.newMeshPublisher(MeshPublishConfig{
+		Enabled:  *publishMesh > 0,
+		URL:      strings.TrimSpace(*publishMeshURL),
+		Channel:  strings.TrimSpace(*publishMeshChannel),
+		Node:     strings.TrimSpace(*publishMeshNode),
+		Interval: publishMesh.String(),
+		KeyFile:  strings.TrimSpace(*publishMeshKeyFile),
+		Live:     *publishMeshLive,
+	}, meshCfgPath, stderr)
+	if *publishMesh > 0 {
+		if _, err := resolveMeshPublishConfig(meshPub.FlagConfig, meshPub.DefaultNode); err != nil {
+			return fmt.Errorf("--publish-mesh: %w", err)
+		}
+	}
+	go meshPub.Run(ctx)
+
 	httpServer := &http.Server{
 		Addr:              srvObj.cfg.ListenAddr,
 		Handler:           srvObj,
@@ -232,6 +270,11 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "  data dir:      %s\n", srvObj.cfg.DataDir)
 	if srvObj.cfg.DiagInterval > 0 {
 		fmt.Fprintf(stdout, "  diag interval: %s (cloud-only quorum >= 1)\n", srvObj.cfg.DiagInterval)
+	}
+	if *publishMesh > 0 {
+		fmt.Fprintf(stdout, "  mesh publish:  every %s to %s (channel %s)\n", *publishMesh, strings.TrimSpace(*publishMeshURL), strings.TrimSpace(*publishMeshChannel))
+	} else {
+		fmt.Fprintf(stdout, "  mesh publish:  off unless %s enables it\n", meshCfgPath)
 	}
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -1013,5 +1056,20 @@ pre{background:#090909;border:1px solid var(--line);padding:12px;overflow:auto;w
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, page)
+	}
+}
+
+// newMeshPublisher wires the snapshot publisher to this origin's daemon URL, data dir and
+// local test state (no network listener of its own).
+func (s *cloudOriginServer) newMeshPublisher(flagCfg MeshPublishConfig, configPath string, log io.Writer) *MeshPublisher {
+	return &MeshPublisher{
+		FlagConfig:  flagCfg,
+		ConfigPath:  configPath,
+		DefaultNode: s.runnerNode,
+		DaemonURL:   s.cfg.MeshOrigin,
+		DataDir:     s.cfg.DataDir,
+		HTTPClient:  &http.Client{Timeout: 15 * time.Second},
+		TestsFunc:   func() any { return s.buildTestsState() },
+		Log:         log,
 	}
 }

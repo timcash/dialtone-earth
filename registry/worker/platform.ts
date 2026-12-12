@@ -4,6 +4,7 @@ import {
   type SendEmailPayload,
 } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
+import { listActiveGrantsForChannels, type ActiveGrantSummary } from "./grants.ts";
 import {
   handleLanesApi,
   readLaneManifest,
@@ -39,6 +40,13 @@ import {
   type RbacState,
 } from "./rbac.ts";
 import { handleRegistryRoute, renderOwnerCodePortal } from "./registry.ts";
+import {
+  deepRedact,
+  handleMeshIngest,
+  readMeshSnapshotStatus,
+  serveMeshRead,
+  snapshotKeyForSubRoute,
+} from "./mesh-snapshots.ts";
 import type { GatewayDeps, GatewayEnv } from "./gateway.ts";
 
 const PLATFORM_CSP =
@@ -377,6 +385,7 @@ function renderAdminHtml(opts: {
   isSuperuserPage: boolean;
   allChannels: RbacChannel[];
   devices: Array<{ device_id: string; email: string; device_name: string; channel: string; created_at: string }>;
+  grants: ActiveGrantSummary[];
   actorEmail: string;
 }): string {
   const slug = opts.channel.slug;
@@ -394,6 +403,19 @@ function renderAdminHtml(opts: {
         <td class="action-cell"><button class="rm-member secondary" data-email="${escapeHtml(m.email)}">Remove</button></td>
       </tr>`;
     })
+    .join("");
+
+  const grantRows = opts.grants
+    .map(
+      (g) => `<tr>
+      <td data-label="NODE"><strong>${escapeHtml(g.node_name)}</strong> <code class="muted">${escapeHtml(g.node_id.slice(0, 12))}...</code></td>
+      <td data-label="CHANNEL"><code>${escapeHtml(g.channel)}</code></td>
+      <td data-label="TYPE">${escapeHtml(g.grant_type)}</td>
+      <td data-label="SCOPE"><code>${escapeHtml(g.scope)}</code></td>
+      <td data-label="EXPIRES" class="muted">${escapeHtml(g.expires_at)}</td>
+      <td class="action-cell"><button class="rm-grant secondary" data-grant-id="${escapeHtml(g.grant_id)}" data-node-id="${escapeHtml(g.node_id)}" data-channel="${escapeHtml(g.channel)}">${g.status === "revoked" ? "Revoked" : "Revoke Node"}</button></td>
+    </tr>`,
+    )
     .join("");
 
   const deviceRows = opts.devices
@@ -482,6 +504,16 @@ function renderAdminHtml(opts: {
     </form>
   </section>
   <section class="card">
+    <h2>TEMPORARY GRANTS &amp; NODE LOCKOUT (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
+    <p class="muted">Active time-limited cloud/channel grants approved via 1-tap email. Clicking Revoke locks out the node immediately.</p>
+    <div class="table-wrap">
+    <table class="mobile-cards">
+      <thead><tr><th>NODE</th><th>CHANNEL</th><th>TYPE</th><th>SCOPE</th><th>EXPIRES</th><th>ACTION</th></tr></thead>
+      <tbody>${grantRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No active temporary grants.</td></tr>'}</tbody>
+    </table>
+    </div>
+  </section>
+  <section class="card">
     <h2>CLI DEVICES (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
     <div class="table-wrap">
     <table class="mobile-cards">
@@ -513,6 +545,13 @@ function renderAdminHtml(opts: {
   });
   document.querySelectorAll('.rm-member').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/members?email=' + encodeURIComponent(b.dataset.email), 'DELETE'));
+  });
+  document.querySelectorAll('.rm-grant').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/grants/revoke', 'POST', {
+      channel: b.dataset.channel || slug,
+      grant_id: b.dataset.grantId,
+      node_id: b.dataset.nodeId,
+    }));
   });
   document.querySelectorAll('.rm-device').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/devices?device_id=' + encodeURIComponent(b.dataset.id), 'DELETE'));
@@ -666,6 +705,49 @@ const CHANNEL_MESH_ALLOWED_PATHS: Record<string, string> = {
   links: "/api/links",
   tests: "/api/tests",
 };
+
+/** Tunnel/origin read for /api/channels/<ch>/mesh/* (failover across origins; VPC first for metal). */
+async function fetchChannelOrigins(
+  env: GatewayEnv,
+  chSlug: string,
+  origins: string[],
+  upstreamPath: string,
+  headers: Headers,
+  fetchImpl: typeof fetch,
+  securityHeaders: Record<string, string>,
+): Promise<Response> {
+  for (const origin of origins) {
+    const attempts: Array<typeof fetch> = [];
+    if (chSlug === "metal" && env.METAL_ORIGIN && origin === (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795")) {
+      attempts.push((input, init) => env.METAL_ORIGIN!.fetch(input, init));
+    }
+    attempts.push(fetchImpl);
+    for (const fetcher of attempts) {
+      try {
+        const resp = await fetcher(`${origin}${upstreamPath}`, { method: "GET", headers });
+        if (resp.ok) {
+          const outHeaders = platformHeaders(
+            securityHeaders,
+            resp.headers.get("Content-Type") || "application/json; charset=utf-8",
+          );
+          if (upstreamPath === "/api/shell/sessions") {
+            // Redact shell transcripts on the tunnel path too (same policy as DO snapshots).
+            try {
+              const parsed: unknown = await resp.json();
+              return new Response(JSON.stringify(deepRedact(parsed)), { status: resp.status, headers: outHeaders });
+            } catch {
+              continue;
+            }
+          }
+          return new Response(resp.body, { status: resp.status, headers: outHeaders });
+        }
+      } catch {
+        // failover to next origin
+      }
+    }
+  }
+  return jsonResp({ error: `All origins for channel '${chSlug}' are unreachable` }, 502, securityHeaders);
+}
 
 export interface PlatformRouteArgs {
   request: Request;
@@ -1047,6 +1129,16 @@ export async function handlePlatformRoute({
 
   // --- 5. Scoped Channel Mesh Gateway API (/api/channels/<channel>/mesh/*) ---
   const chMeshMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/mesh\/(.+)$/.exec(path);
+  if (chMeshMatch && chMeshMatch[2] === "ingest") {
+    // Machine-to-machine snapshot push from mesh nodes (per-node HMAC; no user session).
+    return handleMeshIngest({
+      request,
+      env,
+      channel: chMeshMatch[1],
+      securityHeaders: Object.fromEntries(platformHeaders(securityHeaders, "application/json; charset=utf-8")),
+      nowMs: nowSec * 1000,
+    });
+  }
   if (chMeshMatch) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResp({ error: "Method not allowed; channel mesh gateway is read-only" }, 405, securityHeaders);
@@ -1067,6 +1159,10 @@ export async function handlePlatformRoute({
         securityHeaders,
       );
     }
+    if (subRoute === "snapshot-status") {
+      const status = await readMeshSnapshotStatus(env, chSlug, nowSec * 1000);
+      return jsonResp(status, 200, securityHeaders);
+    }
     let upstreamPath = CHANNEL_MESH_ALLOWED_PATHS[subRoute];
     if (!upstreamPath) {
       const trMatch = /^test-runs\/([a-f0-9]{32})(\/log)?$/.exec(subRoute);
@@ -1084,38 +1180,28 @@ export async function handlePlatformRoute({
       }
     }
     const origins = parseOriginsForChannel(env, rbac, chSlug);
-    if (origins.length === 0) {
-      return jsonResp(
-        { error: `No cloud origins enrolled for channel '${chSlug}' (configure in /${chSlug}/admin)` },
-        503,
-        securityHeaders,
-      );
-    }
     const headers = new Headers({ Accept: "application/json" });
     const originToken = (env.MESH_ORIGIN_TOKEN ?? "").trim();
     if (originToken) headers.set("Authorization", `Bearer ${originToken}`);
-    for (const origin of origins) {
-      const attempts: Array<typeof fetch> = [];
-      if (chSlug === "metal" && env.METAL_ORIGIN && origin === (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795")) {
-        attempts.push((input, init) => env.METAL_ORIGIN!.fetch(input, init));
-      }
-      attempts.push(fetchImpl);
-      for (const fetcher of attempts) {
-        try {
-          const resp = await fetcher(`${origin}${upstreamPath}`, { method: "GET", headers });
-          if (resp.ok) {
-            const outHeaders = platformHeaders(
-              securityHeaders,
-              resp.headers.get("Content-Type") || "application/json; charset=utf-8",
-            );
-            return new Response(resp.body, { status: resp.status, headers: outHeaders });
-          }
-        } catch {
-          // failover to next origin
-        }
-      }
-    }
-    return jsonResp({ error: `All origins for channel '${chSlug}' are unreachable` }, 502, securityHeaders);
+    const resolvedUpstreamPath = upstreamPath;
+    // DO snapshot first (fresh <= 30s), then the tunnel/origin, then a stale snapshot.
+    return serveMeshRead({
+      env,
+      channel: chSlug,
+      key: snapshotKeyForSubRoute(subRoute, url.searchParams),
+      nowMs: nowSec * 1000,
+      securityHeaders: Object.fromEntries(platformHeaders(securityHeaders, "application/json; charset=utf-8")),
+      viaOrigin:
+        origins.length === 0
+          ? null
+          : () => fetchChannelOrigins(env, chSlug, origins, resolvedUpstreamPath, headers, fetchImpl, securityHeaders),
+      noOrigin: () =>
+        jsonResp(
+          { error: `No cloud origins enrolled for channel '${chSlug}' (configure in /${chSlug}/admin)` },
+          503,
+          securityHeaders,
+        ),
+    });
   }
 
   // --- 6. /dialtone/code, /dialtone/code/bundle, /dialtone/code/manifest.json ---
@@ -1208,12 +1294,16 @@ export async function handlePlatformRoute({
       slug === SUPERUSER_CHANNEL
         ? allDevices
         : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
+    const allChannels = Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug));
+    const grantChannels = slug === SUPERUSER_CHANNEL ? allChannels.map((c) => c.slug) : [slug];
+    const activeGrants = await listActiveGrantsForChannels(kv, grantChannels, nowSec);
     return htmlResp(
       renderAdminHtml({
         channel: ch,
         isSuperuserPage: slug === SUPERUSER_CHANNEL,
-        allChannels: Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug)),
+        allChannels,
         devices: visibleDevices,
+        grants: activeGrants,
         actorEmail: ident.email,
       }),
       200,
