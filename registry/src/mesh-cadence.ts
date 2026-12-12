@@ -2,6 +2,7 @@ export type TableQuery =
   | "networks"
   | "hosts"
   | "host"
+  | "agents"
   | "plugins"
   | "recovery"
   | "users"
@@ -49,6 +50,7 @@ export function liveEndpointForQuery(
     case "networks":
     case "hosts":
     case "host":
+    case "agents":
       return "/api/mesh/state";
     case "plugins":
       return "/api/mesh/plugins";

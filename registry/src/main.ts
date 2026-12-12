@@ -46,12 +46,31 @@ import {
 } from "./simulation";
 import type { OverviewGlobeController } from "./overview-globe";
 
+type SessionChannelInfo = {
+  slug: string;
+  label: string;
+  role: string;
+  can_admin: boolean;
+  is_superuser_channel: boolean;
+  is_test_channel: boolean;
+  member_count: number;
+  plugin_count: number;
+};
+
 type SessionInfo = {
   authenticated: boolean;
   mode: "live" | "simulated";
   network: string | null;
   hostname?: string;
   subject?: string;
+  email?: string | null;
+  role?: string;
+  is_superuser?: boolean;
+  can_access_test_site?: boolean;
+  test_site_url?: string | null;
+  channels?: SessionChannelInfo[];
+  admin_channels?: string[];
+  pending_approvals?: number;
   origin_count?: number;
   gateway?: string;
   api_prefix?: string | null;
@@ -105,6 +124,7 @@ type AppState = {
   activePaneIndex: number;
   maximizedPaneIndex: number | null;
   configOpen: boolean;
+  profileOpen: boolean;
   cameraOpen: boolean;
   cameraPolicyCode: string;
   cameraDraftCode: string;
@@ -143,6 +163,11 @@ const state: AppState = {
     mode: "simulated",
     network: null,
     gateway: "cloudflare-access",
+    channels: [],
+    admin_channels: [],
+    is_superuser: false,
+    can_access_test_site: false,
+    pending_approvals: 0,
   },
   liveSite: null,
   liveEtag: null,
@@ -154,6 +179,7 @@ const state: AppState = {
   activePaneIndex: 0,
   maximizedPaneIndex: null,
   configOpen: false,
+  profileOpen: false,
   cameraOpen: false,
   cameraPolicyCode: CAMERA_PRESETS[0].code,
   cameraDraftCode: CAMERA_PRESETS[0].code,
@@ -635,6 +661,14 @@ async function detectSession(pathChannel: string | null = null): Promise<Session
           api_prefix: payload.api_prefix ?? null,
           hostname: payload.hostname,
           subject: payload.subject,
+          email: payload.email ?? payload.subject ?? null,
+          role: payload.role ?? (payload.is_superuser ? "superuser" : "member"),
+          is_superuser: Boolean(payload.is_superuser),
+          can_access_test_site: Boolean(payload.can_access_test_site),
+          test_site_url: payload.test_site_url ?? null,
+          channels: Array.isArray(payload.channels) ? payload.channels : [],
+          admin_channels: Array.isArray(payload.admin_channels) ? payload.admin_channels : [],
+          pending_approvals: typeof payload.pending_approvals === "number" ? payload.pending_approvals : 0,
           origin_count: payload.origin_count,
           gateway: payload.gateway ?? "cloudflare-access",
           login_url: payload.login_url ?? null,
@@ -650,6 +684,11 @@ async function detectSession(pathChannel: string | null = null): Promise<Session
     mode: "simulated",
     network: null,
     gateway: "cloudflare-access",
+    channels: [],
+    admin_channels: [],
+    is_superuser: false,
+    can_access_test_site: false,
+    pending_approvals: 0,
   };
 }
 
@@ -677,6 +716,7 @@ function queryToPresenceView(query: TableQuery): TourView {
     case "networks":
       return "overview";
     case "hosts":
+    case "agents":
     case "plugins":
     case "recovery":
       return "network";
@@ -1062,8 +1102,10 @@ function mountShell(): void {
   app.innerHTML = `
     <main class="hud-shell app-wm-shell">
       <div class="globe-parking" id="globe-parking" hidden></div>
+      <div class="top-right-profile-dock" id="user-profile-dock" aria-label="User profile"></div>
       <section class="app-window-grid earth-split-grid" id="app-window-grid" data-testid="split-grid"></section>
-      <section class="config-page" id="config-page" aria-label="Window and query configuration" data-testid="config-page" hidden></section>
+      <section class="config-page" id="config-page" aria-label="Menu and workspace configuration" data-testid="config-page" hidden></section>
+      <section class="config-page profile-page" id="profile-page" aria-label="User profile and identity" data-testid="profile-page" hidden></section>
       <section class="config-page camera-page" id="camera-page" aria-label="Camera TypeScript studio" data-testid="camera-page" hidden></section>
       <footer class="app-bottom-bar" id="bottom-table-dock" aria-label="Workspace bar"></footer>
     </main>
@@ -1111,7 +1153,7 @@ function renderAll(): void {
 
   const shell = app.querySelector<HTMLElement>(".hud-shell");
   if (shell) {
-    shell.classList.toggle("is-config-open", state.configOpen || state.cameraOpen);
+    shell.classList.toggle("is-config-open", state.configOpen || state.profileOpen || state.cameraOpen);
   }
 
   // Park live WebGL globe before rebuilding window DOM so canvas is NEVER destroyed
@@ -1121,7 +1163,9 @@ function renderAll(): void {
   }
 
   renderWindowGrid();
+  renderProfileDock();
   renderConfigPage();
+  renderProfilePage();
   renderCameraPage();
   renderBottomBar();
   bindInteractions();
@@ -1521,12 +1565,12 @@ function renderConfigPage(): void {
   const addKinds: TableQuery[] = [
     "networks",
     "hosts",
-    "host",
+    "agents",
+    "log",
     "plugins",
     "users",
     "recovery",
     "tests",
-    "log",
   ];
   const addButtons = addKinds
     .map(
@@ -1540,8 +1584,75 @@ function renderConfigPage(): void {
     : `BROWSER STORAGE · ${state.configSyncLabel} (SIGN IN TO SYNC VIA CLOUDFLARE)`;
 
   const cfgCaptionsHtml = renderFullscreenTourCaptionsHtml("config-tour-captions");
-  const { authAction } = buildGlobeStatusMetadata();
   const isMax = state.maximizedPaneIndex !== null;
+
+  const userChannels = state.session.channels ?? [];
+  const activeChannelSlug = (state.session.channel || state.networkSlug || "metal").toLowerCase();
+  const channelButtonsHtml =
+    userChannels.length > 0
+      ? userChannels
+          .map((ch) => {
+            const isCurrent = ch.slug === activeChannelSlug;
+            const roleTag = ch.is_superuser_channel
+              ? "SUPERUSER"
+              : ch.is_test_channel
+                ? "TEST"
+                : ch.role.toUpperCase();
+            return `<a class="big-tile-btn ${isCurrent ? "is-active" : ""}" href="/${encodeURIComponent(ch.slug)}" data-testid="menu-channel-${escapeHtml(ch.slug)}">
+              <span class="big-tile-title"># ${escapeHtml(ch.slug)}</span>
+              <span class="big-tile-sub">${escapeHtml(roleTag)} · ${ch.member_count} users</span>
+            </a>`;
+          })
+          .join("")
+      : `<a class="big-tile-btn" href="${escapeHtml(state.session.login_url || "/login")}" data-testid="menu-signin-channel">
+          <span class="big-tile-title">Sign In to Load Your Channels</span>
+          <span class="big-tile-sub">Signed-in user determines visible channels</span>
+        </a>`;
+
+  const testSiteCardHtml = state.session.can_access_test_site
+    ? `<a class="big-tile-btn is-accent" href="https://test.dialtone.earth/" data-testid="menu-test-site">
+        <span class="big-tile-title">test.dialtone.earth</span>
+        <span class="big-tile-sub">Superuser Test Workbench &amp; UI Spotlight</span>
+      </a>`
+    : "";
+
+  const quickTableLinksHtml = [
+    { kind: "hosts" as TableQuery, label: "Peers", sub: "Mesh nodes & RTT" },
+    { kind: "agents" as TableQuery, label: "Agents", sub: "Active agents table" },
+    { kind: "log" as TableQuery, label: "Logs", sub: "Live & test logs table" },
+    { kind: "plugins" as TableQuery, label: "Plugins", sub: "Channel plugins" },
+    { kind: "users" as TableQuery, label: "Users", sub: "Channel members" },
+    { kind: "tests" as TableQuery, label: "Tests", sub: "Test runs table" },
+  ]
+    .map(
+      (item) => `<button type="button" class="big-tile-btn" data-quick-table="${item.kind}" data-testid="menu-table-${item.kind}">
+        <span class="big-tile-title">${item.label}</span>
+        <span class="big-tile-sub">${item.sub}</span>
+      </button>`,
+    )
+    .join("");
+
+  const controlLinksHtml = state.session.is_superuser
+    ? `
+      <a class="big-tile-btn" href="/dialtone/admin" data-testid="menu-link-admin">
+        <span class="big-tile-title">Admin &amp; Approvals${(state.session.pending_approvals ?? 0) > 0 ? ` (${state.session.pending_approvals})` : ""}</span>
+        <span class="big-tile-sub">Channels, plugins, approvals &amp; keys</span>
+      </a>
+      <a class="big-tile-btn" href="/dialtone/admin#vault-keys-table" data-testid="menu-link-keys">
+        <span class="big-tile-title">Secret Keys</span>
+        <span class="big-tile-sub">Rotate, rollback &amp; cancel old keys</span>
+      </a>
+      <a class="big-tile-btn" href="/dialtone/code" data-testid="menu-link-code">
+        <span class="big-tile-title">Code</span>
+        <span class="big-tile-sub">Hosted git repos on dialtone.earth</span>
+      </a>
+    `
+    : (state.session.admin_channels ?? []).length > 0
+      ? `<a class="big-tile-btn" href="/${encodeURIComponent(state.session.admin_channels![0])}/admin" data-testid="menu-link-ch-admin">
+          <span class="big-tile-title">${escapeHtml(state.session.admin_channels![0])} Admin</span>
+          <span class="big-tile-sub">Manage channel users &amp; plugins</span>
+        </a>`
+      : "";
 
   cfgEl.hidden = false;
   cfgEl.innerHTML = `
@@ -1549,32 +1660,41 @@ function renderConfigPage(): void {
       ${cfgCaptionsHtml}
       <header class="cfg-header">
         <div class="earth-bar-left">
-          <span class="tbl-brand">MENU // WINDOWS &amp; CONFIG</span>
+          <span class="tbl-brand">MENU</span>
           <span class="tbl-cadence" data-testid="config-sync-status">${escapeHtml(saveLabel)}</span>
         </div>
         <div class="earth-bar-right">
-          <button type="button" class="tbl-chip ${isMax ? "is-active" : ""}" data-action="toggle-fullscreen" data-testid="toggle-fullscreen" aria-pressed="${isMax}">${isMax ? "split" : "full"}</button>
-          <button type="button" class="tbl-chip ${state.cameraOpen ? "is-active" : ""}" data-action="open-camera" data-testid="open-camera">camera</button>
-          ${authAction}
-          <button type="button" class="tbl-chip" data-cfg-reset="1" data-testid="cfg-reset">reset defaults</button>
-          <button type="button" class="tbl-chip is-active" data-action="close-config" data-testid="config-done">done</button>
+          <button type="button" class="tbl-chip big-btn ${isMax ? "is-active" : ""}" data-action="toggle-fullscreen" data-testid="toggle-fullscreen" aria-pressed="${isMax}">${isMax ? "Split" : "Full"}</button>
+          <button type="button" class="tbl-chip big-btn ${state.cameraOpen ? "is-active" : ""}" data-action="open-camera" data-testid="open-camera">Camera</button>
+          <button type="button" class="tbl-chip big-btn" data-cfg-reset="1" data-testid="cfg-reset">Reset</button>
+          <button type="button" class="tbl-chip big-btn is-active" data-action="close-config" data-testid="config-done">Done</button>
         </div>
       </header>
 
       <div class="cfg-body">
         <section class="cfg-section">
-          <div class="cfg-section-title">1. APP WINDOW LAYOUT (AUTO = LEFT/RIGHT WIDE · TOP/BOTTOM MOBILE)</div>
+          <div class="cfg-section-title">1. CHANNELS (VISIBLE TO ${escapeHtml(state.session.email || "GUEST")})</div>
+          <div class="big-tile-grid">${channelButtonsHtml}${testSiteCardHtml}</div>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">2. TABLES &amp; PANELS (OPENS IN PANE #${state.activePaneIndex + 1})</div>
+          <div class="big-tile-grid">${quickTableLinksHtml}${controlLinksHtml}</div>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">3. WINDOW LAYOUT (AUTO = LEFT/RIGHT WIDE · TOP/BOTTOM MOBILE)</div>
           <div class="cfg-layout-row">${layoutCards}</div>
         </section>
 
         <section class="cfg-section">
-          <div class="cfg-section-title">2. WINDOW PANE MAP — CLICK A PANE (#${state.activePaneIndex + 1} SELECTED), THEN ASSIGN GLOBE OR ANY QUERY BELOW</div>
+          <div class="cfg-section-title">4. PANE MAP — TAP A PANE (#${state.activePaneIndex + 1} SELECTED), THEN ASSIGN GLOBE OR ANY TABLE</div>
           <div class="cfg-pane-map" data-layout="${resolvedEff}" data-testid="cfg-pane-map">${paneSlots}</div>
         </section>
 
         <section class="cfg-section">
           <div class="cfg-section-head">
-            <span class="cfg-section-title">3. PANELS &amp; QUERY SET (SINGLE-BUTTON RATES)</span>
+            <span class="cfg-section-title">5. PANEL &amp; QUERY CONFIG</span>
             <span class="cfg-btn-row">${addButtons}</span>
           </div>
           <div class="cfg-table-wrap">
@@ -1599,6 +1719,127 @@ function renderConfigPage(): void {
   `;
 }
 
+function renderProfileDock(): void {
+  const dockEl = app.querySelector<HTMLElement>("#user-profile-dock");
+  if (!dockEl) return;
+
+  const email = state.session.email || state.session.subject || "";
+  const isAuthed = state.session.authenticated && Boolean(email);
+  const initial = isAuthed ? email.charAt(0).toUpperCase() : "?";
+  const label = isAuthed
+    ? email.split("@")[0]
+    : "Sign In";
+  const roleBadge = state.session.is_superuser
+    ? `<span class="profile-role-dot is-super" title="Superuser"></span>`
+    : isAuthed
+      ? `<span class="profile-role-dot is-user" title="Signed in"></span>`
+      : "";
+  const pending = state.session.pending_approvals ?? 0;
+  const pendingBadge =
+    pending > 0
+      ? `<span class="profile-pending-badge" data-testid="profile-pending-badge">${pending}</span>`
+      : "";
+
+  dockEl.innerHTML = `
+    <button type="button" class="user-profile-fab ${state.profileOpen ? "is-active" : ""}" data-action="open-profile" data-testid="user-profile-btn" aria-label="User Profile">
+      <span class="profile-avatar">${escapeHtml(initial)}</span>
+      <span class="profile-label">${escapeHtml(label)}</span>
+      ${roleBadge}
+      ${pendingBadge}
+    </button>
+  `;
+}
+
+function renderProfilePage(): void {
+  const profEl = app.querySelector<HTMLElement>("#profile-page");
+  if (!profEl) return;
+  if (!state.profileOpen) {
+    profEl.innerHTML = "";
+    profEl.hidden = true;
+    return;
+  }
+
+  const email = state.session.email || state.session.subject || "";
+  const isAuthed = state.session.authenticated && Boolean(email);
+  const roleLabel = state.session.is_superuser
+    ? "SUPERUSER"
+    : (state.session.role || (isAuthed ? "MEMBER" : "GUEST")).toUpperCase();
+  const channels = state.session.channels ?? [];
+  const pending = state.session.pending_approvals ?? 0;
+
+  const channelListHtml =
+    channels.length > 0
+      ? channels
+          .map(
+            (ch) => `<a class="big-tile-btn ${ch.slug === state.session.channel ? "is-active" : ""}" href="/${encodeURIComponent(ch.slug)}" data-testid="profile-channel-${escapeHtml(ch.slug)}">
+              <span class="big-tile-title"># ${escapeHtml(ch.slug)}</span>
+              <span class="big-tile-sub">${escapeHtml(ch.label)} · ${escapeHtml(ch.role.toUpperCase())}</span>
+            </a>`,
+          )
+          .join("")
+      : `<div class="c-dim">Sign in to view your authorized channels.</div>`;
+
+  const testLinkHtml = state.session.can_access_test_site
+    ? `<a class="big-tile-btn is-accent" href="https://test.dialtone.earth/" data-testid="profile-test-site">
+        <span class="big-tile-title">test.dialtone.earth</span>
+        <span class="big-tile-sub">Superuser Test Workbench</span>
+      </a>`
+    : "";
+
+  const authButtonsHtml = isAuthed
+    ? `
+      ${pending > 0 ? `<a class="big-tile-btn is-warn" href="/dialtone/admin#approvals" data-testid="profile-approvals">
+        <span class="big-tile-title">Pending Approvals (${pending})</span>
+        <span class="big-tile-sub">Review &amp; approve agent requests</span>
+      </a>` : ""}
+      <a class="big-tile-btn" href="${escapeHtml(state.session.login_url || "/login")}" data-testid="profile-switch-user">
+        <span class="big-tile-title">Switch User</span>
+        <span class="big-tile-sub">Sign in with another email</span>
+      </a>
+      <a class="big-tile-btn" href="${escapeHtml(state.session.logout_url || "/auth/logout")}" data-testid="auth-logout">
+        <span class="big-tile-title">Sign Out</span>
+        <span class="big-tile-sub">End session for ${escapeHtml(email)}</span>
+      </a>
+    `
+    : `
+      <a class="big-tile-btn is-active" href="${escapeHtml(state.session.login_url || "/login")}" data-testid="auth-login">
+        <span class="big-tile-title">Sign In with Email</span>
+        <span class="big-tile-sub">Magic link determines your channels &amp; permissions</span>
+      </a>
+    `;
+
+  profEl.hidden = false;
+  profEl.innerHTML = `
+    <div class="cfg-frame">
+      <header class="cfg-header">
+        <div class="earth-bar-left">
+          <span class="tbl-brand">USER PROFILE</span>
+          <span class="tbl-pill ${state.session.is_superuser ? "is-live" : ""}">${escapeHtml(roleLabel)}</span>
+        </div>
+        <div class="earth-bar-right">
+          <button type="button" class="tbl-chip big-btn is-active" data-action="close-profile" data-testid="profile-done">Done</button>
+        </div>
+      </header>
+
+      <div class="cfg-body">
+        <section class="cfg-section">
+          <div class="cfg-section-title">IDENTITY</div>
+          <div class="profile-identity-card">
+            <div class="profile-identity-email">${escapeHtml(isAuthed ? email : "Not signed in (Simulated Preview)")}</div>
+            <div class="profile-identity-meta">Role: ${escapeHtml(roleLabel)} · Channels visible: ${channels.length}${state.session.can_access_test_site ? " · test.dialtone.earth enabled" : ""}</div>
+          </div>
+          <div class="big-tile-grid" style="margin-top:12px;">${authButtonsHtml}</div>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">YOUR CHANNELS</div>
+          <div class="big-tile-grid">${channelListHtml}${testLinkHtml}</div>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
 function renderBottomBar(): void {
   const dockEl = app.querySelector<HTMLElement>("#bottom-table-dock");
   if (!dockEl) return;
@@ -1617,8 +1858,8 @@ function renderBottomBar(): void {
 
   const tourNavHtml = inTourMode
     ? `<div class="bottom-tour-nav" data-testid="bottom-tour-nav">
-        <button type="button" class="tbl-chip" data-action="prev-step" data-testid="tour-prev" title="Previous tour step" aria-label="Previous tour step">◀</button>
-        <button type="button" class="tbl-chip" data-action="next-step" data-testid="tour-next" title="Next tour step" aria-label="Next tour step">▶</button>
+        <button type="button" class="tbl-chip big-nav-btn" data-action="prev-step" data-testid="tour-prev" title="Previous tour step" aria-label="Previous tour step">◀</button>
+        <button type="button" class="tbl-chip big-nav-btn" data-action="next-step" data-testid="tour-next" title="Next tour step" aria-label="Next tour step">▶</button>
       </div>`
     : "";
 
@@ -1642,7 +1883,7 @@ function renderBottomBar(): void {
           </span>
         </div>
         <div class="earth-bar-right">
-          <button type="button" class="tbl-chip ${state.configOpen ? "is-active" : ""}" data-action="open-config" data-testid="open-config">menu</button>
+          <button type="button" class="tbl-chip corner-menu-btn ${state.configOpen ? "is-active" : ""}" data-action="open-config" data-testid="open-config">Menu</button>
         </div>
       </div>
     </div>
@@ -1798,6 +2039,48 @@ function buildSingleQueryTable(
     };
   }
 
+  if (query.kind === "agents") {
+    const rows: Array<{ name: string; node: string; state: string; task: string; online: boolean }> = [];
+    for (const h of net.hosts) {
+      const pluginsList = h.plugins ?? [];
+      if (pluginsList.length > 0) {
+        for (const p of pluginsList) {
+          rows.push({
+            name: `${h.name}/${p}`,
+            node: h.name,
+            state: h.online ? "active" : "offline",
+            task: `${h.os}/${h.arch} · ${(h.stats.cpu_percent ?? 0).toFixed(0)}% CPU`,
+            online: h.online,
+          });
+        }
+      } else {
+        rows.push({
+          name: `${h.name}/dialtone`,
+          node: h.name,
+          state: h.online ? "active" : "offline",
+          task: `${h.os}/${h.arch} · ${h.role || "peer"}`,
+          online: h.online,
+        });
+      }
+    }
+    const rowsHtml =
+      rows
+        .map(
+          (a) => `<tr class="is-clickable" data-select-host="${escapeHtml(a.node)}" data-host-net="${escapeHtml(net.slug)}">
+            <td class="c-strong"><span class="tbl-dot ${a.online ? "is-low" : "is-high"}"></span>${escapeHtml(a.name)}</td>
+            <td>${escapeHtml(a.node)}</td>
+            <td>${escapeHtml(a.state.toUpperCase())}</td>
+            <td class="c-dim">${escapeHtml(a.task)}</td>
+          </tr>`,
+        )
+        .join("") ||
+      `<tr><td colspan="4" class="c-dim">No agents reported on ${escapeHtml(net.slug)}.</td></tr>`;
+    return {
+      columns: ["AGENT", "NODE", "STATUS", "RUNTIME / TASK"],
+      rowsHtml,
+    };
+  }
+
   if (query.kind === "plugins") {
     const rowsHtml =
       net.plugins
@@ -1914,6 +2197,41 @@ function buildSingleQueryTable(
 }
 
 function bindInteractions(): void {
+  // Top-right User Profile open / close
+  app
+    .querySelectorAll<HTMLButtonElement>('[data-action="open-profile"]')
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.configOpen = false;
+        state.cameraOpen = false;
+        state.profileOpen = !state.profileOpen;
+        renderAll();
+      });
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="close-profile"]')
+    ?.addEventListener("click", () => {
+      state.profileOpen = false;
+      renderAll();
+    });
+
+  // Menu quick table tiles (large finger-friendly buttons)
+  app.querySelectorAll<HTMLButtonElement>("[data-quick-table]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.quickTable as TableQuery | undefined;
+      if (!kind) return;
+      exitTour();
+      const q = ensureQueryForKind(kind, state.networkSlug);
+      const paneIdx = targetQueryPaneIndex();
+      state.activePaneIndex = paneIdx;
+      assignContentToPane(paneIdx, q.id);
+      state.configOpen = false;
+      renderAll();
+      syncGlobeFocus();
+    });
+  });
+
   // Bottom bar panel / query chips
   app.querySelectorAll<HTMLButtonElement>("[data-pick-content]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1959,6 +2277,7 @@ function bindInteractions(): void {
     .forEach((btn) => {
       btn.addEventListener("click", () => {
         state.cameraOpen = false;
+        state.profileOpen = false;
         state.configOpen = !state.configOpen;
         renderAll();
       });

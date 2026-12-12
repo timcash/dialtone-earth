@@ -13,7 +13,17 @@ import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
 import { handlePlatformRoute } from "./platform.ts";
 import { handlePushRoute } from "./push.ts";
-import { canViewChannel, loadRbacState, verifyCliBearerToken } from "./rbac.ts";
+import {
+  SUPERUSER_CHANNEL,
+  TEST_CHANNEL,
+  canAdminChannel,
+  canViewChannel,
+  hasTestWorkbenchAccess,
+  isSiteSuperuser,
+  listUserChannels,
+  loadRbacState,
+  verifyCliBearerToken,
+} from "./rbac.ts";
 import { handleRegistryRoute, type RegistryEnv } from "./registry.ts";
 import { handleStagingRoute } from "./staging.ts";
 import { handleUserUiConfigRoute } from "./user-config.ts";
@@ -334,52 +344,101 @@ export async function handleGatewayRequest(
 
   if (url.pathname === "/api/session") {
     const requestedChannel = (url.searchParams.get("channel") || "").trim().toLowerCase();
-    if (requestedChannel) {
-      const rbac = await loadRbacState(env);
-      let email = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
-      if (!email) {
-        const cli = await verifyCliBearerToken(request, env);
-        if (cli.valid) email = cli.email;
-      }
-      if (email && canViewChannel(env, rbac, email, requestedChannel)) {
-        return jsonResponse(
-          {
-            authenticated: true,
-            mode: "live",
-            network: requestedChannel,
-            channel: requestedChannel,
-            api_prefix: `/api/channels/${encodeURIComponent(requestedChannel)}/mesh`,
-            hostname: host,
-            subject: email,
-            gateway: gatewayMode,
-            login_url: loginUrl,
-            logout_url: logoutUrl,
-          },
-          200,
-        );
+    const rbac = await loadRbacState(env);
+    let email = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
+    let viaBearer = false;
+    if (!email) {
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid) {
+        email = cli.email;
+        viaBearer = true;
       }
     }
-    if (auth.valid && origins.length > 0) {
-      const subject = auth.subject ?? "verified-user";
-      const sessionId = auth.sessionId ?? `sess-${subject}`;
-      await recordUserPresence(env.DIALTONE_AUTH_TOKENS, {
-        request,
-        host,
-        subject,
-        sessionId,
-        nowSec,
-        preserveExistingView: true,
+    if (email) {
+      const isSuperuser = isSiteSuperuser(env, rbac, email);
+      const canTestSite = hasTestWorkbenchAccess(env, rbac, email);
+      const visibleSlugs = listUserChannels(env, rbac, email);
+      const visibleChannels = visibleSlugs.map((slug) => {
+        const ch = rbac.channels[slug];
+        const member = ch?.members?.[email];
+        const canAdmin = canAdminChannel(env, rbac, email, slug);
+        const role: string = isSuperuser
+          ? "superuser"
+          : canAdmin
+            ? "admin"
+            : member?.role || "viewer";
+        return {
+          slug,
+          label: ch?.label || slug,
+          role,
+          can_admin: canAdmin,
+          is_superuser_channel: slug === SUPERUSER_CHANNEL,
+          is_test_channel: slug === TEST_CHANNEL,
+          member_count: Object.keys(ch?.members || {}).length,
+          plugin_count: Object.keys(ch?.authorized_plugins || {}).length,
+        };
       });
+      const adminChannels = visibleChannels.filter((c) => c.can_admin).map((c) => c.slug);
+      const activeChannel =
+        (requestedChannel && canViewChannel(env, rbac, email, requestedChannel) ? requestedChannel : "") ||
+        (visibleSlugs.includes(networkLabelForHost(host)) ? networkLabelForHost(host) : "") ||
+        (visibleSlugs.includes("metal") ? "metal" : "") ||
+        visibleSlugs[0] ||
+        null;
+
+      let pendingApprovals = 0;
+      if (isSuperuser && env.DIALTONE_AUTH_TOKENS) {
+        try {
+          const rawIdx = await env.DIALTONE_AUTH_TOKENS.get("grant:pending:v1");
+          if (rawIdx) {
+            const ids = JSON.parse(rawIdx) as unknown;
+            if (Array.isArray(ids)) pendingApprovals = ids.length;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const sessionId = auth.sessionId ?? `sess-${email}`;
+      if (auth.valid && origins.length > 0) {
+        await recordUserPresence(env.DIALTONE_AUTH_TOKENS, {
+          request,
+          host,
+          subject: email,
+          sessionId,
+          nowSec,
+          preserveExistingView: true,
+        });
+      }
+
+      const topRole = isSuperuser
+        ? "superuser"
+        : adminChannels.length > 0
+          ? "admin"
+          : "member";
+
       return jsonResponse(
         {
           authenticated: true,
           mode: "live",
-          network: networkLabelForHost(host),
+          network: activeChannel,
+          channel: activeChannel,
+          api_prefix: activeChannel
+            ? `/api/channels/${encodeURIComponent(activeChannel)}/mesh`
+            : "/api/mesh",
           hostname: host,
-          subject,
+          subject: email,
+          email,
+          role: topRole,
+          is_superuser: isSuperuser,
+          can_access_test_site: canTestSite,
+          test_site_url: canTestSite ? "https://test.dialtone.earth" : null,
+          channels: visibleChannels,
+          admin_channels: adminChannels,
+          pending_approvals: pendingApprovals,
           session_id: sessionId,
           origin_count: origins.length,
-          gateway: gatewayMode,
+          gateway: viaBearer ? "cli-bearer" : gatewayMode,
           login_url: loginUrl,
           logout_url: logoutUrl,
         },
@@ -391,7 +450,16 @@ export async function handleGatewayRequest(
         authenticated: false,
         mode: "simulated",
         network: null,
+        channel: null,
         hostname: host,
+        email: null,
+        role: "guest",
+        is_superuser: false,
+        can_access_test_site: false,
+        test_site_url: null,
+        channels: [],
+        admin_channels: [],
+        pending_approvals: 0,
         gateway: gatewayMode,
         login_url: loginUrl,
         logout_url: logoutUrl,
@@ -413,7 +481,12 @@ export async function handleGatewayRequest(
   }
 
   if (url.pathname === "/api/user/ui-config") {
-    if (!auth.valid) {
+    let subject = auth.valid && auth.subject ? auth.subject : "";
+    if (!subject) {
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid) subject = cli.email;
+    }
+    if (!subject) {
       return jsonResponse(
         {
           error: magicLinkEnabled
@@ -428,7 +501,7 @@ export async function handleGatewayRequest(
       request,
       kv: env.DIALTONE_AUTH_TOKENS,
       host,
-      subject: auth.subject ?? "verified-user",
+      subject,
       nowSec,
       securityHeaders: SECURITY_HEADERS,
     });

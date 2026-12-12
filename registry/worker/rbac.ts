@@ -86,6 +86,7 @@ export interface RbacEnv extends MagicLinkEnv {
 }
 
 export const SUPERUSER_CHANNEL = "dialtone";
+export const TEST_CHANNEL = "test";
 const RBAC_STATE_KV_KEY = "rbac:state:v1";
 const CLI_DEVICES_KV_KEY = "cli:devices:v1";
 const CLI_TOKEN_PREFIX = "cli:token:";
@@ -211,6 +212,20 @@ function defaultRbacState(env: RbacEnv): RbacState {
         },
         updated_at: nowIso,
       },
+      [TEST_CHANNEL]: {
+        slug: TEST_CHANNEL,
+        label: "Dialtone Test Channel",
+        members: {
+          [owner]: {
+            email: owner,
+            role: "admin",
+            test_access: true,
+            added_by: "system",
+            updated_at: nowIso,
+          },
+        },
+        updated_at: nowIso,
+      },
     },
     repos: {},
   };
@@ -255,7 +270,7 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
         }
       }
     }
-    // Always keep owner guaranteed in superuser channel so owner can never be locked out.
+    // Always keep owner guaranteed in superuser & test channels so owner can never be locked out.
     const owner = getOwnerEmail(env);
     const superCh = channels[SUPERUSER_CHANNEL] || fallback.channels[SUPERUSER_CHANNEL];
     superCh.members = {
@@ -269,6 +284,18 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
       },
     };
     channels[SUPERUSER_CHANNEL] = superCh;
+    const testCh = channels[TEST_CHANNEL] || fallback.channels[TEST_CHANNEL];
+    testCh.members = {
+      ...(testCh.members || {}),
+      [owner]: {
+        email: owner,
+        role: "admin",
+        test_access: true,
+        added_by: testCh.members?.[owner]?.added_by || "system",
+        updated_at: testCh.members?.[owner]?.updated_at || fallback.channels[TEST_CHANNEL].updated_at,
+      },
+    };
+    channels[TEST_CHANNEL] = testCh;
     return { channels, repos };
   } catch {
     return fallback;
