@@ -251,8 +251,8 @@ export async function handleStagingRoute({
     }
   }
 
-  // Owner verified: serve Edge platform & hub routes (/admin, /dialtone/admin, /<channel>/admin, /p*, /tests, /api/admin/*, /api/p*, /api/c/*)
-  // directly via handleHubRoute / handlePlatformRoute instead of proxying them to MESH_ORIGINS_MAP.
+  // Owner verified: serve Edge platform & hub routes (/admin, /dialtone/admin, /<channel>/admin, /p*, /tests, /api/admin/*, /api/p*, /api/c/*, /api/vault/*, /api/grants/*, /api/push/*, /api/cli/auth/*)
+  // directly via handleHubRoute / handlePlatformRoute / handleGrantsRoute instead of proxying them to MESH_ORIGINS_MAP.
   if (
     url.pathname === "/admin" ||
     url.pathname === "/admin/" ||
@@ -267,17 +267,23 @@ export async function handleStagingRoute({
     url.pathname === "/api/p" ||
     url.pathname.startsWith("/api/p/") ||
     url.pathname.startsWith("/api/c/") ||
-    url.pathname.startsWith("/api/admin/")
+    url.pathname.startsWith("/api/admin/") ||
+    url.pathname.startsWith("/api/vault/") ||
+    url.pathname.startsWith("/api/grants/") ||
+    url.pathname.startsWith("/api/push/") ||
+    url.pathname.startsWith("/api/cli/auth/")
   ) {
     return null;
   }
 
-  // Explicit Cloudflare Edge E2E trigger (?target=edge): executes directly inside the Worker
-  // without touching any workstation or cloud VM origin.
+  // Canonical site capability test specs & explicit Cloudflare Edge E2E endpoints (?target=edge):
+  // execute directly inside the Worker so Web and iOS share identical live capability & E2E data.
   if (
-    url.pathname === "/api/tests/run" &&
-    request.method === "POST" &&
-    url.searchParams.get("target") === "edge"
+    (url.pathname === "/api/tests/capabilities" && (request.method === "GET" || request.method === "HEAD")) ||
+    (url.pathname === "/api/tests/run" && request.method === "POST" && url.searchParams.get("target") === "edge") ||
+    ((url.pathname === "/api/tests" || url.pathname === "/api/pipeline") &&
+      (request.method === "GET" || request.method === "HEAD") &&
+      url.searchParams.get("target") === "edge")
   ) {
     const edgeRun = await handleStagingEdgeFallback(request, env, securityHeaders, {
       fetchImpl,

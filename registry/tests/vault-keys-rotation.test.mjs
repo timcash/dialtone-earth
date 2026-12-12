@@ -359,4 +359,17 @@ test("test.dialtone.earth serves structured capabilities test table and optional
       assert.ok(html.includes(sel), `Expected ${page.path} to contain ${sel}`);
     }
   }
+
+  // 3. Canonical JSON API for Web + iOS test workbench symmetry: GET /api/tests/capabilities
+  const capsResp = await handleGatewayRequest(
+    new Request("https://test.dialtone.earth/api/tests/capabilities", { headers: ownerAuth }),
+    env,
+  );
+  assert.equal(capsResp.status, 200);
+  const capsJson = await capsResp.json();
+  assert.equal(capsJson.ok, true);
+  assert.ok(Array.isArray(capsJson.capabilities) && capsJson.capabilities.length >= 10);
+  assert.ok(capsJson.capabilities.some((c) => c.id === "ui.superuser.vault_keys"));
+  assert.ok(capsJson.capabilities.some((c) => c.id === "ui.superuser.signing_keyring"));
+  assert.ok(capsJson.capabilities.some((c) => c.id === "ui.channel.version_pinned_plugins"));
 });

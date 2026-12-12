@@ -708,7 +708,7 @@ export async function handleDiagnosticsRoute(
   return null;
 }
 
-interface CapabilityUiTestSpec {
+export interface CapabilityUiTestSpec {
   id: string;
   category: string;
   title: string;
@@ -718,7 +718,7 @@ interface CapabilityUiTestSpec {
   description: string;
 }
 
-const SITE_CAPABILITY_UI_TESTS: CapabilityUiTestSpec[] = [
+export const SITE_CAPABILITY_UI_TESTS: CapabilityUiTestSpec[] = [
   {
     id: "ui.superuser.channels_db",
     category: "Superuser Admin",
@@ -829,7 +829,7 @@ function renderCloudDashboardHtml(
       <td><span class="cat-pill">${escapeHtml(t.category)}</span></td>
       <td>
         <div><strong>${escapeHtml(t.title)}</strong></div>
-        <div class="muted" style="font-size:11px;"><code>${escapeHtml(t.id)}</code> — ${escapeHtml(t.description)}</div>
+        <div class="muted" style="font-size:11px;"><code>${escapeHtml(t.id)}</code> - ${escapeHtml(t.description)}</div>
       </td>
       <td><code>${escapeHtml(t.page)}</code><div class="muted" style="font-size:11px;">target: <code>${escapeHtml(t.selector)}</code></div></td>
       <td class="cap-result muted" id="cap-res-${idx}">Click Inspect UI or Run Visual Walkthrough</td>
@@ -1091,7 +1091,7 @@ function renderCloudDashboardHtml(
       badge.innerHTML = '<div style="font-weight:700;color:' + (passed ? '#2fd065' : '#ef4136') + '">' +
         (passed ? '[PASS] ' : '[FAIL] ') + spec.title.replace(/</g, '&lt;') + '</div>' +
         '<div style="color:#ccc;margin-top:3px;">Area: <code>' + spec.selector.replace(/</g, '&lt;') + '</code>' +
-        (missing.length ? ' (missing: ' + missing.join(', ') + ')' : ' — verified live DOM controls') + '</div>';
+        (missing.length ? ' (missing: ' + missing.join(', ') + ')' : ' - verified live DOM controls') + '</div>';
       doc.body.appendChild(badge);
       return { ok: passed };
     };
@@ -1265,6 +1265,19 @@ export async function handleStagingEdgeFallback(
 
   if (request.method !== "GET" && request.method !== "HEAD") {
     return null;
+  }
+
+  if (path === "/api/tests/capabilities") {
+    return jsonResp(
+      {
+        ok: true,
+        host: url.hostname.toLowerCase(),
+        count: SITE_CAPABILITY_UI_TESTS.length,
+        capabilities: SITE_CAPABILITY_UI_TESTS,
+      },
+      200,
+      securityHeaders,
+    );
   }
 
   if (path === "/api/tests") {
