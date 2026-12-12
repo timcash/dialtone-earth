@@ -47,6 +47,7 @@ export type OverviewGlobeController = {
   dispose: () => void;
   setCameraTarget: (target: CameraTarget | null) => void;
   syncQueryLayers: (layers: GlobeQueryLayers) => void;
+  resetNorthUp: () => void;
 };
 
 export type OverviewGlobeOptions = {
@@ -64,6 +65,7 @@ export async function mountOverviewGlobe(
     dispose: () => globe.dispose(),
     setCameraTarget: (target) => globe.setCameraTarget(target),
     syncQueryLayers: (layers) => globe.syncQueryLayers(layers),
+    resetNorthUp: () => globe.resetNorthUp(),
   };
 }
 
@@ -115,11 +117,17 @@ class OverviewGlobe {
     "(prefers-reduced-motion: reduce)",
   ).matches;
 
+  private readonly compassButton: HTMLButtonElement;
+  private readonly compassDialEl: SVGElement;
+  private readonly compassLabelEl: HTMLSpanElement;
+  private lastCompassDeg = Number.NaN;
+
   private frameId = 0;
   private userDragging = false;
   private transitioning = false;
   private transitionStart = 0;
   private fromCameraDir = new THREE.Vector3(0, 0, 1);
+  private targetCameraDir = new THREE.Vector3(0, 0, 1);
   private fromDistance = DEFAULT_CAMERA_DISTANCE;
   private targetDistance = DEFAULT_CAMERA_DISTANCE;
   private fromRotation = new THREE.Quaternion();
@@ -145,14 +153,27 @@ class OverviewGlobe {
       "aria-label",
       "Interactive H3 Earth globe",
     );
+    if (getComputedStyle(container).position === "static") {
+      container.style.position = "relative";
+    }
     container.appendChild(this.renderer.domElement);
 
+    const compass = createCompassOverlay(() => this.resetNorthUp());
+    this.compassButton = compass.button;
+    this.compassDialEl = compass.dial;
+    this.compassLabelEl = compass.label;
+    container.appendChild(this.compassButton);
+
+    this.camera.up.set(0, 1, 0);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.055;
     this.controls.enablePan = false;
     this.controls.minDistance = 118;
     this.controls.maxDistance = 420;
+    // Clamp polar angle to ±78° so panning stays strictly North-Up without polar flip
+    this.controls.minPolarAngle = 12 * DEG_TO_RAD;
+    this.controls.maxPolarAngle = (180 - 12) * DEG_TO_RAD;
     this.controls.rotateSpeed = 0.42;
     this.controls.zoomSpeed = 0.68;
     this.controls.addEventListener("start", this.handleControlStart);
@@ -181,12 +202,21 @@ class OverviewGlobe {
 
     this.syncQueryLayers(initialLayers);
 
+    // Keep Earth's polar axis strictly aligned with world +Y (North-Up)
     if (this.autoSpin) {
-      this.globe.rotation.set(0.24, -1.65, 0);
-      this.camera.position.set(0, 0, DEFAULT_CAMERA_DISTANCE * 0.92);
+      this.globe.rotation.set(0, -1.65, 0);
+      const dist = DEFAULT_CAMERA_DISTANCE * 0.92;
+      const latRad = 18 * DEG_TO_RAD;
+      this.camera.position.set(0, Math.sin(latRad) * dist, Math.cos(latRad) * dist);
     } else {
-      this.camera.position.set(0, 0, DEFAULT_CAMERA_DISTANCE);
+      const latRad = 16 * DEG_TO_RAD;
+      this.camera.position.set(
+        0,
+        Math.sin(latRad) * DEFAULT_CAMERA_DISTANCE,
+        Math.cos(latRad) * DEFAULT_CAMERA_DISTANCE,
+      );
     }
+    this.camera.up.set(0, 1, 0);
     this.camera.lookAt(0, 0, 0);
     this.controls.target.set(0, 0, 0);
     this.controls.update();
@@ -274,25 +304,72 @@ class OverviewGlobe {
     }
     this.lastTargetKey = key;
 
-    const desiredRot = targetQuaternionForDirection(direction);
+    // Keep globe strictly upright around +Y (North-Up) and orbit camera to face target
+    const uprightRot = extractUprightYawQuaternion(this.globe.quaternion);
+    const worldDir = direction.clone().applyQuaternion(uprightRot).normalize();
+    const desiredCamDir = clampNorthUpDirection(worldDir, 78);
     const desiredDist =
       typeof target.distance === "number"
         ? THREE.MathUtils.clamp(target.distance, 120, 380)
         : DEFAULT_CAMERA_DISTANCE;
 
     if (this.reducedMotion) {
-      this.globe.quaternion.copy(desiredRot);
-      this.camera.position.set(0, 0, desiredDist);
+      this.globe.quaternion.copy(uprightRot);
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.copy(desiredCamDir).multiplyScalar(desiredDist);
       this.camera.lookAt(0, 0, 0);
+      this.controls.update();
       this.transitioning = false;
       return;
     }
 
     this.fromCameraDir.copy(this.camera.position).normalize();
+    this.targetCameraDir.copy(desiredCamDir);
     this.fromDistance = this.camera.position.length();
     this.targetDistance = desiredDist;
     this.fromRotation.copy(this.globe.quaternion);
-    this.targetRotation.copy(desiredRot);
+    this.targetRotation.copy(uprightRot);
+    this.transitionStart = performance.now();
+    this.transitioning = true;
+  }
+
+  /**
+   * Smoothly returns the globe and camera to strict North-Up orientation
+   * (clears any polar tilt/roll, and gently levels extreme polar pitch).
+   */
+  resetNorthUp(): void {
+    const uprightRot = extractUprightYawQuaternion(this.globe.quaternion);
+    const curDir = this.camera.position.clone().normalize();
+    const curDist = THREE.MathUtils.clamp(this.camera.position.length(), 118, 420);
+    const horiz = new THREE.Vector3(curDir.x, 0, curDir.z);
+    if (horiz.lengthSq() < 1e-4) {
+      horiz.set(0, 0, 1);
+    } else {
+      horiz.normalize();
+    }
+    const northLatRad = 20 * DEG_TO_RAD;
+    const desiredDir = new THREE.Vector3(
+      horiz.x * Math.cos(northLatRad),
+      Math.sin(northLatRad),
+      horiz.z * Math.cos(northLatRad),
+    ).normalize();
+
+    if (this.reducedMotion) {
+      this.globe.quaternion.copy(uprightRot);
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.copy(desiredDir).multiplyScalar(curDist);
+      this.camera.lookAt(0, 0, 0);
+      this.controls.update();
+      this.transitioning = false;
+      return;
+    }
+
+    this.fromCameraDir.copy(curDir);
+    this.targetCameraDir.copy(desiredDir);
+    this.fromDistance = curDist;
+    this.targetDistance = curDist;
+    this.fromRotation.copy(this.globe.quaternion);
+    this.targetRotation.copy(uprightRot);
     this.transitionStart = performance.now();
     this.transitioning = true;
   }
@@ -323,6 +400,7 @@ class OverviewGlobe {
     });
     this.renderer.dispose();
     this.renderer.domElement.remove();
+    this.compassButton.remove();
   }
 
   private clearDynamicLayers(): void {
@@ -530,19 +608,23 @@ class OverviewGlobe {
 
     const cameraRot = new THREE.Quaternion().setFromUnitVectors(
       this.fromCameraDir,
-      new THREE.Vector3(0, 0, 1),
+      this.targetCameraDir,
     );
     const partial = new THREE.Quaternion().slerpQuaternions(
       new THREE.Quaternion(),
       cameraRot,
       eased,
     );
-    const dir = this.fromCameraDir.clone().applyQuaternion(partial).normalize();
+    const dir = clampNorthUpDirection(
+      this.fromCameraDir.clone().applyQuaternion(partial).normalize(),
+      78,
+    );
     const dist = THREE.MathUtils.lerp(
       this.fromDistance,
       this.targetDistance,
       eased,
     );
+    this.camera.up.set(0, 1, 0);
     this.camera.position.copy(dir).multiplyScalar(dist);
     this.camera.lookAt(0, 0, 0);
     this.globe.quaternion.slerpQuaternions(
@@ -583,6 +665,34 @@ class OverviewGlobe {
     this.limbMaterial.uniforms.uResolution.value.set(width, height);
   }
 
+  private updateNorthUpAndCompass(dtSec: number): void {
+    // Slowly self-orient any residual globe polar tilt or camera roll back to North-Up (+Y)
+    if (!this.userDragging && !this.transitioning && dtSec > 0) {
+      const upright = extractUprightYawQuaternion(this.globe.quaternion);
+      if (1 - Math.abs(this.globe.quaternion.dot(upright)) > 1e-6) {
+        const t = 1 - Math.exp(-dtSec * 1.45);
+        this.globe.quaternion.slerp(upright, t);
+      }
+      if (this.camera.up.distanceToSquared(WORLD_UP) > 1e-6) {
+        const t = 1 - Math.exp(-dtSec * 1.6);
+        this.camera.up.lerp(WORLD_UP, t).normalize();
+      }
+    }
+
+    const northWorld = WORLD_UP.clone().applyQuaternion(this.globe.quaternion).normalize();
+    const headingRad = computeNorthScreenHeadingRad(northWorld, this.camera);
+    const headingDeg = (headingRad * 180) / Math.PI;
+    if (Number.isNaN(this.lastCompassDeg) || Math.abs(headingDeg - this.lastCompassDeg) >= 0.35) {
+      this.lastCompassDeg = headingDeg;
+      const aligned = Math.abs(headingDeg) < 1.5;
+      const normDeg = (((Math.round(headingDeg) % 360) + 360) % 360) % 360;
+      this.compassDialEl.style.transform = `rotate(${headingDeg.toFixed(1)}deg)`;
+      this.compassLabelEl.textContent = aligned ? "N-UP" : `N ${normDeg}°`;
+      this.compassButton.dataset.northAligned = aligned ? "true" : "false";
+      this.renderer.domElement.dataset.northHeadingDeg = String(normDeg);
+    }
+  }
+
   private animate = (): void => {
     this.frameId = requestAnimationFrame(this.animate);
     const now = performance.now();
@@ -612,6 +722,7 @@ class OverviewGlobe {
       marker.ring.material.opacity = (1 - progress) * 0.8;
     });
     this.controls.update();
+    this.updateNorthUpAndCompass(dtSec);
     this.renderer.render(this.scene, this.camera);
   };
 }
@@ -685,20 +796,141 @@ function latLngToVector(
   ).multiplyScalar(radius);
 }
 
-function targetQuaternionForDirection(
-  siteDirection: THREE.Vector3,
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Extracts the pure Y-axis (longitude) rotation component of a quaternion,
+ * stripping any X/Z polar tilt so the Earth's North Pole stays aligned with +Y.
+ */
+export function extractUprightYawQuaternion(
+  q: THREE.Quaternion,
 ): THREE.Quaternion {
-  const siteNormal = siteDirection.clone().normalize();
-  let east = new THREE.Vector3(0, 1, 0).cross(siteNormal);
-  if (east.lengthSq() < 0.0001) {
-    east = new THREE.Vector3(1, 0, 0);
+  const euler = new THREE.Euler().setFromQuaternion(q, "YXZ");
+  return new THREE.Quaternion().setFromAxisAngle(WORLD_UP, euler.y);
+}
+
+/**
+ * Clamps a unit camera direction to `[-maxLatDeg, +maxLatDeg]` so orbiting
+ * near the poles stays North-Up without flipping upside down.
+ */
+export function clampNorthUpDirection(
+  dir: THREE.Vector3,
+  maxLatDeg = 78,
+): THREE.Vector3 {
+  const unit = dir.clone();
+  if (unit.lengthSq() < 1e-8) {
+    return new THREE.Vector3(0, 0, 1);
   }
-  east.normalize();
-  const north = siteNormal.clone().cross(east).normalize();
-  const basis = new THREE.Matrix4()
-    .makeBasis(east, north, siteNormal)
-    .invert();
-  return new THREE.Quaternion().setFromRotationMatrix(basis);
+  unit.normalize();
+  const maxY = Math.sin(maxLatDeg * DEG_TO_RAD);
+  const clampedY = THREE.MathUtils.clamp(unit.y, -maxY, maxY);
+  const horizLen = Math.hypot(unit.x, unit.z);
+  const targetHoriz = Math.sqrt(Math.max(0, 1 - clampedY * clampedY));
+  if (horizLen < 1e-5) {
+    return new THREE.Vector3(0, clampedY, targetHoriz).normalize();
+  }
+  const scale = targetHoriz / horizLen;
+  return new THREE.Vector3(unit.x * scale, clampedY, unit.z * scale).normalize();
+}
+
+/**
+ * Computes clockwise screen-space angle (radians in [-pi, pi]) from screen-up
+ * to Geographic North (0 = North-Up).
+ */
+export function computeNorthScreenHeadingRad(
+  northWorld: THREE.Vector3,
+  camera: THREE.Camera,
+): number {
+  camera.updateMatrixWorld();
+  const camRight = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+  const camUp = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+  const nx = northWorld.dot(camRight);
+  const ny = northWorld.dot(camUp);
+  if (Math.hypot(nx, ny) < 1e-4) {
+    return 0;
+  }
+  return Math.atan2(nx, ny);
+}
+
+function createCompassOverlay(onReset: () => void): {
+  button: HTMLButtonElement;
+  dial: SVGElement;
+  label: HTMLSpanElement;
+} {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "globe-compass-btn";
+  button.setAttribute("aria-label", "Compass, North Up. Click to orient North Up.");
+  button.title = "Orient North Up";
+  button.dataset.northAligned = "true";
+  Object.assign(button.style, {
+    position: "absolute",
+    top: "12px",
+    right: "12px",
+    zIndex: "6",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: "3px",
+    padding: "0",
+    background: "transparent",
+    border: "none",
+    cursor: "pointer",
+    userSelect: "none",
+  });
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 48 48");
+  svg.setAttribute("width", "48");
+  svg.setAttribute("height", "48");
+  Object.assign(svg.style, {
+    display: "block",
+    borderRadius: "9999px",
+    background: "color-mix(in srgb, var(--bg, #111111) 82%, transparent)",
+    border: "1.4px solid var(--border, rgba(255,255,255,0.22))",
+    boxShadow: "0 2px 10px rgba(0,0,0,0.28)",
+    backdropFilter: "blur(6px)",
+  });
+
+  const dial = document.createElementNS(svgNS, "g");
+  dial.style.transformOrigin = "24px 24px";
+  dial.style.transition = "transform 80ms linear";
+  dial.innerHTML = [
+    '<line x1="24" y1="3" x2="24" y2="8" stroke="#ff4d4d" stroke-width="2" stroke-linecap="round"/>',
+    '<line x1="45" y1="24" x2="41" y2="24" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/>',
+    '<line x1="24" y1="45" x2="24" y2="41" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/>',
+    '<line x1="3" y1="24" x2="7" y2="24" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/>',
+    '<polygon points="24,10 28.5,24 19.5,24" fill="#ff4d4d"/>',
+    '<polygon points="24,38 28.5,24 19.5,24" fill="currentColor" fill-opacity="0.42"/>',
+    '<circle cx="24" cy="24" r="2.2" fill="currentColor"/>',
+    '<text x="24" y="13.5" text-anchor="middle" font-family="ui-monospace, monospace" font-size="7.5" font-weight="800" fill="#ff4d4d">N</text>',
+  ].join("");
+  svg.appendChild(dial);
+  svg.style.color = "var(--fg, #f0f0f0)";
+
+  const label = document.createElement("span");
+  label.textContent = "N-UP";
+  Object.assign(label.style, {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    fontSize: "9px",
+    fontWeight: "700",
+    letterSpacing: "0.06em",
+    color: "var(--muted, #a8a8a8)",
+    background: "color-mix(in srgb, var(--bg, #111111) 78%, transparent)",
+    padding: "1px 5px",
+    borderRadius: "4px",
+    lineHeight: "1.3",
+  });
+
+  button.appendChild(svg);
+  button.appendChild(label);
+  button.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    onReset();
+  });
+
+  return { button, dial, label };
 }
 
 function createGraticuleGeometry(radius: number): THREE.BufferGeometry {
