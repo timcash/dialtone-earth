@@ -45,5 +45,9 @@
   },
   "triggers": {
     "crons": ["*/10 * * * *"]
-  }
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "MESH_CHANNEL", "class_name": "MeshChannelDO" }]
+  },
+  "migrations": [{ "tag": "v1-mesh-channel", "new_sqlite_classes": ["MeshChannelDO"] }]
 }
