@@ -42,6 +42,11 @@ Actions:
   cloud       Run lightweight pure-Go cloud origin and test runner for GCP VMs
   tunnel      Turn the metal origin + tunnel replica on/off per node, status, verify
   mesh        Durable Object mesh snapshots: per-node ingest keys, publisher on/off/status/preview
+  vm          Manage GCP VMs: list, status, start, restart, stop, safe gcloud exec (replaces timcash/net)
+  bootstrap   Bootstrap dialtone from dialtone.earth onto any GCP VM or SSH host (Linux/macOS/Windows)
+  cf          Safe scoped Cloudflare CLI status and execution (blocks auth mutations)
+  shell       Manage persistent cross-OS bash/PowerShell sessions over Dialtone QUIC (dialtone/shell/1)
+  dialtone    Local Dialtone mesh status, remote QUIC exec, shell, bootstrap, and plugin install
   dev         Start the test dashboard without running tests
   help        Show this help
 
@@ -60,6 +65,11 @@ Flags:
   tunnel status [--node <n>] [--json]       Which nodes serve metal.dialtone.earth (Cloudflare connectors)
   tunnel on|off --node <n> [--dry-run]      Add/remove a node's origin + tunnel replica (off: --all, --purge)
   tunnel verify [--count 10]                Tally which node answers /api/channels/metal/mesh/state
+  vm <list|status|start|restart|stop|exec>  Manage GCE VMs & join dialtone.earth (aliases: gcp, start, restart, stop)
+  bootstrap --gcp <vm>|--ssh <user@host>    Zero-GitHub cross-OS dialtone bootstrap & QUIC shell verification
+  cf <status|exec> [--profile P] [--dry-run] Safe scoped Cloudflare CLI wrapper
+  shell <new|send|capture|ls|interrupt|kill> Persistent remote bash/PowerShell sessions over Dialtone QUIC
+  dialtone <status|bootstrap|install|shell|exec> Local mesh daemon inspection & remote control
   deploy --dry-run [--target prod|test]     Preview the pure-Go Cloudflare API deploy (no changes)
   deploy --live [--target prod|test] [--require-pass]
                            Publish via pure-Go Cloudflare API (no Wrangler fallback; needs CLOUDFLARE_API_TOKEN/ACCOUNT_ID)
@@ -135,6 +145,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runTunnel(args[1:], stdout, stderr)
 	case "mesh":
 		err = runMesh(args[1:], stdout, stderr)
+	case "vm", "gcp":
+		err = runVM(args[1:], stdout, stderr)
+	case "start", "restart", "stop":
+		err = runVM(args, stdout, stderr)
+	case "bootstrap":
+		err = runBootstrap(args[1:], stdout, stderr)
+	case "cf":
+		err = runCF(args[1:], stdout, stderr)
+	case "shell":
+		err = runShellFleet(args[1:], stdout, stderr)
+	case "dialtone":
+		err = runDialtoneFleet(args[1:], stdout, stderr)
 	case "dev":
 		err = runDev(args[1:], stdout, stderr)
 	default:

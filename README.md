@@ -162,6 +162,12 @@ go run . mesh publish on --node vm-us [--target test]      # node's cloud serve 
 go run . mesh publish status [--node vm-us]                # which snapshots the Worker holds, from which node, how fresh
 go run . mesh publish preview                              # collect from the local daemon and show sizes/hashes; sends nothing
 go run . mesh snapshots off|on [--target test]             # kill switch: tunnel-only reads without a deploy
+go run . vm list --project <p> [--json]                    # list GCP Compute Engine VMs with protected-fleet markers (also: gcp, start/restart/stop)
+go run . vm start <vm> --project <p> --zone <z> [--dry-run] # start/reset GCE VM, install dialtone from dialtone.earth, join mesh, verify probe
+go run . bootstrap --gcp <vm> --project <p> --zone <z>     # zero-GitHub cross-OS remote bootstrap (Linux/macOS/Windows) + QUIC shell verify
+go run . cf status [--json]                                # safe scoped Cloudflare CLI/token status and cf exec (blocks auth mutations)
+go run . shell ls [--node <peer>]                          # manage persistent bash/PowerShell sessions over Dialtone QUIC (dialtone/shell/1)
+go run . dialtone status [--json]                          # inspect local Dialtone mesh daemon, run exec/shell/bootstrap, and install plugins
 go run . clean                                          # remove generated artifacts; retain archived run logs
 ```
 
