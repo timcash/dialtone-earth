@@ -28,6 +28,11 @@ import { handleRegistryRoute, type RegistryEnv } from "./registry.ts";
 import { handleStagingRoute } from "./staging.ts";
 import { handleUserUiConfigRoute } from "./user-config.ts";
 import {
+  handleVideoControlRoute,
+  listChannelEnabledPlugins,
+  type VideoControlEnv,
+} from "./video-control.ts";
+import {
   buildRedactedShellAuditLog,
   listNetworkPresence,
   normalizePresenceNode,
@@ -367,6 +372,7 @@ export async function handleGatewayRequest(
           : canAdmin
             ? "admin"
             : member?.role || "viewer";
+        const enabledPlugins = listChannelEnabledPlugins(ch);
         return {
           slug,
           label: ch?.label || slug,
@@ -375,7 +381,8 @@ export async function handleGatewayRequest(
           is_superuser_channel: slug === SUPERUSER_CHANNEL,
           is_test_channel: slug === TEST_CHANNEL,
           member_count: Object.keys(ch?.members || {}).length,
-          plugin_count: Object.keys(ch?.authorized_plugins || {}).length,
+          plugin_count: enabledPlugins.length,
+          authorized_plugins: enabledPlugins,
         };
       });
       const adminChannels = visibleChannels.filter((c) => c.can_admin).map((c) => c.slug);
@@ -478,6 +485,24 @@ export async function handleGatewayRequest(
       },
       200,
     );
+  }
+
+  // Channel-scoped P0/P1/P2 Video Priority, Control Lease, and Robot-Chat Plugin APIs
+  if (url.pathname.startsWith("/api/channels/")) {
+    let actorEmail = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
+    if (!actorEmail) {
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid) actorEmail = cli.email;
+    }
+    const videoCtrlResp = await handleVideoControlRoute({
+      request,
+      url,
+      env: env as VideoControlEnv,
+      actorEmail,
+      securityHeaders: SECURITY_HEADERS,
+      nowMs: nowSec * 1000,
+    });
+    if (videoCtrlResp) return videoCtrlResp;
   }
 
   if (url.pathname === "/api/user/ui-config") {

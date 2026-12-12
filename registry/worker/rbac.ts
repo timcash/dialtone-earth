@@ -202,6 +202,23 @@ function defaultRbacState(env: RbacEnv): RbacState {
       metal: {
         slug: "metal",
         label: "Metal Channel",
+        default_plugins: ["video", "robot-chat"],
+        authorized_plugins: {
+          video: {
+            plugin: "video",
+            version: "latest",
+            default_install: true,
+            authorized_by: "system",
+            updated_at: nowIso,
+          },
+          "robot-chat": {
+            plugin: "robot-chat",
+            version: "latest",
+            default_install: true,
+            authorized_by: "system",
+            updated_at: nowIso,
+          },
+        },
         members: {
           [owner]: {
             email: owner,
@@ -296,6 +313,15 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
       },
     };
     channels[TEST_CHANNEL] = testCh;
+    // Ensure metal has default video & robot-chat authorized if not explicitly populated yet.
+    const metalCh = channels.metal || fallback.channels.metal;
+    if (!metalCh.authorized_plugins || Object.keys(metalCh.authorized_plugins).length === 0) {
+      metalCh.authorized_plugins = { ...(fallback.channels.metal.authorized_plugins || {}) };
+    }
+    if (!metalCh.default_plugins || metalCh.default_plugins.length === 0) {
+      metalCh.default_plugins = [...(fallback.channels.metal.default_plugins || [])];
+    }
+    channels.metal = metalCh;
     return { channels, repos };
   } catch {
     return fallback;

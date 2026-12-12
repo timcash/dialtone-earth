@@ -55,6 +55,36 @@ type SessionChannelInfo = {
   is_test_channel: boolean;
   member_count: number;
   plugin_count: number;
+  authorized_plugins?: string[];
+};
+
+type RobotChatStatePayload = {
+  ok: boolean;
+  channel: string;
+  enabled: boolean;
+  has_control: boolean;
+  estop_active: boolean;
+  control_lease?: { lease_id: string; holder_email: string; expires_at: string } | null;
+  video_ticket?: {
+    tier: string;
+    priority_rank: number;
+    route: string;
+    default_track: string;
+    max_resolution: string;
+    governor?: { host: string; shed_label: string; p0_active: boolean };
+  } | null;
+  messages: Array<{
+    id: string;
+    ts: string;
+    sender_email: string;
+    prompt: string;
+    dry_run: boolean;
+    had_control: boolean;
+    ok: boolean;
+    action: string;
+    summary: string;
+  }>;
+  error?: string;
 };
 
 type SessionInfo = {
@@ -125,6 +155,13 @@ type AppState = {
   maximizedPaneIndex: number | null;
   configOpen: boolean;
   profileOpen: boolean;
+  robotChatOpen: boolean;
+  robotChatChannel: string;
+  robotChatDryRun: boolean;
+  robotChatTrack: string;
+  robotChatBanner: string | null;
+  robotChatError: string | null;
+  robotChatData: RobotChatStatePayload | null;
   cameraOpen: boolean;
   cameraPolicyCode: string;
   cameraDraftCode: string;
@@ -180,6 +217,13 @@ const state: AppState = {
   maximizedPaneIndex: null,
   configOpen: false,
   profileOpen: false,
+  robotChatOpen: false,
+  robotChatChannel: "metal",
+  robotChatDryRun: true,
+  robotChatTrack: "video/mosaic-low",
+  robotChatBanner: null,
+  robotChatError: null,
+  robotChatData: null,
   cameraOpen: false,
   cameraPolicyCode: CAMERA_PRESETS[0].code,
   cameraDraftCode: CAMERA_PRESETS[0].code,
@@ -1106,6 +1150,7 @@ function mountShell(): void {
       <section class="app-window-grid earth-split-grid" id="app-window-grid" data-testid="split-grid"></section>
       <section class="config-page" id="config-page" aria-label="Menu and workspace configuration" data-testid="config-page" hidden></section>
       <section class="config-page profile-page" id="profile-page" aria-label="User profile and identity" data-testid="profile-page" hidden></section>
+      <section class="config-page robot-chat-page" id="robot-chat-page" aria-label="Robot Chat and P0 Video Control" data-testid="robot-chat-page" hidden></section>
       <section class="config-page camera-page" id="camera-page" aria-label="Camera TypeScript studio" data-testid="camera-page" hidden></section>
       <footer class="app-bottom-bar" id="bottom-table-dock" aria-label="Workspace bar"></footer>
     </main>
@@ -1153,7 +1198,7 @@ function renderAll(): void {
 
   const shell = app.querySelector<HTMLElement>(".hud-shell");
   if (shell) {
-    shell.classList.toggle("is-config-open", state.configOpen || state.profileOpen || state.cameraOpen);
+    shell.classList.toggle("is-config-open", state.configOpen || state.profileOpen || state.robotChatOpen || state.cameraOpen);
   }
 
   // Park live WebGL globe before rebuilding window DOM so canvas is NEVER destroyed
@@ -1166,6 +1211,7 @@ function renderAll(): void {
   renderProfileDock();
   renderConfigPage();
   renderProfilePage();
+  renderRobotChatPage();
   renderCameraPage();
   renderBottomBar();
   bindInteractions();
@@ -1616,21 +1662,35 @@ function renderConfigPage(): void {
       </a>`
     : "";
 
-  const quickTableLinksHtml = [
-    { kind: "hosts" as TableQuery, label: "Peers", sub: "Mesh nodes & RTT" },
-    { kind: "agents" as TableQuery, label: "Agents", sub: "Active agents table" },
-    { kind: "log" as TableQuery, label: "Logs", sub: "Live & test logs table" },
-    { kind: "plugins" as TableQuery, label: "Plugins", sub: "Channel plugins" },
-    { kind: "users" as TableQuery, label: "Users", sub: "Channel members" },
-    { kind: "tests" as TableQuery, label: "Tests", sub: "Test runs table" },
-  ]
-    .map(
-      (item) => `<button type="button" class="big-tile-btn" data-quick-table="${item.kind}" data-testid="menu-table-${item.kind}">
+  const activeChObj = userChannels.find((c) => c.slug === activeChannelSlug);
+  const robotChatAvailable = Boolean(
+    activeChObj?.authorized_plugins?.includes("robot-chat") ||
+      (state.session.authenticated && activeChannelSlug === "metal"),
+  );
+  const robotChatTileHtml = robotChatAvailable
+    ? `<button type="button" class="big-tile-btn is-active" data-action="open-robot-chat" data-channel="${escapeHtml(activeChannelSlug)}" data-testid="menu-plugin-robot-chat">
+        <span class="big-tile-title">Robot Chat (#${escapeHtml(activeChannelSlug)})</span>
+        <span class="big-tile-sub">P0 Video Control + Robot Chat Plugin</span>
+      </button>`
+    : "";
+
+  const quickTableLinksHtml =
+    robotChatTileHtml +
+    [
+      { kind: "hosts" as TableQuery, label: "Peers", sub: "Mesh nodes & RTT" },
+      { kind: "agents" as TableQuery, label: "Agents", sub: "Active agents table" },
+      { kind: "log" as TableQuery, label: "Logs", sub: "Live & test logs table" },
+      { kind: "plugins" as TableQuery, label: "Plugins", sub: "Channel plugins" },
+      { kind: "users" as TableQuery, label: "Users", sub: "Channel members" },
+      { kind: "tests" as TableQuery, label: "Tests", sub: "Test runs table" },
+    ]
+      .map(
+        (item) => `<button type="button" class="big-tile-btn" data-quick-table="${item.kind}" data-testid="menu-table-${item.kind}">
         <span class="big-tile-title">${item.label}</span>
         <span class="big-tile-sub">${item.sub}</span>
       </button>`,
-    )
-    .join("");
+      )
+      .join("");
 
   const controlLinksHtml = state.session.is_superuser
     ? `
@@ -1834,6 +1894,182 @@ function renderProfilePage(): void {
         <section class="cfg-section">
           <div class="cfg-section-title">YOUR CHANNELS</div>
           <div class="big-tile-grid">${channelListHtml}${testLinkHtml}</div>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
+async function refreshRobotChat(channel = state.robotChatChannel): Promise<void> {
+  state.robotChatChannel = channel;
+  try {
+    const res = await fetch(`/api/channels/${encodeURIComponent(channel)}/robot-chat/state`, {
+      cache: "no-store",
+    });
+    const payload = (await res.json()) as RobotChatStatePayload;
+    if (!res.ok) {
+      state.robotChatError = payload.error || `HTTP ${res.status}`;
+    } else {
+      state.robotChatData = payload;
+      state.robotChatError = null;
+      if (payload.video_ticket?.default_track && !state.robotChatTrack) {
+        state.robotChatTrack = payload.video_ticket.default_track;
+      }
+    }
+  } catch (err) {
+    state.robotChatError = String(err);
+  }
+  renderAll();
+}
+
+async function postRobotChatAction(path: string, body: Record<string, unknown>): Promise<void> {
+  state.robotChatError = null;
+  state.robotChatBanner = null;
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const payload = (await res.json()) as Record<string, any>;
+    if (!res.ok || payload.ok === false) {
+      state.robotChatError = String(payload.error || payload.message?.summary || `HTTP ${res.status}`);
+    } else {
+      state.robotChatBanner = String(
+        payload.message?.summary ||
+          (payload.lease ? "P0 Control active · Direct Iroh P2P unlocked" : payload.released ? "Released P0 control" : "OK"),
+      );
+    }
+  } catch (err) {
+    state.robotChatError = String(err);
+  }
+  await refreshRobotChat(state.robotChatChannel);
+}
+
+function renderRobotChatPage(): void {
+  const rcEl = app.querySelector<HTMLElement>("#robot-chat-page");
+  if (!rcEl) return;
+  if (!state.robotChatOpen) {
+    rcEl.innerHTML = "";
+    rcEl.hidden = true;
+    return;
+  }
+
+  const ch = state.robotChatChannel || "metal";
+  const d = state.robotChatData;
+  const hasControl = Boolean(d?.has_control);
+  const estopActive = Boolean(d?.estop_active);
+  const ticket = d?.video_ticket;
+  const routeLabel =
+    ticket?.route === "direct_p2p"
+      ? "DIRECT IROH P2P (P0 FASTEST)"
+      : ticket?.route === "cloudflare_moq_relay"
+        ? "CLOUDFLARE MOQ RELAY (WATCHER)"
+        : "ADAPTIVE MOQ (P1)";
+  const trackChoices = [
+    { label: "Mosaic", track: "video/mosaic-low" },
+    { label: "360p", track: "video/cam-0/360p" },
+    { label: "720p", track: "video/cam-0/720p" },
+    { label: "1080p HD", track: "video/cam-0/1080p" },
+  ];
+  const trackBtnsHtml = trackChoices
+    .map((t) => {
+      const active = state.robotChatTrack === t.track;
+      const locked = t.track.endsWith("1080p") && !hasControl;
+      return `<button type="button" class="tbl-chip big-btn ${active ? "is-active" : ""}" data-rc-track="${t.track}" ${locked ? "disabled" : ""}>${t.label}</button>`;
+    })
+    .join("");
+
+  const msgs = d?.messages ?? [];
+  const rowsHtml =
+    msgs
+      .map(
+        (m) => `<tr>
+          <td class="c-dim">${escapeHtml(m.ts.slice(11, 19))}</td>
+          <td class="c-strong"><span class="tbl-dot ${m.ok ? "is-low" : "is-high"}"></span>${escapeHtml(m.prompt)}</td>
+          <td>${escapeHtml(m.had_control ? "P0" : m.dry_run ? "DRY-RUN" : "OBS")}</td>
+          <td class="c-dim">${escapeHtml(m.sender_email)}</td>
+          <td>${escapeHtml(m.summary)}</td>
+        </tr>`,
+      )
+      .join("") ||
+    `<tr><td colspan="5" class="c-dim">No robot-chat messages yet on #${escapeHtml(ch)}.</td></tr>`;
+
+  rcEl.hidden = false;
+  rcEl.innerHTML = `
+    <div class="cfg-frame">
+      <header class="cfg-header">
+        <div class="earth-bar-left">
+          <span class="tbl-brand">ROBOT CHAT · #${escapeHtml(ch.toUpperCase())}</span>
+          <span class="tbl-pill ${hasControl ? "is-live" : ""}">${escapeHtml(hasControl ? "P0 CONTROL" : "WATCHER")}</span>
+          ${estopActive ? '<span class="tbl-pill is-warn">ESTOP ENGAGED</span>' : ""}
+        </div>
+        <div class="earth-bar-right">
+          <button type="button" class="tbl-chip big-btn" data-action="rc-refresh">Refresh</button>
+          <button type="button" class="tbl-chip big-btn is-active" data-action="close-robot-chat" data-testid="robot-chat-done">Done</button>
+        </div>
+      </header>
+
+      <div class="cfg-body">
+        <section class="cfg-section">
+          <div class="cfg-section-title">1. PRIORITY VIDEO ROUTE (IROH-LIVE / MOQ)</div>
+          <div class="profile-identity-card">
+            <div class="profile-identity-email">${escapeHtml(routeLabel)}</div>
+            <div class="profile-identity-meta">Host: ${escapeHtml(ticket?.governor?.host || "build-1")} · Track: ${escapeHtml(state.robotChatTrack)} · Max: ${escapeHtml(ticket?.max_resolution || "360p")} · Shed: ${escapeHtml(ticket?.governor?.shed_label || "healthy")}</div>
+            <div class="cfg-btn-row" style="margin-top:12px;gap:8px;flex-wrap:wrap;">${trackBtnsHtml}</div>
+          </div>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">2. TELEOP CONTROL &amp; SAFETY</div>
+          <div class="big-tile-grid">
+            <button type="button" class="big-tile-btn ${hasControl ? "is-warn" : "is-active"}" data-action="${hasControl ? "rc-release" : "rc-claim"}" data-testid="rc-control-btn">
+              <span class="big-tile-title">${hasControl ? "Release Control (P0)" : "Take Control (P0)"}</span>
+              <span class="big-tile-sub">${hasControl ? "Yield fastest direct P2P frames &amp; motion lock" : "Request fastest frames + live robot-chat authority"}</span>
+            </button>
+            <button type="button" class="big-tile-btn is-warn" data-action="rc-estop" data-testid="rc-estop-btn">
+              <span class="big-tile-title">E-STOP</span>
+              <span class="big-tile-sub">Immediately halt motion on #${escapeHtml(ch)}</span>
+            </button>
+            <button type="button" class="big-tile-btn ${state.robotChatDryRun ? "is-active" : "is-warn"}" data-action="rc-toggle-dryrun" data-testid="rc-dryrun-btn">
+              <span class="big-tile-title">${state.robotChatDryRun ? "Mode: Dry-Run (Safe)" : "Mode: Live (P0 Armed)"}</span>
+              <span class="big-tile-sub">Tap to toggle safe dry-run vs live P0 execution</span>
+            </button>
+          </div>
+          ${state.robotChatBanner ? `<div class="tbl-banner-bar is-live" style="margin-top:10px;">${escapeHtml(state.robotChatBanner)}</div>` : ""}
+          ${state.robotChatError ? `<div class="tbl-banner-bar is-warn" style="margin-top:10px;">${escapeHtml(state.robotChatError)}</div>` : ""}
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">3. SEND CHAT TO ROBOT-CHAT</div>
+          <div class="cfg-btn-row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <button type="button" class="tbl-chip big-btn" data-rc-quick="status">status</button>
+            <button type="button" class="tbl-chip big-btn" data-rc-quick="cameras">cameras</button>
+            <button type="button" class="tbl-chip big-btn" data-rc-quick="tags">tags</button>
+            <button type="button" class="tbl-chip big-btn" data-rc-quick="move j1 +2">move j1 +2</button>
+          </div>
+          <form id="rc-chat-form" style="display:flex;gap:10px;flex-wrap:wrap;">
+            <input id="rc-chat-input" type="text" placeholder="Send prompt to #${escapeHtml(ch)} robot-chat (e.g. move j1 +2)..." style="flex:1;min-width:220px;min-height:52px;padding:0 14px;border-radius:12px;border:1px solid var(--border);background:rgba(14,18,24,.9);color:var(--text);font-family:inherit;font-size:15px;" />
+            <button type="submit" class="tbl-chip big-btn is-active" data-testid="rc-send-btn">Send</button>
+          </form>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">4. ROBOT CHAT LOG TABLE</div>
+          <div class="cfg-table-wrap">
+            <table class="earth-table" data-testid="rc-log-table">
+              <thead>
+                <tr>
+                  <th>TIME</th>
+                  <th>PROMPT</th>
+                  <th>MODE</th>
+                  <th>USER</th>
+                  <th>RESULT</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
         </section>
       </div>
     </div>
@@ -2204,6 +2440,7 @@ function bindInteractions(): void {
       btn.addEventListener("click", () => {
         state.configOpen = false;
         state.cameraOpen = false;
+        state.robotChatOpen = false;
         state.profileOpen = !state.profileOpen;
         renderAll();
       });
@@ -2214,6 +2451,103 @@ function bindInteractions(): void {
     ?.addEventListener("click", () => {
       state.profileOpen = false;
       renderAll();
+    });
+
+  // Channel Robot-Chat plugin panel handlers
+  app
+    .querySelectorAll<HTMLButtonElement>('[data-action="open-robot-chat"]')
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ch = btn.dataset.channel || state.session.channel || "metal";
+        state.configOpen = false;
+        state.profileOpen = false;
+        state.cameraOpen = false;
+        state.robotChatOpen = true;
+        state.robotChatChannel = ch;
+        renderAll();
+        void refreshRobotChat(ch);
+      });
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="close-robot-chat"]')
+    ?.addEventListener("click", () => {
+      state.robotChatOpen = false;
+      renderAll();
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="rc-refresh"]')
+    ?.addEventListener("click", () => {
+      void refreshRobotChat(state.robotChatChannel);
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="rc-claim"]')
+    ?.addEventListener("click", () => {
+      const ch = encodeURIComponent(state.robotChatChannel || "metal");
+      void postRobotChatAction(`/api/channels/${ch}/control/claim`, {
+        device: "dialtone-web",
+        preempt: Boolean(state.session.is_superuser),
+        reason: "web-robot-chat-teleop",
+      });
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="rc-release"]')
+    ?.addEventListener("click", () => {
+      const ch = encodeURIComponent(state.robotChatChannel || "metal");
+      void postRobotChatAction(`/api/channels/${ch}/control/release`, {});
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="rc-estop"]')
+    ?.addEventListener("click", () => {
+      const ch = encodeURIComponent(state.robotChatChannel || "metal");
+      void postRobotChatAction(`/api/channels/${ch}/robot-chat/estop`, {});
+    });
+
+  app
+    .querySelector<HTMLButtonElement>('[data-action="rc-toggle-dryrun"]')
+    ?.addEventListener("click", () => {
+      state.robotChatDryRun = !state.robotChatDryRun;
+      renderAll();
+    });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-rc-track]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tr = btn.dataset.rcTrack;
+      if (!tr) return;
+      state.robotChatTrack = tr;
+      renderAll();
+    });
+  });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-rc-quick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const prompt = btn.dataset.rcQuick || "";
+      if (!prompt) return;
+      const ch = encodeURIComponent(state.robotChatChannel || "metal");
+      void postRobotChatAction(`/api/channels/${ch}/robot-chat/chat`, {
+        prompt,
+        dry_run: state.robotChatDryRun,
+      });
+    });
+  });
+
+  app
+    .querySelector<HTMLFormElement>("#rc-chat-form")
+    ?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = app.querySelector<HTMLInputElement>("#rc-chat-input");
+      const prompt = (input?.value || "").trim();
+      if (!prompt) return;
+      if (input) input.value = "";
+      const ch = encodeURIComponent(state.robotChatChannel || "metal");
+      void postRobotChatAction(`/api/channels/${ch}/robot-chat/chat`, {
+        prompt,
+        dry_run: state.robotChatDryRun,
+      });
     });
 
   // Menu quick table tiles (large finger-friendly buttons)
