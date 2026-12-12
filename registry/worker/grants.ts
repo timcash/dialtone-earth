@@ -83,6 +83,19 @@ export interface SignedAdminLease {
   approver_pubkey: string;
 }
 
+export interface VaultKeyRevision {
+  version: number;
+  r2_key: string;
+  sha256: string;
+  bytes: number;
+  status: "active" | "superseded" | "revoked";
+  note?: string;
+  created_at: string;
+  created_by: string;
+  revoked_at?: string;
+  revoked_by?: string;
+}
+
 export interface VaultBlobMeta {
   service: string;
   key: string;
@@ -90,6 +103,22 @@ export interface VaultBlobMeta {
   bytes: number;
   updated_at: string;
   updated_by: string;
+  active_version?: number;
+  status?: "active" | "revoked";
+  format?: "client-encrypted" | "worker-sealed-aes256gcm";
+  versions?: VaultKeyRevision[];
+}
+
+export interface SigningKeyPublicMeta {
+  kid: string;
+  pubkey: string;
+  status: "active" | "previous" | "revoked";
+  source: "env" | "kv";
+  note?: string;
+  created_at: string;
+  created_by: string;
+  revoked_at?: string;
+  revoked_by?: string;
 }
 
 export interface GrantRecord {
@@ -324,6 +353,212 @@ export async function sealAuthBox1(
   return out;
 }
 
+const SIGNING_KEYRING_KV_KEY = "vault:signing_keys:v1";
+
+interface StoredSigningKeyEntry extends SigningKeyPublicMeta {
+  /** Base64url-encoded 32-byte Ed25519 seed (or AES-256-GCM sealed envelope); wiped when revoked. */
+  seed_b64u?: string;
+  seed_sealed?: boolean;
+}
+
+interface StoredSigningKeyring {
+  active_kid: string;
+  keys: StoredSigningKeyEntry[];
+}
+
+async function deriveVaultWrapKey(env: GrantsEnv, info: string): Promise<CryptoKey | null> {
+  const secret = (env.SESSION_SIGNING_KEY || env.LEASE_SIGNING_KEY || "").trim();
+  if (!secret) return null;
+  const ikm = await crypto.subtle.importKey(
+    "raw",
+    asArrayBufferBytes(new TextEncoder().encode(secret)),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: asArrayBufferBytes(new TextEncoder().encode("dialtone-earth-vault-wrap-v1")),
+      info: asArrayBufferBytes(new TextEncoder().encode(info)),
+    },
+    ikm,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function sealAtRest(env: GrantsEnv, info: string, plaintext: Uint8Array): Promise<Uint8Array> {
+  const key = await deriveVaultWrapKey(env, info);
+  if (!key) return plaintext;
+  const iv = new Uint8Array(new ArrayBuffer(12));
+  crypto.getRandomValues(iv);
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, asArrayBufferBytes(plaintext)),
+  );
+  const magic = new TextEncoder().encode("DTVAULT1");
+  const out = new Uint8Array(magic.length + iv.length + ct.length);
+  out.set(magic, 0);
+  out.set(iv, magic.length);
+  out.set(ct, magic.length + iv.length);
+  return out;
+}
+
+async function unsealAtRest(env: GrantsEnv, info: string, blob: Uint8Array): Promise<Uint8Array> {
+  const magic = "DTVAULT1";
+  if (blob.byteLength < 8 + 12 + 16) return blob;
+  const head = new TextDecoder().decode(blob.slice(0, 8));
+  if (head !== magic) return blob;
+  const key = await deriveVaultWrapKey(env, info);
+  if (!key) throw new Error("Cannot unseal vault blob without SESSION_SIGNING_SECRET");
+  const iv = asArrayBufferBytes(blob.slice(8, 20));
+  const ct = asArrayBufferBytes(blob.slice(20));
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+  return new Uint8Array(pt);
+}
+
+async function generateEd25519Keypair(): Promise<{ seedB64u: string; pubHex: string }> {
+  const seed = new Uint8Array(new ArrayBuffer(32));
+  crypto.getRandomValues(seed);
+  const seedB64u = b64uEncode(seed);
+  const { pubHex } = await importLeaseSigningKey(`${ED25519_SEC_PREFIX}${seedB64u}`);
+  return { seedB64u, pubHex };
+}
+
+async function loadSigningKeyring(env: GrantsEnv): Promise<StoredSigningKeyring> {
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  let ring: StoredSigningKeyring = { active_kid: "", keys: [] };
+  if (kv) {
+    const raw = await kv.get(SIGNING_KEYRING_KV_KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as StoredSigningKeyring;
+        if (parsed && Array.isArray(parsed.keys)) {
+          ring = parsed;
+        }
+      } catch {
+        // ignore corrupt keyring
+      }
+    }
+  }
+  const envRaw = (env.LEASE_SIGNING_KEY ?? "").trim();
+  if (envRaw) {
+    try {
+      const { pubHex } = await importLeaseSigningKey(envRaw);
+      const envPub = `ed25519:${pubHex}`;
+      const hasEnv = ring.keys.some((k) => k.kid === "env-primary");
+      if (!hasEnv) {
+        ring.keys.push({
+          kid: "env-primary",
+          pubkey: envPub,
+          status: ring.active_kid ? "previous" : "active",
+          source: "env",
+          note: "Worker LEASE_SIGNING_KEY secret",
+          created_at: "env",
+          created_by: "worker-env",
+        });
+        if (!ring.active_kid) {
+          ring.active_kid = "env-primary";
+        }
+      }
+    } catch {
+      // ignore invalid env key here
+    }
+  }
+  return ring;
+}
+
+async function saveSigningKeyring(kv: KvNamespaceBinding, ring: StoredSigningKeyring): Promise<void> {
+  await kv.put(SIGNING_KEYRING_KV_KEY, JSON.stringify(ring));
+}
+
+export async function listSigningKeysPublic(env: GrantsEnv): Promise<SigningKeyPublicMeta[]> {
+  const ring = await loadSigningKeyring(env);
+  return ring.keys.map(({ seed_b64u: _s, seed_sealed: _ss, ...pub }) => pub);
+}
+
+export async function listVaultKeyServices(kv: KvNamespaceBinding | undefined): Promise<VaultBlobMeta[]> {
+  if (!kv) return [];
+  const names = new Set<string>();
+  const idxRaw = await kv.get(VAULT_INDEX_KEY);
+  if (idxRaw) {
+    try {
+      for (const n of JSON.parse(idxRaw) as string[]) {
+        if (typeof n === "string" && n.trim()) names.add(n.trim().toLowerCase());
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof kv.list === "function") {
+    try {
+      const listed = await kv.list({ prefix: VAULT_META_PREFIX });
+      for (const k of listed.keys || []) {
+        const s = k.name.slice(VAULT_META_PREFIX.length).trim().toLowerCase();
+        if (s) names.add(s);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const services: VaultBlobMeta[] = [];
+  for (const name of Array.from(names).sort()) {
+    const mRaw = await kv.get(`${VAULT_META_PREFIX}${name}`);
+    if (!mRaw) continue;
+    try {
+      const meta = JSON.parse(mRaw) as VaultBlobMeta;
+      if (!meta.versions || meta.versions.length === 0) {
+        meta.active_version = meta.active_version ?? 1;
+        meta.status = meta.status ?? "active";
+        meta.versions = [
+          {
+            version: meta.active_version,
+            r2_key: meta.key,
+            sha256: meta.sha256,
+            bytes: meta.bytes,
+            status: meta.status === "revoked" ? "revoked" : "active",
+            created_at: meta.updated_at,
+            created_by: meta.updated_by,
+          },
+        ];
+      }
+      services.push(meta);
+    } catch {
+      // ignore corrupt
+    }
+  }
+  return services;
+}
+
+async function resolveActiveSigningKey(
+  env: GrantsEnv,
+): Promise<{ kid: string; privateKey: CryptoKey; pubHex: string } | null> {
+  const ring = await loadSigningKeyring(env);
+  const active = ring.keys.find((k) => k.kid === ring.active_kid && k.status === "active");
+  if (active) {
+    if (active.source === "env") {
+      const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
+      if (!rawKey) return null;
+      const imported = await importLeaseSigningKey(rawKey);
+      return { kid: active.kid, ...imported };
+    }
+    if (active.seed_b64u) {
+      let seedBytes = b64uDecode(active.seed_b64u);
+      if (active.seed_sealed) {
+        seedBytes = asArrayBufferBytes(await unsealAtRest(env, `signing-key:${active.kid}`, seedBytes));
+      }
+      const imported = await importLeaseSigningKey(`${ED25519_SEC_PREFIX}${b64uEncode(seedBytes)}`);
+      return { kid: active.kid, ...imported };
+    }
+  }
+  const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
+  if (!rawKey) return null;
+  const imported = await importLeaseSigningKey(rawKey);
+  return { kid: "env-primary", ...imported };
+}
+
 async function importLeaseSigningKey(raw: string): Promise<{ privateKey: CryptoKey; pubHex: string }> {
   const clean = raw.trim();
   if (!clean.startsWith(ED25519_SEC_PREFIX)) {
@@ -365,9 +600,9 @@ async function signGrantLease(
   approver: string,
   nowSec: number,
 ): Promise<SignedGrantLease | undefined> {
-  const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
-  if (!rawKey) return undefined;
-  const { privateKey, pubHex } = await importLeaseSigningKey(rawKey);
+  const active = await resolveActiveSigningKey(env);
+  if (!active) return undefined;
+  const { privateKey, pubHex } = active;
   const unsigned: Omit<SignedGrantLease, "signature"> = {
     schema: "dialtone.grant.lease.v1",
     grant_id: rec.grant_id,
@@ -408,9 +643,9 @@ async function signAdminLease(
   rec: GrantRecord,
   nowSec: number,
 ): Promise<SignedAdminLease | undefined> {
-  const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
-  if (!rawKey) return undefined;
-  const { privateKey, pubHex } = await importLeaseSigningKey(rawKey);
+  const active = await resolveActiveSigningKey(env);
+  if (!active) return undefined;
+  const { privateKey, pubHex } = active;
   const action =
     rec.admin_action ||
     (rec.grant_type === "admin_shell" ? "shell" : "exec");
@@ -1063,15 +1298,29 @@ export async function handleGrantsRoute(opts: {
     return null;
   }
 
-  // 1. Public Ed25519 verifying key for offline verification on dialtone nodes.
+  // 1. Public Ed25519 verifying key(s) for offline verification on dialtone nodes.
   if (path === "/api/grants/pubkey" && (request.method === "GET" || request.method === "HEAD")) {
-    const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
-    if (!rawKey) {
-      return jsonResp({ error: "LEASE_SIGNING_KEY not configured" }, 404, securityHeaders);
-    }
     try {
-      const { pubHex } = await importLeaseSigningKey(rawKey);
-      return jsonResp({ pubkey: `ed25519:${pubHex}`, schema: "dialtone.grant.lease.v1" }, 200, securityHeaders);
+      const ring = await loadSigningKeyring(env);
+      const active = await resolveActiveSigningKey(env);
+      if (!active) {
+        return jsonResp({ error: "LEASE_SIGNING_KEY not configured" }, 404, securityHeaders);
+      }
+      const validPubkeys = ring.keys
+        .filter((k) => k.status === "active" || k.status === "previous")
+        .map((k) => ({ kid: k.kid, pubkey: k.pubkey, status: k.status }));
+      const revokedKids = ring.keys.filter((k) => k.status === "revoked").map((k) => k.kid);
+      return jsonResp(
+        {
+          pubkey: `ed25519:${active.pubHex}`,
+          kid: active.kid,
+          valid_pubkeys: validPubkeys.length ? validPubkeys : [{ kid: active.kid, pubkey: `ed25519:${active.pubHex}`, status: "active" }],
+          revoked_kids: revokedKids,
+          schema: "dialtone.grant.lease.v1",
+        },
+        200,
+        securityHeaders,
+      );
     } catch (err) {
       return jsonResp(
         { error: err instanceof Error ? err.message : "invalid LEASE_SIGNING_KEY" },
@@ -1086,8 +1335,225 @@ export async function handleGrantsRoute(opts: {
     return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding required" }, 503, securityHeaders);
   }
 
-  // 1b. Owner-only encrypted R2 Vault (/api/vault/services, /api/vault/blobs/<service>).
-  // Blobs are client-side encrypted before upload; Worker never decrypts vault secrets.
+  // 1b. Superuser-only Ed25519 Signing Keyring management (/api/vault/signing-keys/*)
+  if (
+    path === "/api/vault/signing-keys" ||
+    path === "/api/vault/signing-keys/rotate" ||
+    path === "/api/vault/signing-keys/rollback" ||
+    path === "/api/vault/signing-keys/revoke"
+  ) {
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    if (path === "/api/vault/signing-keys" && (request.method === "GET" || request.method === "HEAD")) {
+      const keys = await listSigningKeysPublic(env);
+      return jsonResp({ ok: true, keys }, 200, securityHeaders);
+    }
+    if (path === "/api/vault/signing-keys/rotate" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { note?: string; cancel_old?: boolean };
+      const ring = await loadSigningKeyring(env);
+      const cancelOld = Boolean(body.cancel_old);
+      for (const k of ring.keys) {
+        if (k.status === "active") {
+          if (cancelOld) {
+            k.status = "revoked";
+            k.revoked_at = nowIso;
+            k.revoked_by = superuser;
+            delete k.seed_b64u;
+            delete k.seed_sealed;
+          } else {
+            k.status = "previous";
+          }
+        } else if (cancelOld && k.status === "previous") {
+          k.status = "revoked";
+          k.revoked_at = nowIso;
+          k.revoked_by = superuser;
+          delete k.seed_b64u;
+          delete k.seed_sealed;
+        }
+      }
+      const { seedB64u, pubHex } = await generateEd25519Keypair();
+      const kid = `sk_${randomTokenHex(6)}`;
+      const sealedSeed = await sealAtRest(env, `signing-key:${kid}`, b64uDecode(seedB64u));
+      const wasSealed = sealedSeed.byteLength > 32;
+      const newEntry: StoredSigningKeyEntry = {
+        kid,
+        pubkey: `ed25519:${pubHex}`,
+        status: "active",
+        source: "kv",
+        note: String(body.note || "Rotated via superuser admin").trim().slice(0, 120),
+        created_at: nowIso,
+        created_by: superuser,
+        seed_b64u: b64uEncode(sealedSeed),
+        seed_sealed: wasSealed,
+      };
+      ring.keys.unshift(newEntry);
+      ring.active_kid = kid;
+      await saveSigningKeyring(kv, ring);
+      const { seed_b64u: _s, seed_sealed: _ss, ...pubEntry } = newEntry;
+      return jsonResp(
+        { ok: true, active: pubEntry, keys: await listSigningKeysPublic(env) },
+        200,
+        securityHeaders,
+      );
+    }
+    if (path === "/api/vault/signing-keys/rollback" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { kid?: string };
+      const targetKid = String(body.kid || "").trim();
+      const ring = await loadSigningKeyring(env);
+      const target = ring.keys.find((k) => k.kid === targetKid);
+      if (!target) {
+        return jsonResp({ error: `Signing key '${targetKid}' not found` }, 404, securityHeaders);
+      }
+      if (target.status === "revoked") {
+        return jsonResp({ error: `Cannot roll back to revoked signing key '${targetKid}'` }, 409, securityHeaders);
+      }
+      for (const k of ring.keys) {
+        if (k.status === "active") k.status = "previous";
+      }
+      target.status = "active";
+      ring.active_kid = target.kid;
+      await saveSigningKeyring(kv, ring);
+      return jsonResp(
+        { ok: true, active_kid: target.kid, keys: await listSigningKeysPublic(env) },
+        200,
+        securityHeaders,
+      );
+    }
+    if (path === "/api/vault/signing-keys/revoke" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { kid?: string };
+      const targetKid = String(body.kid || "").trim();
+      const ring = await loadSigningKeyring(env);
+      const target = ring.keys.find((k) => k.kid === targetKid);
+      if (!target) {
+        return jsonResp({ error: `Signing key '${targetKid}' not found` }, 404, securityHeaders);
+      }
+      if (target.status === "active" || ring.active_kid === targetKid) {
+        return jsonResp(
+          { error: "Cannot cancel the active signing key; roll out a new key (or roll back to another key) first" },
+          409,
+          securityHeaders,
+        );
+      }
+      target.status = "revoked";
+      target.revoked_at = nowIso;
+      target.revoked_by = superuser;
+      delete target.seed_b64u;
+      delete target.seed_sealed;
+      await saveSigningKeyring(kv, ring);
+      return jsonResp(
+        { ok: true, revoked_kid: targetKid, keys: await listSigningKeysPublic(env) },
+        200,
+        securityHeaders,
+      );
+    }
+    return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+  }
+
+  // Helper to store a new versioned vault blob (shared by raw PUT /api/vault/blobs/<svc> & UI JSON POST /api/vault/keys).
+  const putVersionedVaultBlob = async (opts: {
+    service: string;
+    bytes: Uint8Array;
+    format: "client-encrypted" | "worker-sealed-aes256gcm";
+    note?: string;
+    cancelPrevious?: boolean;
+    actor: string;
+  }): Promise<VaultBlobMeta> => {
+    const r2 = env.DIALTONE_REGISTRY!;
+    const { service, bytes, format, note, cancelPrevious, actor } = opts;
+    const digest = await crypto.subtle.digest("SHA-256", asArrayBufferBytes(bytes));
+    const sha256 = toHex(new Uint8Array(digest));
+
+    let prevMeta: VaultBlobMeta | null = null;
+    const existingRaw = await kv.get(`${VAULT_META_PREFIX}${service}`);
+    if (existingRaw) {
+      try {
+        prevMeta = JSON.parse(existingRaw) as VaultBlobMeta;
+      } catch {
+        prevMeta = null;
+      }
+    }
+    const versions: VaultKeyRevision[] = Array.isArray(prevMeta?.versions)
+      ? prevMeta.versions.map((v) => ({ ...v }))
+      : prevMeta
+        ? [
+            {
+              version: prevMeta.active_version || 1,
+              r2_key: prevMeta.key,
+              sha256: prevMeta.sha256,
+              bytes: prevMeta.bytes,
+              status: prevMeta.status === "revoked" ? "revoked" : "active",
+              created_at: prevMeta.updated_at,
+              created_by: prevMeta.updated_by,
+            },
+          ]
+        : [];
+
+    const maxVer = versions.reduce((m, v) => Math.max(m, v.version || 0), 0);
+    const nextVer = maxVer + 1;
+    const liveR2Key = `vault/${service}.bin`;
+    const revR2Key = `vault/${service}/v${nextVer}.bin`;
+
+    for (const v of versions) {
+      if (v.status === "active") {
+        if (cancelPrevious) {
+          v.status = "revoked";
+          v.revoked_at = nowIso;
+          v.revoked_by = actor;
+          if (r2.delete && v.r2_key !== liveR2Key) {
+            await r2.delete(v.r2_key).catch(() => {});
+          }
+        } else {
+          v.status = "superseded";
+        }
+      }
+    }
+
+    await r2.put(revR2Key, asArrayBufferBytes(bytes), {
+      httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
+      customMetadata: { sha256, service, version: String(nextVer) },
+    });
+    await r2.put(liveR2Key, asArrayBufferBytes(bytes), {
+      httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
+      customMetadata: { sha256, service, version: String(nextVer) },
+    });
+
+    versions.unshift({
+      version: nextVer,
+      r2_key: revR2Key,
+      sha256,
+      bytes: bytes.byteLength,
+      status: "active",
+      ...(note ? { note: note.slice(0, 120) } : {}),
+      created_at: nowIso,
+      created_by: actor,
+    });
+
+    const meta: VaultBlobMeta = {
+      service,
+      key: liveR2Key,
+      sha256,
+      bytes: bytes.byteLength,
+      updated_at: nowIso,
+      updated_by: actor,
+      active_version: nextVer,
+      status: "active",
+      format,
+      versions: versions.slice(0, 20),
+    };
+    await kv.put(`${VAULT_META_PREFIX}${service}`, JSON.stringify(meta));
+    const idxRaw = await kv.get(VAULT_INDEX_KEY);
+    const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+    if (!names.includes(service)) {
+      names.push(service);
+      names.sort();
+      await kv.put(VAULT_INDEX_KEY, JSON.stringify(names));
+    }
+    return meta;
+  };
+
+  // 1c. Owner-only encrypted R2 Vault (/api/vault/services, /api/vault/keys, /api/vault/rollback, /api/vault/revoke, /api/vault/blobs/<service>).
   if (path === "/api/vault" || path === "/api/vault/services") {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
@@ -1096,20 +1562,184 @@ export async function handleGrantsRoute(opts: {
     if (!superuser) {
       return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
     }
-    const idxRaw = await kv.get(VAULT_INDEX_KEY);
-    const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
-    const services: VaultBlobMeta[] = [];
-    for (const name of names) {
-      const mRaw = await kv.get(`${VAULT_META_PREFIX}${name}`);
-      if (mRaw) {
-        try {
-          services.push(JSON.parse(mRaw) as VaultBlobMeta);
-        } catch {
-          // skip corrupt metadata
+    const services = await listVaultKeyServices(kv);
+    return jsonResp({ services }, 200, securityHeaders);
+  }
+
+  if (path === "/api/vault/keys" && request.method === "POST") {
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    if (!env.DIALTONE_REGISTRY) {
+      return jsonResp({ error: "DIALTONE_REGISTRY R2 binding required" }, 503, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      service?: string;
+      secret_text?: string;
+      secret_b64?: string;
+      note?: string;
+      cancel_previous?: boolean;
+    };
+    const service = String(body.service || "").trim().toLowerCase();
+    if (!VAULT_SERVICE_RE.test(service)) {
+      return jsonResp({ error: "Valid service key slug required (e.g. cloudflare, apns, gcp)" }, 400, securityHeaders);
+    }
+    let rawBytes: Uint8Array;
+    let format: "client-encrypted" | "worker-sealed-aes256gcm" = "worker-sealed-aes256gcm";
+    if (typeof body.secret_b64 === "string" && body.secret_b64.trim()) {
+      const bin = atob(body.secret_b64.trim());
+      rawBytes = new Uint8Array(new ArrayBuffer(bin.length));
+      for (let i = 0; i < bin.length; i++) rawBytes[i] = bin.charCodeAt(i);
+      format = "client-encrypted";
+    } else if (typeof body.secret_text === "string" && body.secret_text.length > 0) {
+      rawBytes = await sealAtRest(env, `vault-secret:${service}`, new TextEncoder().encode(body.secret_text));
+      format = "worker-sealed-aes256gcm";
+    } else {
+      return jsonResp({ error: "secret_text or secret_b64 is required" }, 400, securityHeaders);
+    }
+    if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_VAULT_BLOB_BYTES) {
+      return jsonResp({ error: `Secret payload must be 1..${MAX_VAULT_BLOB_BYTES} bytes` }, 400, securityHeaders);
+    }
+    const meta = await putVersionedVaultBlob({
+      service,
+      bytes: rawBytes,
+      format,
+      note: body.note ? String(body.note).trim() : undefined,
+      cancelPrevious: Boolean(body.cancel_previous),
+      actor: superuser,
+    });
+    return jsonResp({ ok: true, ...meta }, 200, securityHeaders);
+  }
+
+  if (path === "/api/vault/rollback" && request.method === "POST") {
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    const r2 = env.DIALTONE_REGISTRY;
+    if (!r2) {
+      return jsonResp({ error: "DIALTONE_REGISTRY R2 binding required" }, 503, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as { service?: string; version?: number };
+    const service = String(body.service || "").trim().toLowerCase();
+    const targetVer = Number(body.version);
+    if (!VAULT_SERVICE_RE.test(service) || !Number.isInteger(targetVer) || targetVer < 1) {
+      return jsonResp({ error: "Valid service and version number are required" }, 400, securityHeaders);
+    }
+    const mRaw = await kv.get(`${VAULT_META_PREFIX}${service}`);
+    if (!mRaw) {
+      return jsonResp({ error: `Vault key '${service}' not found` }, 404, securityHeaders);
+    }
+    const meta = JSON.parse(mRaw) as VaultBlobMeta;
+    const versions = meta.versions || [];
+    const target = versions.find((v) => v.version === targetVer);
+    if (!target) {
+      return jsonResp({ error: `Version v${targetVer} not found for '${service}'` }, 404, securityHeaders);
+    }
+    if (target.status === "revoked") {
+      return jsonResp({ error: `Version v${targetVer} was cancelled/revoked and cannot be restored` }, 409, securityHeaders);
+    }
+    const obj = await r2.get(target.r2_key);
+    if (!obj) {
+      return jsonResp({ error: `Stored blob for v${targetVer} missing in R2` }, 404, securityHeaders);
+    }
+    const bytes = new Uint8Array(await obj.arrayBuffer());
+    const liveR2Key = `vault/${service}.bin`;
+    await r2.put(liveR2Key, asArrayBufferBytes(bytes), {
+      httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
+      customMetadata: { sha256: target.sha256, service, version: String(targetVer) },
+    });
+    for (const v of versions) {
+      if (v.status === "active") v.status = "superseded";
+    }
+    target.status = "active";
+    meta.active_version = targetVer;
+    meta.status = "active";
+    meta.sha256 = target.sha256;
+    meta.bytes = target.bytes;
+    meta.updated_at = nowIso;
+    meta.updated_by = superuser;
+    await kv.put(`${VAULT_META_PREFIX}${service}`, JSON.stringify(meta));
+    return jsonResp({ ok: true, rolled_back_to: targetVer, ...meta }, 200, securityHeaders);
+  }
+
+  if (path === "/api/vault/revoke" && request.method === "POST") {
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    const r2 = env.DIALTONE_REGISTRY;
+    if (!r2) {
+      return jsonResp({ error: "DIALTONE_REGISTRY R2 binding required" }, 503, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      service?: string;
+      version?: number;
+      revoke_all_previous?: boolean;
+    };
+    const service = String(body.service || "").trim().toLowerCase();
+    if (!VAULT_SERVICE_RE.test(service)) {
+      return jsonResp({ error: "Valid service is required" }, 400, securityHeaders);
+    }
+    const mRaw = await kv.get(`${VAULT_META_PREFIX}${service}`);
+    if (!mRaw) {
+      return jsonResp({ error: `Vault key '${service}' not found` }, 404, securityHeaders);
+    }
+    const meta = JSON.parse(mRaw) as VaultBlobMeta;
+    const versions = meta.versions || [];
+    const revokedVersions: number[] = [];
+    const liveR2Key = `vault/${service}.bin`;
+
+    if (body.revoke_all_previous) {
+      for (const v of versions) {
+        if (v.status === "superseded") {
+          v.status = "revoked";
+          v.revoked_at = nowIso;
+          v.revoked_by = superuser;
+          revokedVersions.push(v.version);
+          if (r2.delete && v.r2_key !== liveR2Key) {
+            await r2.delete(v.r2_key).catch(() => {});
+          }
         }
       }
+    } else if (typeof body.version === "number" && Number.isInteger(body.version)) {
+      const target = versions.find((v) => v.version === body.version);
+      if (!target) {
+        return jsonResp({ error: `Version v${body.version} not found` }, 404, securityHeaders);
+      }
+      target.status = "revoked";
+      target.revoked_at = nowIso;
+      target.revoked_by = superuser;
+      revokedVersions.push(target.version);
+      if (r2.delete && target.r2_key !== liveR2Key) {
+        await r2.delete(target.r2_key).catch(() => {});
+      }
+      if (meta.active_version === target.version) {
+        meta.status = "revoked";
+        if (r2.delete) await r2.delete(liveR2Key).catch(() => {});
+      }
+    } else {
+      // Revoke the active live key completely (disables all pulls until rotated).
+      for (const v of versions) {
+        if (v.status !== "revoked") {
+          v.status = "revoked";
+          v.revoked_at = nowIso;
+          v.revoked_by = superuser;
+          revokedVersions.push(v.version);
+          if (r2.delete && v.r2_key !== liveR2Key) {
+            await r2.delete(v.r2_key).catch(() => {});
+          }
+        }
+      }
+      meta.status = "revoked";
+      if (r2.delete) await r2.delete(liveR2Key).catch(() => {});
     }
-    return jsonResp({ services }, 200, securityHeaders);
+
+    meta.updated_at = nowIso;
+    meta.updated_by = superuser;
+    await kv.put(`${VAULT_META_PREFIX}${service}`, JSON.stringify(meta));
+    return jsonResp({ ok: true, revoked_versions: revokedVersions, ...meta }, 200, securityHeaders);
   }
 
   const vaultBlobMatch = /^\/api\/vault\/blobs\/([^/]+)$/.exec(path);
@@ -1136,28 +1766,14 @@ export async function handleGrantsRoute(opts: {
           securityHeaders,
         );
       }
-      const digest = await crypto.subtle.digest("SHA-256", asArrayBufferBytes(buf));
-      const sha256 = toHex(new Uint8Array(digest));
-      await r2.put(r2Key, asArrayBufferBytes(buf), {
-        httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
-        customMetadata: { sha256, service },
-      });
-      const meta: VaultBlobMeta = {
+      const meta = await putVersionedVaultBlob({
         service,
-        key: r2Key,
-        sha256,
-        bytes: buf.byteLength,
-        updated_at: nowIso,
-        updated_by: superuser,
-      };
-      await kv.put(`${VAULT_META_PREFIX}${service}`, JSON.stringify(meta));
-      const idxRaw = await kv.get(VAULT_INDEX_KEY);
-      const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
-      if (!names.includes(service)) {
-        names.push(service);
-        names.sort();
-        await kv.put(VAULT_INDEX_KEY, JSON.stringify(names));
-      }
+        bytes: buf,
+        format: "client-encrypted",
+        note: (request.headers.get("X-Dialtone-Key-Note") || "").trim() || undefined,
+        cancelPrevious: request.headers.get("X-Dialtone-Cancel-Previous") === "1",
+        actor: superuser,
+      });
       return jsonResp({ ok: true, ...meta }, 200, securityHeaders);
     }
     if (request.method === "GET" || request.method === "HEAD") {
@@ -1173,6 +1789,17 @@ export async function handleGrantsRoute(opts: {
       return new Response(request.method === "HEAD" ? null : bytes, { status: 200, headers });
     }
     if (request.method === "DELETE") {
+      const existingRaw = await kv.get(`${VAULT_META_PREFIX}${service}`);
+      if (existingRaw && r2.delete) {
+        try {
+          const prev = JSON.parse(existingRaw) as VaultBlobMeta;
+          for (const v of prev.versions || []) {
+            if (v.r2_key) await r2.delete(v.r2_key).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      }
       if (r2.delete) {
         await r2.delete(r2Key);
       }

@@ -89,7 +89,7 @@ const SAFE_LOOP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$/;
 const SAFE_TEST_ID_RE = /^[a-f0-9]{32}$/;
 
 const DIAG_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 function diagHeaders(
   securityHeaders: Record<string, string>,
@@ -708,6 +708,109 @@ export async function handleDiagnosticsRoute(
   return null;
 }
 
+interface CapabilityUiTestSpec {
+  id: string;
+  category: string;
+  title: string;
+  page: string;
+  selector: string;
+  requiredSelectors: string[];
+  description: string;
+}
+
+const SITE_CAPABILITY_UI_TESTS: CapabilityUiTestSpec[] = [
+  {
+    id: "ui.superuser.channels_db",
+    category: "Superuser Admin",
+    title: "Channels Database & Per-Channel Admin Assignment",
+    page: "/dialtone/admin",
+    selector: "#channels-table",
+    requiredSelectors: ["#channels-table", "#create-channel-form", ".assign-ch-admin-form"],
+    description: "Database table of all channels, per-channel admin assignment, and channel creation form.",
+  },
+  {
+    id: "ui.superuser.plugins_db",
+    category: "Superuser Admin",
+    title: "Plugins Database & Global Plugin Page Creator",
+    page: "/dialtone/admin",
+    selector: "#plugins-table",
+    requiredSelectors: ["#plugins-table", "#create-plugin-form"],
+    description: "Database table of global /p/<plugin> pages with create/update/delete controls.",
+  },
+  {
+    id: "ui.superuser.vault_keys",
+    category: "Secret Keys & Vault",
+    title: "Secret Keys Add, Rotate, Rollback & Cancel",
+    page: "/dialtone/admin",
+    selector: "#vault-keys-section",
+    requiredSelectors: ["#vault-keys-table", "#vault-key-form"],
+    description: "Superuser encrypted R2 vault key table with add/rotate, rollback, cancel old, and delete controls.",
+  },
+  {
+    id: "ui.superuser.signing_keyring",
+    category: "Secret Keys & Vault",
+    title: "Ed25519 Signing Keyring Roll Out, Roll Back & Cancel",
+    page: "/dialtone/admin",
+    selector: "#signing-keys-section",
+    requiredSelectors: ["#signing-keys-table", "#sk-rotate-keep-btn", "#sk-rotate-cancel-btn"],
+    description: "Roll out new Ed25519 lease signing keys, roll back to previous keys, or cancel old keys.",
+  },
+  {
+    id: "ui.superuser.ios_approvals",
+    category: "iOS Push & Approvals",
+    title: "iOS Approver App 1-Tap Pairing & Push Controls",
+    page: "/dialtone/admin",
+    selector: "#ios-approver-section",
+    requiredSelectors: ["#ios-approver-section", "#pair-ios-btn", "#test-ios-push-btn"],
+    description: "1-tap dialtone://pair deep-link generator, test push trigger, and registered iPhone list.",
+  },
+  {
+    id: "ui.superuser.hosted_code_rbac",
+    category: "Zero-GitHub Code",
+    title: "Hosted Repositories & Email Collaborator Invites",
+    page: "/dialtone/admin",
+    selector: "#repo-invite-form",
+    requiredSelectors: ["#repo-invite-form"],
+    description: "Zero-GitHub code/plugin repository inventory and scoped email invite form.",
+  },
+  {
+    id: "ui.channel.version_pinned_plugins",
+    category: "Channel Admin",
+    title: "Channel-Scoped Version-Pinned Plugin Authorization",
+    page: "/metal/admin",
+    selector: "#channel-plugins-table",
+    requiredSelectors: ["#channel-plugins-table", "#authorize-plugin-form"],
+    description: "Per-channel admin table authorizing specific plugin versions independently of global pages.",
+  },
+  {
+    id: "ui.channel.vm_quick_join",
+    category: "Channel Admin",
+    title: "1-Line VM Quick-Join Bootstrap Links",
+    page: "/metal/admin",
+    selector: "#mint-join-form",
+    requiredSelectors: ["#mint-join-form"],
+    description: "Mint 1-line curl/PowerShell bootstrap commands installing channel-pinned plugins.",
+  },
+  {
+    id: "ui.public.plugin_catalog",
+    category: "Public Hub",
+    title: "Unified /p Plugin & Release Catalog",
+    page: "/p",
+    selector: ".grid",
+    requiredSelectors: ["main", ".grid"],
+    description: "Public zero-GitHub plugin index with install commands, OS binaries, and HEAD SHAs.",
+  },
+  {
+    id: "ui.public.tests_matrix",
+    category: "Public Hub",
+    title: "Live /tests Plugin Verification Matrix",
+    page: "/tests",
+    selector: "table",
+    requiredSelectors: ["table"],
+    description: "Published Mode B plugin test runs and pass/fail matrix across channels.",
+  },
+];
+
 function renderCloudDashboardHtml(
   report: DiagLoopReport | null,
   modeLabel: string,
@@ -718,7 +821,21 @@ function renderCloudDashboardHtml(
   const runnerNode = report?.runner_node || "cloudflare-worker";
   const statusText = report
     ? `${report.status.toUpperCase()} (${summary.passed} pass / ${summary.failed} fail / ${summary.skipped} skip / ${summary.total} total) via ${runnerNode}`
-    : "No cloud test run recorded yet. Click Run End-to-End Tests to execute directly on Cloudflare + Google VMs.";
+    : "Ready. Run Visual UI Walkthrough or Cloud End-to-End Tests below.";
+
+  const capabilityRowsHtml = SITE_CAPABILITY_UI_TESTS.map((t, idx) => {
+    return `<tr class="cap-row" data-cap-id="${escapeHtml(t.id)}" data-page="${escapeHtml(t.page)}" data-selector="${escapeHtml(t.selector)}">
+      <td><span class="badge st-pending cap-badge" id="cap-badge-${idx}">READY</span></td>
+      <td><span class="cat-pill">${escapeHtml(t.category)}</span></td>
+      <td>
+        <div><strong>${escapeHtml(t.title)}</strong></div>
+        <div class="muted" style="font-size:11px;"><code>${escapeHtml(t.id)}</code> — ${escapeHtml(t.description)}</div>
+      </td>
+      <td><code>${escapeHtml(t.page)}</code><div class="muted" style="font-size:11px;">target: <code>${escapeHtml(t.selector)}</code></div></td>
+      <td class="cap-result muted" id="cap-res-${idx}">Click Inspect UI or Run Visual Walkthrough</td>
+      <td><button type="button" class="secondary inspect-ui-btn" data-idx="${idx}" style="padding:4px 9px;font-size:11px;">Inspect UI</button></td>
+    </tr>`;
+  }).join("");
 
   const rowsHtml = checks
     .map((c) => {
@@ -747,35 +864,41 @@ function renderCloudDashboardHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Cloud Test Dashboard | test.dialtone.earth</title>
+  <title>Test Workbench | test.dialtone.earth</title>
   <style>
-    :root { --bg:#0c0c0c; --panel:#131313; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; }
+    :root { --bg:#0c0c0c; --panel:#131313; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; --hi:#ffbe2e; }
     * { box-sizing:border-box; }
     body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
     header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); background:#080808; }
     nav { display:flex; flex-wrap:wrap; gap:14px; }
-    main { max-width:1440px; margin:0 auto; padding:18px 20px 40px; display:flex; flex-direction:column; gap:14px; }
+    main { max-width:1680px; margin:0 auto; padding:16px 20px 40px; display:flex; flex-direction:column; gap:14px; }
     .card { background:var(--panel); border:1px solid var(--line); padding:14px 16px; }
     .bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
     .actions { display:flex; flex-wrap:wrap; gap:8px; }
-    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:7px 14px; font:inherit; cursor:pointer; }
+    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:7px 13px; font:inherit; cursor:pointer; }
     button:hover:not(:disabled) { background:#fff; color:#000; }
     button:disabled { opacity:0.5; cursor:default; }
     button.secondary { border-color:#555; color:#ddd; }
+    button.active-toggle { background:var(--hi); color:#000; border-color:var(--hi); font-weight:700; }
     .link { color:#fff; text-decoration:underline; }
     .muted { color:var(--muted); }
-    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); }
+    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); white-space:nowrap; }
+    .cat-pill { display:inline-block; padding:2px 7px; font-size:10px; border:1px solid #3a3a3a; background:#191919; color:#d4d4d4; white-space:nowrap; }
     .st-pass { color:var(--ok); border-color:var(--ok); }
     .st-fail { color:var(--err); border-color:var(--err); }
     .st-skip { color:var(--warn); border-color:var(--warn); }
     .st-pending, .st-running { color:var(--pending); border-color:var(--pending); }
+    .workbench { display:grid; grid-template-columns:1fr; gap:14px; align-items:start; }
+    .workbench.panel-open { grid-template-columns:minmax(540px, 1.05fr) minmax(440px, 0.95fr); }
+    @media (max-width: 1120px) { .workbench.panel-open { grid-template-columns:1fr; } }
     .tbl-wrap { overflow-x:auto; }
     table { width:100%; border-collapse:collapse; font-size:12px; }
     th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
-    th { color:var(--muted); background:#0f0f0f; }
-    tr.test-row { cursor:pointer; }
-    tr.test-row:hover { background:rgba(255,255,255,0.05); }
-    .prog-cell { position:relative; min-width:300px; }
+    th { color:var(--muted); background:#0f0f0f; font-size:11px; letter-spacing:0.04em; }
+    tr.test-row, tr.cap-row { cursor:pointer; }
+    tr.test-row:hover, tr.cap-row:hover { background:rgba(255,255,255,0.05); }
+    tr.cap-row.is-active { background:rgba(255,190,46,0.12); outline:1px solid rgba(255,190,46,0.55); }
+    .prog-cell { position:relative; min-width:260px; }
     .prog-track { position:absolute; inset:2px 4px; background:rgba(255,255,255,0.03); overflow:hidden; pointer-events:none; }
     .prog-fill { height:100%; background:rgba(255,255,255,0.10); transition:width 0.25s linear; }
     .st-row-fail .prog-fill, .is-overtime .prog-fill { background:rgba(239,65,54,0.32); }
@@ -785,13 +908,22 @@ function renderCloudDashboardHtml(
     #log-drawer { display:none; }
     #log-drawer.open { display:block; }
     pre { background:#090909; border:1px solid var(--line); padding:12px; overflow:auto; white-space:pre-wrap; max-height:360px; }
+    #ui-preview-panel { display:none; position:sticky; top:12px; }
+    .workbench.panel-open #ui-preview-panel { display:flex; flex-direction:column; gap:10px; }
+    .preview-stage { background:#060606; border:1px solid var(--line); padding:8px; display:flex; justify-content:center; }
+    #ui-preview-frame { width:100%; height:74vh; min-height:520px; border:1px solid #2b2b2b; background:#0c0c0c; transition:width 0.2s ease; }
+    #ui-preview-frame.mobile-view { width:390px; }
+    #spotlight-status { padding:8px 10px; background:#0d0d0d; border:1px solid var(--line); font-size:12px; }
   </style>
 </head>
 <body>
   <header>
-    <div><strong>TEST.DIALTONE.EARTH // CLOUD E2E</strong> <span class="muted">(${escapeHtml(modeLabel)}${ownerEmail ? " | " + escapeHtml(ownerEmail) : ""})</span></div>
+    <div><strong>TEST.DIALTONE.EARTH // CLOUD E2E &amp; UI WORKBENCH</strong> <span class="muted">(${escapeHtml(modeLabel)}${ownerEmail ? " | " + escapeHtml(ownerEmail) : ""})</span></div>
     <nav>
       <a class="link" href="/">Dashboard</a>
+      <a class="link" href="/dialtone/admin">Superuser Admin</a>
+      <a class="link" href="/metal/admin">Metal Admin</a>
+      <a class="link" href="/p">Plugins</a>
       <a class="link" href="/diagnostics">Diagnostics DAG</a>
       <a class="link" href="/logs">Logs</a>
       <a class="link" href="/code">Code</a>
@@ -803,13 +935,16 @@ function renderCloudDashboardHtml(
     <section class="card bar">
       <div>
         <div id="status-line"><strong>STATUS:</strong> ${escapeHtml(statusText)}</div>
-        <div class="muted">100% cloud-based execution (Cloudflare Edge + any >= 1 online Google VM; zero workstation dependency)</div>
+        <div class="muted">Table-based capability verification with an optional Live UI Preview panel that highlights each tested UI area in real time.</div>
       </div>
       <div class="actions">
-        <button id="run-e2e-btn" type="button">Run End-to-End Tests</button>
+        <button id="run-ui-walkthrough-btn" type="button">Run Visual UI Walkthrough</button>
+        <button id="toggle-ui-panel-btn" class="secondary" type="button">Show Live UI Panel</button>
+        <button id="run-e2e-btn" class="secondary" type="button">Run End-to-End Tests</button>
         <button id="run-edge-btn" class="secondary" type="button">Run Edge Checks</button>
       </div>
     </section>
+
     <section id="log-drawer" class="card">
       <div class="bar">
         <strong id="log-title">LOG</strong>
@@ -817,24 +952,211 @@ function renderCloudDashboardHtml(
       </div>
       <pre id="log-body">Select any check row to inspect its structured log.</pre>
     </section>
-    <section class="card tbl-wrap">
-      <table>
-        <thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>RESULT</th><th>LOG</th></tr></thead>
-        <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="5" class="muted">No checks recorded yet. Click Run End-to-End Tests above.</td></tr>'}</tbody>
-      </table>
-    </section>
+
+    <div id="workbench" class="workbench">
+      <div style="display:flex;flex-direction:column;gap:14px;min-width:0;">
+        <section class="card">
+          <div class="bar" style="margin-bottom:10px;">
+            <div>
+              <strong>SITE CAPABILITIES UI TEST TABLE</strong>
+              <span class="muted" id="cap-summary">(${SITE_CAPABILITY_UI_TESTS.length} capabilities)</span>
+            </div>
+            <span class="muted" style="font-size:11px;">Click any row or "Inspect UI" to open the UI panel and highlight that exact feature.</span>
+          </div>
+          <div class="tbl-wrap">
+          <table id="capability-tests-table">
+            <thead><tr><th>STATUS</th><th>CATEGORY</th><th>CAPABILITY TEST</th><th>PAGE &amp; TARGET</th><th>VALIDATION</th><th>UI</th></tr></thead>
+            <tbody id="cap-tbody">${capabilityRowsHtml}</tbody>
+          </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="bar" style="margin-bottom:10px;">
+            <strong>CLOUDFLARE EDGE &amp; MESH E2E CHECKS</strong>
+            <span class="muted" style="font-size:11px;">Click any row to open its structured R2 log.</span>
+          </div>
+          <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>RESULT</th><th>LOG</th></tr></thead>
+            <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="5" class="muted">No edge checks recorded yet. Click Run Edge Checks above.</td></tr>'}</tbody>
+          </table>
+          </div>
+        </section>
+      </div>
+
+      <aside id="ui-preview-panel" class="card" aria-label="Live UI Preview Panel">
+        <div class="bar">
+          <div><strong>LIVE UI PREVIEW &amp; HIGHLIGHTER</strong> <code id="preview-url-label" class="muted">/dialtone/admin</code></div>
+          <div class="actions">
+            <button id="vp-desktop-btn" type="button" class="secondary" style="padding:4px 9px;font-size:11px;">Desktop</button>
+            <button id="vp-mobile-btn" type="button" class="secondary" style="padding:4px 9px;font-size:11px;">Mobile</button>
+            <a id="preview-open-link" class="link" href="/dialtone/admin" target="_blank" rel="noopener" style="align-self:center;font-size:11px;">Open Tab</a>
+            <button id="close-ui-panel-btn" type="button" class="secondary" style="padding:4px 9px;font-size:11px;">Hide</button>
+          </div>
+        </div>
+        <div id="spotlight-status" class="muted">Select a test row or click "Run Visual UI Walkthrough" to highlight each tested area live.</div>
+        <div class="preview-stage">
+          <iframe id="ui-preview-frame" title="Live dialtone.earth UI Preview"></iframe>
+        </div>
+      </aside>
+    </div>
   </main>
   <script>
   (() => {
+    const CAP_TESTS = ${JSON.stringify(SITE_CAPABILITY_UI_TESTS)};
+    const workbench = document.getElementById('workbench');
+    const togglePanelBtn = document.getElementById('toggle-ui-panel-btn');
+    const closePanelBtn = document.getElementById('close-ui-panel-btn');
+    const walkthroughBtn = document.getElementById('run-ui-walkthrough-btn');
+    const frame = document.getElementById('ui-preview-frame');
+    const urlLabel = document.getElementById('preview-url-label');
+    const openLink = document.getElementById('preview-open-link');
+    const spotlightStatus = document.getElementById('spotlight-status');
+    const capSummary = document.getElementById('cap-summary');
+    const vpDesktop = document.getElementById('vp-desktop-btn');
+    const vpMobile = document.getElementById('vp-mobile-btn');
+
     const runBtn = document.getElementById('run-e2e-btn');
     const edgeBtn = document.getElementById('run-edge-btn');
     const statusLine = document.getElementById('status-line');
-    const tbody = document.getElementById('tests-tbody');
     const drawer = document.getElementById('log-drawer');
     const logTitle = document.getElementById('log-title');
     const logBody = document.getElementById('log-body');
     const closeLog = document.getElementById('close-log-btn');
     if (closeLog) closeLog.addEventListener('click', () => drawer.classList.remove('open'));
+
+    let currentFramePath = '';
+    const setPanelOpen = (open) => {
+      workbench.classList.toggle('panel-open', open);
+      togglePanelBtn.textContent = open ? 'Hide Live UI Panel' : 'Show Live UI Panel';
+      togglePanelBtn.classList.toggle('active-toggle', open);
+      if (open && !currentFramePath) {
+        loadFramePath('/dialtone/admin');
+      }
+    };
+    togglePanelBtn.addEventListener('click', () => setPanelOpen(!workbench.classList.contains('panel-open')));
+    closePanelBtn.addEventListener('click', () => setPanelOpen(false));
+    vpDesktop.addEventListener('click', () => frame.classList.remove('mobile-view'));
+    vpMobile.addEventListener('click', () => frame.classList.add('mobile-view'));
+
+    const loadFramePath = (targetPath) => new Promise((resolve) => {
+      urlLabel.textContent = targetPath;
+      openLink.href = targetPath;
+      if (currentFramePath === targetPath && frame.contentDocument && frame.contentDocument.readyState === 'complete') {
+        resolve(true);
+        return;
+      }
+      const onLoad = () => {
+        frame.removeEventListener('load', onLoad);
+        currentFramePath = targetPath;
+        resolve(true);
+      };
+      frame.addEventListener('load', onLoad);
+      frame.src = targetPath;
+    });
+
+    const clearHighlightInDoc = (doc) => {
+      if (!doc) return;
+      doc.querySelectorAll('.dt-test-spotlight-el').forEach((el) => {
+        el.classList.remove('dt-test-spotlight-el');
+      });
+      const badge = doc.getElementById('dt-test-spotlight-badge');
+      if (badge) badge.remove();
+    };
+
+    const highlightTargetInFrame = (spec, passed, missing) => {
+      const doc = frame.contentDocument;
+      if (!doc || !doc.head || !doc.body) {
+        return { ok: false, reason: 'Iframe document unavailable' };
+      }
+      if (!doc.getElementById('dt-test-spotlight-style')) {
+        const st = doc.createElement('style');
+        st.id = 'dt-test-spotlight-style';
+        st.textContent =
+          '@keyframes dtPulse { 0%{box-shadow:0 0 0 3px #ffbe2e,0 0 22px rgba(255,190,46,.55)} 50%{box-shadow:0 0 0 5px #2fd065,0 0 30px rgba(47,208,101,.65)} 100%{box-shadow:0 0 0 3px #ffbe2e,0 0 22px rgba(255,190,46,.55)} }' +
+          '.dt-test-spotlight-el { position:relative !important; outline:3px solid #ffbe2e !important; outline-offset:4px !important; animation:dtPulse 1.6s infinite !important; border-radius:4px; }' +
+          '#dt-test-spotlight-badge { position:fixed; top:10px; right:10px; z-index:99999; background:#111; color:#fff; border:2px solid #ffbe2e; padding:8px 12px; font:12px/1.35 ui-monospace,monospace; max-width:360px; box-shadow:0 8px 24px rgba(0,0,0,.75); }';
+        doc.head.appendChild(st);
+      }
+      clearHighlightInDoc(doc);
+      const target = doc.querySelector(spec.selector);
+      if (target) {
+        target.classList.add('dt-test-spotlight-el');
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      const badge = doc.createElement('div');
+      badge.id = 'dt-test-spotlight-badge';
+      badge.style.borderColor = passed ? '#2fd065' : '#ef4136';
+      badge.innerHTML = '<div style="font-weight:700;color:' + (passed ? '#2fd065' : '#ef4136') + '">' +
+        (passed ? '[PASS] ' : '[FAIL] ') + spec.title.replace(/</g, '&lt;') + '</div>' +
+        '<div style="color:#ccc;margin-top:3px;">Area: <code>' + spec.selector.replace(/</g, '&lt;') + '</code>' +
+        (missing.length ? ' (missing: ' + missing.join(', ') + ')' : ' — verified live DOM controls') + '</div>';
+      doc.body.appendChild(badge);
+      return { ok: passed };
+    };
+
+    const runSingleCapabilityCheck = async (idx, openPanel = true) => {
+      const spec = CAP_TESTS[idx];
+      if (!spec) return false;
+      if (openPanel) setPanelOpen(true);
+      document.querySelectorAll('tr.cap-row').forEach((r) => r.classList.remove('is-active'));
+      const row = document.querySelector('tr.cap-row[data-cap-id="' + CSS.escape(spec.id) + '"]');
+      if (row) row.classList.add('is-active');
+      const badgeEl = document.getElementById('cap-badge-' + idx);
+      const resEl = document.getElementById('cap-res-' + idx);
+      if (badgeEl) { badgeEl.className = 'badge st-running cap-badge'; badgeEl.textContent = 'RUN'; }
+      spotlightStatus.textContent = 'Validating ' + spec.title + ' on ' + spec.page + ' (' + spec.selector + ')...';
+
+      await loadFramePath(spec.page);
+      await new Promise((r) => setTimeout(r, 120));
+      const doc = frame.contentDocument;
+      const missing = [];
+      for (const sel of spec.requiredSelectors) {
+        if (!doc || !doc.querySelector(sel)) missing.push(sel);
+      }
+      const passed = missing.length === 0;
+      highlightTargetInFrame(spec, passed, missing);
+      if (badgeEl) {
+        badgeEl.className = 'badge ' + (passed ? 'st-pass' : 'st-fail') + ' cap-badge';
+        badgeEl.textContent = passed ? 'PASS' : 'FAIL';
+      }
+      if (resEl) {
+        resEl.textContent = passed
+          ? 'Verified ' + spec.requiredSelectors.join(', ') + ' (highlighted)'
+          : 'Missing: ' + missing.join(', ');
+        resEl.style.color = passed ? '#2fd065' : '#ef4136';
+      }
+      spotlightStatus.innerHTML = '<strong style="color:' + (passed ? '#2fd065' : '#ef4136') + '">' +
+        (passed ? 'HIGHLIGHTED &amp; VERIFIED' : 'ASSERTION FAILED') + ':</strong> ' +
+        spec.title.replace(/</g, '&lt;') + ' &mdash; <code>' + spec.page + ' ' + spec.selector + '</code>';
+      return passed;
+    };
+
+    document.querySelectorAll('.inspect-ui-btn').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        runSingleCapabilityCheck(Number(btn.dataset.idx), true);
+      });
+    });
+    document.querySelectorAll('tr.cap-row').forEach((row, idx) => {
+      row.addEventListener('click', () => runSingleCapabilityCheck(idx, true));
+    });
+
+    walkthroughBtn.addEventListener('click', async () => {
+      walkthroughBtn.disabled = true;
+      setPanelOpen(true);
+      let pass = 0;
+      let fail = 0;
+      for (let i = 0; i < CAP_TESTS.length; i += 1) {
+        const ok = await runSingleCapabilityCheck(i, true);
+        if (ok) pass += 1; else fail += 1;
+        capSummary.textContent = '(' + pass + ' pass / ' + fail + ' fail of ' + CAP_TESTS.length + ')';
+        await new Promise((r) => setTimeout(r, 900));
+      }
+      statusLine.innerHTML = '<strong>STATUS:</strong> Visual UI Walkthrough complete (' + pass + '/' + CAP_TESTS.length + ' passed)';
+      walkthroughBtn.disabled = false;
+    });
 
     const openLog = async (testId, checkId) => {
       if (!testId) return;
@@ -884,7 +1206,7 @@ function renderCloudDashboardHtml(
       startProgressTick();
       try {
         const resp = await fetch(url, { method: 'POST' });
-        const data = await resp.json().catch(() => ({}));
+        await resp.json().catch(() => ({}));
         if (resp.status === 202) {
           setTimeout(() => location.reload(), 3000);
           return;

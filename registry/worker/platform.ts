@@ -7,7 +7,11 @@ import { getOwnerEmail } from "./live.ts";
 import {
   CLI_PENDING_INDEX_PREFIX,
   listActiveGrantsForChannels,
+  listSigningKeysPublic,
+  listVaultKeyServices,
   type ActiveGrantSummary,
+  type SigningKeyPublicMeta,
+  type VaultBlobMeta,
 } from "./grants.ts";
 import {
   isApnsConfigured,
@@ -107,9 +111,18 @@ function escapeHtml(value: string): string {
 function platformHeaders(
   securityHeaders: Record<string, string>,
   contentType: string,
+  allowSameOriginFrame = false,
 ): Headers {
   const headers = new Headers(securityHeaders);
-  headers.set("Content-Security-Policy", PLATFORM_CSP);
+  headers.set(
+    "Content-Security-Policy",
+    allowSameOriginFrame
+      ? PLATFORM_CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+      : PLATFORM_CSP,
+  );
+  if (allowSameOriginFrame) {
+    headers.set("X-Frame-Options", "SAMEORIGIN");
+  }
   headers.set("Content-Type", contentType);
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Robots-Tag", "noindex, nofollow");
@@ -131,10 +144,11 @@ function htmlResp(
   html: string,
   status: number,
   securityHeaders: Record<string, string>,
+  allowSameOriginFrame = false,
 ): Response {
   return new Response(html, {
     status,
-    headers: platformHeaders(securityHeaders, "text/html; charset=utf-8"),
+    headers: platformHeaders(securityHeaders, "text/html; charset=utf-8", allowSameOriginFrame),
   });
 }
 
@@ -421,6 +435,8 @@ function renderAdminHtml(opts: {
   devices: Array<{ device_id: string; email: string; device_name: string; channel: string; created_at: string }>;
   pushDevices: Array<{ device_id: string; device_name: string; environment: string; prefer_app_only: boolean; updated_at: string }>;
   apnsConfigured: boolean;
+  vaultKeys: VaultBlobMeta[];
+  signingKeys: SigningKeyPublicMeta[];
   grants: ActiveGrantSummary[];
   hostedRepos: StoredRepoRecord[];
   hostedPlugins: string[];
@@ -726,6 +742,104 @@ function renderAdminHtml(opts: {
       </section>`
     : "";
 
+  const vaultKeyRows = opts.vaultKeys
+    .map((vk) => {
+      const revs = vk.versions || [];
+      const activeVer = vk.active_version || 1;
+      const isRevoked = vk.status === "revoked";
+      const rollbackCandidates = revs.filter((r) => r.status === "superseded");
+      const revSummary = revs
+        .map((r) => {
+          const tag = r.status === "active" ? "ACTIVE" : r.status === "revoked" ? "CANCELLED" : "prev";
+          return `v${r.version}:${tag}`;
+        })
+        .join(", ");
+      const rollbackCtrl = rollbackCandidates.length
+        ? `<select class="vault-rb-ver" data-service="${escapeHtml(vk.service)}" style="padding:5px 6px;min-width:68px;">${rollbackCandidates
+            .map((r) => `<option value="${r.version}">v${r.version}</option>`)
+            .join("")}</select><button type="button" class="vault-rb-btn secondary" data-service="${escapeHtml(vk.service)}" style="padding:5px 8px;">Rollback</button>`
+        : "";
+      const cancelPrevBtn = rollbackCandidates.length
+        ? `<button type="button" class="vault-cancel-old secondary" data-service="${escapeHtml(vk.service)}" style="padding:5px 8px;">Cancel Old</button>`
+        : "";
+      return `<tr>
+        <td data-label="SERVICE"><code>${escapeHtml(vk.service)}</code></td>
+        <td data-label="ACTIVE REV"><strong>v${activeVer}</strong></td>
+        <td data-label="STATUS">${isRevoked ? '<span class="err">CANCELLED</span>' : '<span class="ok">ACTIVE</span>'}</td>
+        <td data-label="SHA-256"><code>${escapeHtml((vk.sha256 || "").slice(0, 12) || "-")}</code></td>
+        <td data-label="SIZE">${vk.bytes} B</td>
+        <td data-label="REVISIONS" class="muted"><code>${escapeHtml(revSummary || "v1:ACTIVE")}</code></td>
+        <td data-label="UPDATED" class="muted">${escapeHtml((vk.updated_at || "").slice(0, 19).replace("T", " "))}</td>
+        <td class="action-cell" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          ${rollbackCtrl}
+          ${cancelPrevBtn}
+          ${isRevoked ? "" : `<button type="button" class="vault-revoke-all secondary" data-service="${escapeHtml(vk.service)}" style="padding:5px 8px;">Cancel Key</button>`}
+          <button type="button" class="vault-del-btn secondary" data-service="${escapeHtml(vk.service)}" style="padding:5px 8px;">Delete</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+
+  const signingKeyRows = opts.signingKeys
+    .map((sk) => {
+      const badge =
+        sk.status === "active"
+          ? '<span class="ok">ACTIVE</span>'
+          : sk.status === "revoked"
+            ? '<span class="err">CANCELLED</span>'
+            : '<span class="muted">PREVIOUS</span>';
+      const actions =
+        sk.status === "previous"
+          ? `<button type="button" class="sk-rb-btn secondary" data-kid="${escapeHtml(sk.kid)}" style="padding:5px 8px;">Rollback</button> <button type="button" class="sk-revoke-btn secondary" data-kid="${escapeHtml(sk.kid)}" style="padding:5px 8px;">Cancel Key</button>`
+          : sk.status === "active"
+            ? '<span class="muted">signing leases</span>'
+            : '<span class="muted">revoked</span>';
+      return `<tr>
+        <td data-label="KEY ID"><code>${escapeHtml(sk.kid)}</code></td>
+        <td data-label="PUBLIC KEY"><code>${escapeHtml(sk.pubkey.slice(0, 28))}...</code></td>
+        <td data-label="STATUS">${badge}</td>
+        <td data-label="NOTE" class="muted">${escapeHtml(sk.note || sk.source)}</td>
+        <td data-label="CREATED" class="muted">${escapeHtml((sk.created_at || "").slice(0, 19).replace("T", " "))}</td>
+        <td class="action-cell">${actions}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const secretKeysSection = opts.isSuperuserPage
+    ? `<section class="card" id="vault-keys-section">
+        <h2>SECRET KEYS &amp; ENCRYPTED VAULT (SUPERUSER: ${escapeHtml(opts.actorEmail)})</h2>
+        <p class="muted">Add, remove, rotate (roll out new version), roll back to a prior version, or cancel old secret keys. Secrets are sealed with AES-256-GCM at rest in R2 and never returned in page HTML.</p>
+        <div class="table-wrap">
+        <table class="mobile-cards" id="vault-keys-table">
+          <thead><tr><th>SERVICE</th><th>ACTIVE REV</th><th>STATUS</th><th>SHA-256</th><th>SIZE</th><th>REVISIONS</th><th>UPDATED</th><th>ACTIONS</th></tr></thead>
+          <tbody>${vaultKeyRows || '<tr class="empty-row"><td colspan="8" class="muted empty-cell">No secret keys stored yet. Add or rotate a secret key below.</td></tr>'}</tbody>
+        </table>
+        </div>
+        <form id="vault-key-form" class="inline-form">
+          <input name="service" placeholder="key name (e.g. cloudflare, apns, gcp)" autocapitalize="none" autocorrect="off" required />
+          <input name="secret_text" type="password" autocomplete="new-password" placeholder="secret value (sealed at rest in R2)" required style="min-width:220px;" />
+          <input name="note" placeholder="revision note (optional)" />
+          <label class="check-row"><input type="checkbox" name="cancel_previous" /> <span>Cancel previous revision immediately</span></label>
+          <button type="submit">Add / Roll Out New Key</button>
+        </form>
+      </section>
+      <section class="card" id="signing-keys-section">
+        <h2>SIGNING KEYRING — ROLL OUT / ROLL BACK / CANCEL OLD KEYS</h2>
+        <p class="muted">Ed25519 keyring used to sign temporary access &amp; admin leases (<code>/api/grants/pubkey</code>). Roll out a new key safely, roll back if needed, or cancel old keys to lock them out.</p>
+        <div class="inline-form" style="margin-bottom:10px;">
+          <input id="sk-note-input" placeholder="rotation reason (optional)" />
+          <button id="sk-rotate-keep-btn" type="button">Roll Out New Key (Keep Previous)</button>
+          <button id="sk-rotate-cancel-btn" type="button" class="secondary">Roll Out &amp; Cancel Old Keys</button>
+        </div>
+        <div class="table-wrap">
+        <table class="mobile-cards" id="signing-keys-table">
+          <thead><tr><th>KEY ID</th><th>PUBLIC KEY</th><th>STATUS</th><th>NOTE</th><th>CREATED</th><th>ACTIONS</th></tr></thead>
+          <tbody>${signingKeyRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No signing keys initialized yet. Click "Roll Out New Key" above to create one.</td></tr>'}</tbody>
+        </table>
+        </div>
+      </section>`
+    : "";
+
   const originsList = (opts.channel.origins || []).join("\n");
 
   return `<!doctype html>
@@ -747,7 +861,8 @@ function renderAdminHtml(opts: {
   <div id="msg" role="status" aria-live="polite"></div>
   ${channelsSection}
   ${pluginsDatabaseSection}
-  <section class="card">
+  ${secretKeysSection}
+  <section class="card" id="members-section">
     <h2>${escapeHtml(slug.toUpperCase())} MEMBERS &amp; ROLES</h2>
     <div class="table-wrap">
     <table class="mobile-cards">
@@ -777,7 +892,7 @@ function renderAdminHtml(opts: {
       <div class="inline-form"><button type="submit">Save Channel Origins</button></div>
     </form>
   </section>
-  <section class="card">
+  <section class="card" id="temporary-grants-section">
     <h2>TEMPORARY GRANTS &amp; NODE LOCKOUT (${opts.isSuperuserPage ? "GLOBAL" : "CHANNEL SCOPED"})</h2>
     <p class="muted">Active time-limited cloud/channel grants approved via iOS app or 1-tap email. Clicking Revoke locks out the node immediately.</p>
     <div class="table-wrap">
@@ -787,7 +902,7 @@ function renderAdminHtml(opts: {
     </table>
     </div>
   </section>
-  <section class="card">
+  <section class="card" id="ios-approver-section">
     <h2>IOS APPROVER APP &amp; PUSH NOTIFICATIONS</h2>
     <p class="muted">Approve grants and CLI logins straight from the Dialtone iOS app without email. APNs remote push: <strong>${opts.apnsConfigured ? '<span class="ok">CONFIGURED</span>' : '<span class="muted">IN-APP / LOCAL POLLING (add APNS_KEY_P8 + APNS_KEY_ID for remote lock-screen push)</span>'}</strong></p>
     <div class="inline-form" style="margin-bottom:10px;">
@@ -835,6 +950,47 @@ function renderAdminHtml(opts: {
     if (reload) location.reload();
     return d;
   };
+  document.getElementById('vault-key-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    postJson('/api/vault/keys', 'POST', {
+      service: fd.get('service'),
+      secret_text: fd.get('secret_text'),
+      note: fd.get('note') || undefined,
+      cancel_previous: fd.get('cancel_previous') === 'on',
+    });
+  });
+  document.querySelectorAll('.vault-rb-btn').forEach((b) => {
+    b.addEventListener('click', () => {
+      const svc = b.dataset.service;
+      const sel = document.querySelector('.vault-rb-ver[data-service="' + CSS.escape(svc) + '"]');
+      if (!sel) return;
+      postJson('/api/vault/rollback', 'POST', { service: svc, version: Number(sel.value) });
+    });
+  });
+  document.querySelectorAll('.vault-cancel-old').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/vault/revoke', 'POST', { service: b.dataset.service, revoke_all_previous: true }));
+  });
+  document.querySelectorAll('.vault-revoke-all').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/vault/revoke', 'POST', { service: b.dataset.service }));
+  });
+  document.querySelectorAll('.vault-del-btn').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/vault/blobs/' + encodeURIComponent(b.dataset.service), 'DELETE'));
+  });
+  document.getElementById('sk-rotate-keep-btn')?.addEventListener('click', () => {
+    const note = document.getElementById('sk-note-input')?.value || undefined;
+    postJson('/api/vault/signing-keys/rotate', 'POST', { note, cancel_old: false });
+  });
+  document.getElementById('sk-rotate-cancel-btn')?.addEventListener('click', () => {
+    const note = document.getElementById('sk-note-input')?.value || undefined;
+    postJson('/api/vault/signing-keys/rotate', 'POST', { note, cancel_old: true });
+  });
+  document.querySelectorAll('.sk-rb-btn').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/vault/signing-keys/rollback', 'POST', { kid: b.dataset.kid }));
+  });
+  document.querySelectorAll('.sk-revoke-btn').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/vault/signing-keys/revoke', 'POST', { kid: b.dataset.kid }));
+  });
   document.getElementById('pair-ios-btn')?.addEventListener('click', async () => {
     const res = await postJson('/api/admin/ios/pair-link', 'POST', { device_name: 'iphone-approver', channel: slug }, false);
     if (res && res.pair_url) {
@@ -2026,13 +2182,15 @@ export async function handlePlatformRoute({
       : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
     const allChannels = Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug));
     const grantChannels = isSuperPage ? allChannels.map((c) => c.slug) : [slug];
-    const [activeGrants, hostedRepos, hostedPlugins, joinTokens, catalog, pushDevices] = await Promise.all([
+    const [activeGrants, hostedRepos, hostedPlugins, joinTokens, catalog, pushDevices, vaultKeys, signingKeys] = await Promise.all([
       listActiveGrantsForChannels(kv, grantChannels, nowSec),
       isSuperPage ? listHostedCodeRepos(kv) : Promise.resolve([]),
       isSuperPage ? listHostedPluginNames(kv) : Promise.resolve([]),
       listActiveJoinTokensForChannel(kv, slug, nowSec),
       buildUnifiedCatalog(kv, url.origin),
       listPushDevicesForEmail(kv, ident.email),
+      isSuperPage ? listVaultKeyServices(kv) : Promise.resolve([]),
+      isSuperPage ? listSigningKeysPublic(env) : Promise.resolve([]),
     ]);
     const authPluginsMap = new Map<string, ChannelPluginAuth>();
     for (const p of ch.default_plugins || []) {
@@ -2073,6 +2231,8 @@ export async function handlePlatformRoute({
         devices: visibleDevices,
         pushDevices,
         apnsConfigured: isApnsConfigured(env),
+        vaultKeys,
+        signingKeys,
         grants: activeGrants,
         hostedRepos,
         hostedPlugins,
@@ -2083,6 +2243,7 @@ export async function handlePlatformRoute({
       }),
       200,
       securityHeaders,
+      host === "test.dialtone.earth",
     );
   }
 

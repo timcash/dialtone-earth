@@ -149,15 +149,20 @@ function cleanText(value: unknown, maxLen: number): string {
 function hubHeaders(
   securityHeaders: Record<string, string>,
   contentType: string,
+  allowSameOriginFrame = false,
 ): Headers {
   const h = new Headers(securityHeaders);
   h.set("Content-Type", contentType);
   h.set("Cache-Control", "no-store");
   if (contentType.startsWith("text/html")) {
+    const fa = allowSameOriginFrame ? "frame-ancestors 'self'" : "frame-ancestors 'none'";
     h.set(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+      `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; ${fa}`,
     );
+    if (allowSameOriginFrame) {
+      h.set("X-Frame-Options", "SAMEORIGIN");
+    }
   }
   return h;
 }
@@ -177,10 +182,11 @@ function htmlResp(
   html: string,
   status: number,
   securityHeaders: Record<string, string>,
+  allowSameOriginFrame = false,
 ): Response {
   return new Response(html, {
     status,
-    headers: hubHeaders(securityHeaders, "text/html; charset=utf-8"),
+    headers: hubHeaders(securityHeaders, "text/html; charset=utf-8", allowSameOriginFrame),
   });
 }
 
@@ -789,7 +795,7 @@ export async function handleHubRoute(opts: {
   const kv = env.DIALTONE_AUTH_TOKENS;
   const nowIso = new Date(nowSec * 1000).toISOString();
 
-  if (!isPublicLiveHost(host)) {
+  if (!isPublicLiveHost(host) && host !== "test.dialtone.earth") {
     return null;
   }
 
@@ -800,7 +806,7 @@ export async function handleHubRoute(opts: {
   const cTestsMatch = /^\/c\/([a-z0-9][a-z0-9-]{0,31})\/tests\/?$/.exec(path);
   if (cTestsMatch && (request.method === "GET" || request.method === "HEAD")) {
     const runs = await listLatestPluginTests(kv);
-    return htmlResp(renderTestsMatrixHtml(url.origin, runs, cTestsMatch[1]), 200, securityHeaders);
+    return htmlResp(renderTestsMatrixHtml(url.origin, runs, cTestsMatch[1]), 200, securityHeaders, host === "test.dialtone.earth");
   }
   const cAdminMatch = /^\/c\/([a-z0-9][a-z0-9-]{0,31})\/admin\/?$/.exec(path);
   if (cAdminMatch && (request.method === "GET" || request.method === "HEAD")) {
@@ -837,7 +843,7 @@ export async function handleHubRoute(opts: {
   }
   if ((path === "/p" || path === "/p/") && (request.method === "GET" || request.method === "HEAD")) {
     const items = await buildUnifiedCatalog(kv, url.origin);
-    return htmlResp(renderCatalogHtml(url.origin, items), 200, securityHeaders);
+    return htmlResp(renderCatalogHtml(url.origin, items), 200, securityHeaders, host === "test.dialtone.earth");
   }
   const uiPluginMatch = /^\/p\/([a-z0-9][a-z0-9-]{0,63})\/?$/.exec(path);
   if (uiPluginMatch && (request.method === "GET" || request.method === "HEAD")) {
@@ -849,9 +855,10 @@ export async function handleHubRoute(opts: {
         `<!doctype html><html><body style="background:#090909;color:#fff;font-family:monospace;padding:32px"><h2>404 Plugin Not Found</h2><p>Plugin <code>${escapeHtml(uiPluginMatch[1])}</code> is not published yet. <a style="color:#fff" href="/p">View all plugins</a></p></body></html>`,
         404,
         securityHeaders,
+        host === "test.dialtone.earth",
       );
     }
-    return htmlResp(renderPluginDetailHtml(url.origin, found), 200, securityHeaders);
+    return htmlResp(renderPluginDetailHtml(url.origin, found), 200, securityHeaders, host === "test.dialtone.earth");
   }
 
   // --- 2b. Superuser Plugin Page Registry CRUD (/api/admin/dialtone/plugins) ---
@@ -1363,7 +1370,7 @@ export async function handleHubRoute(opts: {
   if ((path === "/tests" || path === "/tests/") && (request.method === "GET" || request.method === "HEAD")) {
     const channelFilter = (url.searchParams.get("channel") || "").trim().toLowerCase();
     const runs = await listLatestPluginTests(kv);
-    return htmlResp(renderTestsMatrixHtml(url.origin, runs, channelFilter), 200, securityHeaders);
+    return htmlResp(renderTestsMatrixHtml(url.origin, runs, channelFilter), 200, securityHeaders, host === "test.dialtone.earth");
   }
 
   return null;
