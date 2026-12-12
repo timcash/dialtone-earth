@@ -584,14 +584,34 @@ export async function handleGatewayRequest(
       : auth.valid && auth.subject
         ? auth.subject.toLowerCase()
         : "";
+    const metalOriginBase =
+      origins[0] ||
+      (env.METAL_ORIGIN ? (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "") : "");
+    const videoOriginFetch: typeof fetch | undefined = metalOriginBase
+      ? async (input, init) => {
+          const headers = new Headers(init?.headers || undefined);
+          if (env.MESH_ORIGIN_TOKEN && !headers.has("Authorization")) {
+            headers.set("Authorization", `Bearer ${env.MESH_ORIGIN_TOKEN}`);
+          }
+          const nextInit: RequestInit = { ...init, headers };
+          if (env.METAL_ORIGIN) {
+            try {
+              return await env.METAL_ORIGIN.fetch(input, nextInit);
+            } catch {
+              return fetchImpl(input, nextInit);
+            }
+          }
+          return effectiveOriginFetch(input, nextInit);
+        }
+      : undefined;
     const videoCtrlResp = await handleVideoControlRoute({
       request,
       url,
       env: env as VideoControlEnv,
       actorEmail,
       actor: unified.authenticated ? unified : undefined,
-      originFetch: effectiveOriginFetch,
-      originBaseUrl: origins[0],
+      originFetch: videoOriginFetch,
+      originBaseUrl: metalOriginBase || undefined,
       securityHeaders: SECURITY_HEADERS,
       nowMs: nowSec * 1000,
     });
