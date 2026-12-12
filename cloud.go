@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,15 +69,24 @@ var (
 		"/api/net":            true,
 		"/api/links":          true,
 	}
-	cloudSafeNodeIDRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-	cloudTestRunPathRe = regexp.MustCompile(`^/api/test-runs/([a-f0-9]{32})(/log)?$`)
-	cloudSafeLoopIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$`)
+	cloudSafeNodeIDRe    = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	cloudTestRunPathRe   = regexp.MustCompile(`^/api/test-runs/([a-f0-9]{32})(/log)?$`)
+	cloudSafeLoopIDRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$`)
+	cloudVideoCamFrameRe = regexp.MustCompile(`^(?:/video)?/cam/([a-zA-Z0-9_-]{1,24})/frame\.jpg$`)
 )
+
+type cachedVideoResponse struct {
+	status      int
+	contentType string
+	body        []byte
+	fetchedAt   time.Time
+}
 
 // CloudServerConfig configures the lightweight GCP VM origin and test runner.
 type CloudServerConfig struct {
 	ListenAddr     string
 	MeshOrigin     string
+	VideoOrigin    string
 	Token          string
 	DataDir        string
 	Nodes          []string
@@ -100,6 +110,9 @@ type cloudOriginServer struct {
 	running   bool
 	lastError string
 	lastRun   *DiagLoopReport
+
+	videoMu    sync.Mutex
+	videoCache map[string]cachedVideoResponse
 }
 
 func runCloud(args []string, stdout, stderr io.Writer) error {
@@ -143,6 +156,7 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 
 	listen := fs.String("listen", "127.0.0.1:8795", "Loopback listen address")
 	meshOrigin := fs.String("mesh-origin", "http://127.0.0.1:8788", "Local dialtone daemon URL")
+	videoOrigin := fs.String("video-origin", "http://127.0.0.1:9730", "Local dialtone-video link import URL (build-1/video)")
 	tokenFile := fs.String("token-file", "", "Path to MESH_ORIGIN_TOKEN file")
 	dataDirFlag := fs.String("data-dir", "", "Directory for local logs/diag output")
 	nodesCSV := fs.String("nodes", strings.Join(defaultCloudFleetNodes, ","), "Comma-separated cloud VM nodes")
@@ -208,6 +222,7 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 	srvObj, err := newCloudOriginServer(CloudServerConfig{
 		ListenAddr:   strings.TrimSpace(*listen),
 		MeshOrigin:   strings.TrimRight(strings.TrimSpace(*meshOrigin), "/"),
+		VideoOrigin:  strings.TrimRight(strings.TrimSpace(*videoOrigin), "/"),
 		Token:        token,
 		DataDir:      dataDir,
 		Nodes:        nodes,
@@ -305,6 +320,11 @@ func newCloudOriginServer(cfg CloudServerConfig) (*cloudOriginServer, error) {
 		}
 		cfg.DataDir = dir
 	}
+	if strings.TrimSpace(cfg.VideoOrigin) == "" {
+		cfg.VideoOrigin = "http://127.0.0.1:9730"
+	} else {
+		cfg.VideoOrigin = strings.TrimRight(strings.TrimSpace(cfg.VideoOrigin), "/")
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -313,6 +333,7 @@ func newCloudOriginServer(cfg CloudServerConfig) (*cloudOriginServer, error) {
 		cfg:        cfg,
 		httpClient: client,
 		runnerNode: detectRunnerNode(cfg.DialtoneBin),
+		videoCache: make(map[string]cachedVideoResponse),
 	}
 	if latest := s.loadLatestReport(); latest != nil {
 		s.lastRun = latest
@@ -413,8 +434,116 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveTestRunLog(w, m[1], m[2] == "/log")
 		return
 	}
+	if upstreamVideoPath, ttl, ok := resolveAllowlistedVideoPath(path); ok {
+		s.proxyVideoRoute(w, r, upstreamVideoPath, ttl)
+		return
+	}
 
 	writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Route not allowlisted"})
+}
+
+func resolveAllowlistedVideoPath(path string) (upstreamPath string, cacheTTL time.Duration, ok bool) {
+	switch path {
+	case "/video/health":
+		return "/health", 2 * time.Second, true
+	case "/video/cameras.json", "/cameras.json":
+		return "/cameras.json", 2 * time.Second, true
+	case "/video/tags.json", "/tags.json":
+		return "/tags.json", 500 * time.Millisecond, true
+	case "/video/telemetry.json", "/telemetry.json":
+		return "/telemetry.json", 500 * time.Millisecond, true
+	case "/video/mosaic.jpg", "/mosaic.jpg":
+		return "/mosaic.jpg", 150 * time.Millisecond, true
+	}
+	if m := cloudVideoCamFrameRe.FindStringSubmatch(path); m != nil {
+		return "/cam/" + m[1] + "/frame.jpg", 150 * time.Millisecond, true
+	}
+	return "", 0, false
+}
+
+func (s *cloudOriginServer) proxyVideoRoute(w http.ResponseWriter, r *http.Request, upstreamPath string, cacheTTL time.Duration) {
+	if strings.TrimSpace(s.cfg.VideoOrigin) == "" {
+		writeCloudJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Video origin not configured"})
+		return
+	}
+	q := url.Values{}
+	for _, key := range []string{"w", "h", "q"} {
+		if raw := strings.TrimSpace(r.URL.Query().Get(key)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 4096 {
+				q.Set(key, strconv.Itoa(n))
+			}
+		}
+	}
+	cacheKey := upstreamPath
+	if encoded := q.Encode(); encoded != "" {
+		cacheKey += "?" + encoded
+	}
+	bypassCache := r.URL.Query().Get("fresh") == "1"
+
+	if !bypassCache && cacheTTL > 0 {
+		s.videoMu.Lock()
+		cached, hit := s.videoCache[cacheKey]
+		s.videoMu.Unlock()
+		if hit && time.Since(cached.fetchedAt) <= cacheTTL {
+			w.Header().Set("Content-Type", cached.contentType)
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Dialtone-Video-Cache", "hit")
+			w.WriteHeader(cached.status)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(cached.body)
+			}
+			return
+		}
+	}
+
+	target := s.cfg.VideoOrigin + cacheKey
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid video upstream URL"})
+		return
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Local video link upstream unavailable"})
+		return
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Failed reading video upstream"})
+		return
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		if strings.HasSuffix(upstreamPath, ".jpg") {
+			ct = "image/jpeg"
+		} else {
+			ct = "application/json; charset=utf-8"
+		}
+	}
+	if resp.StatusCode == http.StatusOK && cacheTTL > 0 && len(body) > 0 {
+		s.videoMu.Lock()
+		s.videoCache[cacheKey] = cachedVideoResponse{
+			status:      resp.StatusCode,
+			contentType: ct,
+			body:        body,
+			fetchedAt:   time.Now(),
+		}
+		s.videoMu.Unlock()
+	}
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Dialtone-Video-Cache", "miss")
+	w.WriteHeader(resp.StatusCode)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func (s *cloudOriginServer) proxyMeshRoute(w http.ResponseWriter, r *http.Request, path string) {

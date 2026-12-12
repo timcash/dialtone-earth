@@ -159,6 +159,9 @@ type AppState = {
   robotChatChannel: string;
   robotChatDryRun: boolean;
   robotChatTrack: string;
+  robotChatTopMode: "split" | "3d" | "video";
+  robotChatCamId: string;
+  robotChatCameras: Array<{ id: string; label: string; active?: boolean; resolution?: string }>;
   robotChatBanner: string | null;
   robotChatError: string | null;
   robotChatData: RobotChatStatePayload | null;
@@ -237,6 +240,16 @@ const state: AppState = {
   robotChatChannel: "metal",
   robotChatDryRun: true,
   robotChatTrack: "video/mosaic-low",
+  robotChatTopMode: "split",
+  robotChatCamId: "mosaic",
+  robotChatCameras: [
+    { id: "mosaic", label: "Mosaic", active: true, resolution: "640x360" },
+    { id: "1", label: "Cam 1", active: true, resolution: "1280x720" },
+    { id: "2", label: "Cam 2", active: true, resolution: "1280x800" },
+    { id: "3", label: "Cam 3", active: true, resolution: "1280x800" },
+    { id: "4", label: "Cam 4", active: true, resolution: "1280x800" },
+    { id: "5", label: "Cam 5", active: true, resolution: "1280x800" },
+  ],
   robotChatBanner: null,
   robotChatError: null,
   robotChatData: null,
@@ -2106,20 +2119,195 @@ function renderProfilePage(): void {
   `;
 }
 
+let rcVideoTimer: number | null = null;
+let rcVideoObjectUrl: string | null = null;
+let rcVideoInFlight = false;
+
+function stopRobotChatVideoPoller(): void {
+  if (rcVideoTimer !== null) {
+    window.clearTimeout(rcVideoTimer);
+    rcVideoTimer = null;
+  }
+  if (rcVideoObjectUrl) {
+    URL.revokeObjectURL(rcVideoObjectUrl);
+    rcVideoObjectUrl = null;
+  }
+  rcVideoInFlight = false;
+}
+
+function scheduleRobotChatVideoPoll(): void {
+  if (!state.robotChatOpen || state.robotChatTopMode === "3d") {
+    stopRobotChatVideoPoller();
+    return;
+  }
+  if (rcVideoTimer !== null) {
+    window.clearTimeout(rcVideoTimer);
+    rcVideoTimer = null;
+  }
+  const hasControl = Boolean(state.robotChatData?.has_control);
+  const delayMs = hasControl ? 280 : 850;
+  rcVideoTimer = window.setTimeout(() => {
+    void pollRobotChatVideoFrame();
+  }, delayMs);
+}
+
+async function pollRobotChatVideoFrame(): Promise<void> {
+  if (!state.robotChatOpen || state.robotChatTopMode === "3d" || rcVideoInFlight) return;
+  rcVideoInFlight = true;
+  const img = app.querySelector<HTMLImageElement>("#rc-live-video-img");
+  const metaEl = app.querySelector<HTMLElement>("#rc-live-video-meta");
+  const ch = encodeURIComponent(state.robotChatChannel || "metal");
+  const camId = encodeURIComponent(state.robotChatCamId || "mosaic");
+  const t0 = performance.now();
+  try {
+    const res = await fetch(
+      `/api/channels/${ch}/cameras/${camId}/frame.jpg?_t=${Date.now()}`,
+      { cache: "no-store" },
+    );
+    const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+    if (res.ok && ct.includes("image/")) {
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+      if (img) {
+        img.src = nextUrl;
+        img.style.display = "block";
+      }
+      if (rcVideoObjectUrl) {
+        URL.revokeObjectURL(rcVideoObjectUrl);
+      }
+      rcVideoObjectUrl = nextUrl;
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      const kb = Math.max(1, Math.round(blob.size / 1024));
+      if (metaEl) {
+        metaEl.textContent = `LIVE · ${state.robotChatCamId.toUpperCase()} · ${kb} KB · ${ms}ms`;
+      }
+    } else if (metaEl) {
+      metaEl.textContent = `STANDBY · ${state.robotChatCamId.toUpperCase()} (HTTP ${res.status})`;
+    }
+  } catch {
+    if (metaEl) {
+      metaEl.textContent = `RECONNECTING · ${state.robotChatCamId.toUpperCase()}`;
+    }
+  } finally {
+    rcVideoInFlight = false;
+    scheduleRobotChatVideoPoll();
+  }
+}
+
+function drawRobot3DStage(): void {
+  const canvas = app.querySelector<HTMLCanvasElement>("#rc-robot-3d-canvas");
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(240, Math.round(rect.width || 360));
+  const h = Math.max(160, Math.round(rect.height || 220));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.scale(dpr, dpr);
+
+  const hasControl = Boolean(state.robotChatData?.has_control);
+  const estop = Boolean(state.robotChatData?.estop_active);
+  const accent = estop ? "#ef4444" : hasControl ? "#36d66b" : "#e5e7eb";
+
+  ctx.fillStyle = "#0b0d10";
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle R^3 ground perspective grid
+  ctx.strokeStyle = "rgba(255,255,255,0.10)";
+  ctx.lineWidth = 1;
+  const horizonY = h * 0.72;
+  for (let i = -4; i <= 4; i += 1) {
+    ctx.beginPath();
+    ctx.moveTo(w * 0.5 + i * 24, horizonY - 18);
+    ctx.lineTo(w * 0.5 + i * 56, h - 8);
+    ctx.stroke();
+  }
+  for (let row = 0; row < 4; row += 1) {
+    const y = horizonY - 14 + row * 16;
+    ctx.beginPath();
+    ctx.moveTo(w * 0.16, y);
+    ctx.lineTo(w * 0.84, y);
+    ctx.stroke();
+  }
+
+  // 6-DOF robot arm kinematic wireframe
+  const baseX = w * 0.5;
+  const baseY = h * 0.76;
+  const j1 = { x: baseX, y: baseY - 22 };
+  const j2 = { x: baseX - 38, y: baseY - 72 };
+  const j3 = { x: baseX + 22, y: baseY - 116 };
+  const ee = { x: baseX + 68, y: baseY - 96 };
+
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(baseX - 28, baseY);
+  ctx.lineTo(baseX + 28, baseY);
+  ctx.moveTo(baseX, baseY);
+  ctx.lineTo(j1.x, j1.y);
+  ctx.lineTo(j2.x, j2.y);
+  ctx.lineTo(j3.x, j3.y);
+  ctx.lineTo(ee.x, ee.y);
+  ctx.stroke();
+
+  const joints = [
+    { p: j1, label: "J1" },
+    { p: j2, label: "J2" },
+    { p: j3, label: "J3" },
+    { p: ee, label: "EE" },
+  ];
+  for (const j of joints) {
+    ctx.fillStyle = "#0b0d10";
+    ctx.beginPath();
+    ctx.arc(j.p.x, j.p.y, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,0.72)";
+    ctx.font = "600 10px ui-monospace, monospace";
+    ctx.fillText(j.label, j.p.x + 9, j.p.y + 3);
+  }
+}
+
 async function refreshRobotChat(channel = state.robotChatChannel): Promise<void> {
   state.robotChatChannel = channel;
   try {
-    const res = await fetch(`/api/channels/${encodeURIComponent(channel)}/robot-chat/state`, {
-      cache: "no-store",
-    });
-    const payload = (await res.json()) as RobotChatStatePayload;
-    if (!res.ok) {
-      state.robotChatError = payload.error || `HTTP ${res.status}`;
+    const [stateRes, camRes] = await Promise.all([
+      fetch(`/api/channels/${encodeURIComponent(channel)}/robot-chat/state`, {
+        cache: "no-store",
+      }),
+      fetch(`/api/channels/${encodeURIComponent(channel)}/cameras`, {
+        cache: "no-store",
+      }).catch(() => null),
+    ]);
+    const payload = (await stateRes.json()) as RobotChatStatePayload;
+    if (!stateRes.ok) {
+      state.robotChatError = payload.error || `HTTP ${stateRes.status}`;
     } else {
       state.robotChatData = payload;
       state.robotChatError = null;
       if (payload.video_ticket?.default_track && !state.robotChatTrack) {
         state.robotChatTrack = payload.video_ticket.default_track;
+      }
+    }
+    if (camRes && camRes.ok) {
+      const camData = (await camRes.json()) as {
+        cameras?: Array<{ id?: string; label?: string; active?: boolean; resolution?: string }>;
+      };
+      if (Array.isArray(camData.cameras) && camData.cameras.length > 0) {
+        state.robotChatCameras = camData.cameras
+          .filter((c) => Boolean(c.id))
+          .map((c) => ({
+            id: String(c.id),
+            label: c.id === "mosaic" ? "Mosaic" : `Cam ${c.id}`,
+            active: c.active,
+            resolution: c.resolution,
+          }));
       }
     }
   } catch (err) {
@@ -2156,6 +2344,7 @@ function renderRobotChatPage(): void {
   const rcEl = app.querySelector<HTMLElement>("#robot-chat-page");
   if (!rcEl) return;
   if (!state.robotChatOpen) {
+    stopRobotChatVideoPoller();
     rcEl.innerHTML = "";
     rcEl.hidden = true;
     return;
@@ -2165,121 +2354,130 @@ function renderRobotChatPage(): void {
   const d = state.robotChatData;
   const hasControl = Boolean(d?.has_control);
   const estopActive = Boolean(d?.estop_active);
-  const ticket = d?.video_ticket;
-  const routeLabel =
-    ticket?.route === "direct_p2p"
-      ? "DIRECT IROH P2P (P0 FASTEST)"
-      : ticket?.route === "cloudflare_moq_relay"
-        ? "CLOUDFLARE MOQ RELAY (WATCHER)"
-        : "ADAPTIVE MOQ (P1)";
-  const trackChoices = [
-    { label: "Mosaic", track: "video/mosaic-low" },
-    { label: "360p", track: "video/cam-0/360p" },
-    { label: "720p", track: "video/cam-0/720p" },
-    { label: "1080p HD", track: "video/cam-0/1080p" },
-  ];
-  const trackBtnsHtml = trackChoices
-    .map((t) => {
-      const active = state.robotChatTrack === t.track;
-      const locked = t.track.endsWith("1080p") && !hasControl;
-      return `<button type="button" class="tbl-chip big-btn ${active ? "is-active" : ""}" data-rc-track="${t.track}" ${locked ? "disabled" : ""}>${t.label}</button>`;
+  const topMode = state.robotChatTopMode;
+
+  const camBtnsHtml = state.robotChatCameras
+    .filter((c) => c.id === "mosaic" || c.active !== false)
+    .map((c) => {
+      const active = state.robotChatCamId === c.id;
+      return `<button type="button" class="tbl-chip ${active ? "is-active" : ""}" data-rc-cam="${escapeHtml(c.id)}" style="min-height:36px;">${escapeHtml(c.label)}</button>`;
     })
     .join("");
 
   const msgs = d?.messages ?? [];
-  const rowsHtml =
+  const chatBubblesHtml =
     msgs
+      .slice()
+      .reverse()
       .map(
-        (m) => `<tr>
-          <td class="c-dim">${escapeHtml(m.ts.slice(11, 19))}</td>
-          <td class="c-strong"><span class="tbl-dot ${m.ok ? "is-low" : "is-high"}"></span>${escapeHtml(m.prompt)}</td>
-          <td>${escapeHtml(m.had_control ? "P0" : m.dry_run ? "DRY-RUN" : "OBS")}</td>
-          <td class="c-dim">${escapeHtml(m.sender_email)}</td>
-          <td>${escapeHtml(m.summary)}</td>
-        </tr>`,
+        (m) => `
+        <div style="display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:rgba(20,24,30,.72);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:var(--muted);">
+            <span><b>${escapeHtml(m.sender_email)}</b> · ${escapeHtml(m.had_control ? "P0 CONTROL" : m.dry_run ? "DRY-RUN" : "WATCHER")}</span>
+            <span>${escapeHtml(m.ts.slice(11, 19))}</span>
+          </div>
+          <div style="font-size:14px;font-weight:700;color:var(--text);">&gt; ${escapeHtml(m.prompt)}</div>
+          <div style="font-size:13px;color:${m.ok ? "#36d66b" : "#ff6b6b"};">${escapeHtml(m.summary)}</div>
+        </div>`,
       )
       .join("") ||
-    `<tr><td colspan="5" class="c-dim">No robot-chat messages yet on #${escapeHtml(ch)}.</td></tr>`;
+    `<div style="padding:14px;color:var(--muted);font-size:13px;">Ready on #${escapeHtml(ch)}. Try: status, cameras, tags, or move j1 +2.</div>`;
+
+  const show3D = topMode === "3d" || topMode === "split";
+  const showVideo = topMode === "video" || topMode === "split";
+  const topCols = show3D && showVideo ? "repeat(auto-fit, minmax(260px, 1fr))" : "1fr";
 
   rcEl.hidden = false;
   rcEl.innerHTML = `
-    <div class="cfg-frame">
+    <div class="cfg-frame" style="display:flex;flex-direction:column;height:100%;">
       <header class="cfg-header">
         <div class="earth-bar-left">
           <span class="tbl-brand">ROBOT CHAT · #${escapeHtml(ch.toUpperCase())}</span>
           <span class="tbl-pill ${hasControl ? "is-live" : ""}">${escapeHtml(hasControl ? "P0 CONTROL" : "WATCHER")}</span>
           ${estopActive ? '<span class="tbl-pill is-warn">ESTOP ENGAGED</span>' : ""}
         </div>
-        <div class="earth-bar-right">
-          <button type="button" class="tbl-chip big-btn" data-action="rc-refresh">Refresh</button>
-          <button type="button" class="tbl-chip big-btn is-active" data-action="close-robot-chat" data-testid="robot-chat-done">Done</button>
+        <div class="earth-bar-right" style="gap:6px;flex-wrap:wrap;">
+          <button type="button" class="tbl-chip ${topMode === "3d" ? "is-active" : ""}" data-rc-top-mode="3d">3D</button>
+          <button type="button" class="tbl-chip ${topMode === "video" ? "is-active" : ""}" data-rc-top-mode="video">Video</button>
+          <button type="button" class="tbl-chip ${topMode === "split" ? "is-active" : ""}" data-rc-top-mode="split">3D + Video</button>
+          <button type="button" class="tbl-chip" data-action="rc-refresh">Refresh</button>
+          <button type="button" class="tbl-chip is-active" data-action="close-robot-chat" data-testid="robot-chat-done">Done</button>
         </div>
       </header>
 
-      <div class="cfg-body">
-        <section class="cfg-section">
-          <div class="cfg-section-title">1. PRIORITY VIDEO ROUTE (IROH-LIVE / MOQ)</div>
-          <div class="profile-identity-card">
-            <div class="profile-identity-email">${escapeHtml(routeLabel)}</div>
-            <div class="profile-identity-meta">Host: ${escapeHtml(ticket?.governor?.host || "build-1")} · Track: ${escapeHtml(state.robotChatTrack)} · Max: ${escapeHtml(ticket?.max_resolution || "360p")} · Shed: ${escapeHtml(ticket?.governor?.shed_label || "healthy")}</div>
-            <div class="cfg-btn-row" style="margin-top:12px;gap:8px;flex-wrap:wrap;">${trackBtnsHtml}</div>
-          </div>
-        </section>
+      <div style="flex:1;min-height:0;display:grid;grid-template-rows:minmax(220px, 46%) minmax(240px, 54%);gap:10px;padding:10px;">
+        <!-- TOP PANEL: 3D View (R^3) and/or Live Camera Video (build-1) -->
+        <div style="display:grid;grid-template-columns:${topCols};gap:10px;min-height:0;">
+          ${
+            show3D
+              ? `<section style="position:relative;border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#0b0d10;min-height:180px;" data-testid="rc-panel-3d">
+                  <canvas id="rc-robot-3d-canvas" style="width:100%;height:100%;display:block;"></canvas>
+                  <div style="position:absolute;top:10px;left:10px;padding:6px 10px;border-radius:8px;background:rgba(11,13,16,0.78);border:1px solid var(--border);pointer-events:none;">
+                    <div style="font-size:12px;font-weight:800;letter-spacing:.08em;">ROBOT 3D (R³)</div>
+                    <div style="font-size:11px;color:var(--muted);">#${escapeHtml(ch)} · jetson-13 · ${escapeHtml(hasControl ? "P0 CONTROL" : state.robotChatDryRun ? "DRY-RUN" : "WATCHER")}</div>
+                  </div>
+                </section>`
+              : ""
+          }
+          ${
+            showVideo
+              ? `<section style="position:relative;border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#050608;display:flex;flex-direction:column;min-height:180px;" data-testid="rc-panel-video">
+                  <div style="flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;background:#000;">
+                    <img id="rc-live-video-img" alt="build-1 live camera feed" style="width:100%;height:100%;object-fit:contain;display:none;" />
+                    <div style="position:absolute;top:10px;left:10px;padding:6px 10px;border-radius:8px;background:rgba(11,13,16,0.78);border:1px solid var(--border);pointer-events:none;">
+                      <div style="font-size:12px;font-weight:800;letter-spacing:.08em;">LIVE VIDEO · BUILD-1</div>
+                      <div id="rc-live-video-meta" style="font-size:11px;color:#36d66b;">CONNECTING · ${escapeHtml(state.robotChatCamId.toUpperCase())}</div>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;padding:6px 8px;overflow-x:auto;border-top:1px solid var(--border);background:rgba(12,15,20,0.95);">${camBtnsHtml}</div>
+                </section>`
+              : ""
+          }
+        </div>
 
-        <section class="cfg-section">
-          <div class="cfg-section-title">2. TELEOP CONTROL &amp; SAFETY</div>
-          <div class="big-tile-grid">
-            <button type="button" class="big-tile-btn ${hasControl ? "is-warn" : "is-active"}" data-action="${hasControl ? "rc-release" : "rc-claim"}" data-testid="rc-control-btn">
-              <span class="big-tile-title">${hasControl ? "Release Control (P0)" : "Take Control (P0)"}</span>
-              <span class="big-tile-sub">${hasControl ? "Yield fastest direct P2P frames &amp; motion lock" : "Request fastest frames + live robot-chat authority"}</span>
-            </button>
-            <button type="button" class="big-tile-btn is-warn" data-action="rc-estop" data-testid="rc-estop-btn">
-              <span class="big-tile-title">E-STOP</span>
-              <span class="big-tile-sub">Immediately halt motion on #${escapeHtml(ch)}</span>
-            </button>
-            <button type="button" class="big-tile-btn ${state.robotChatDryRun ? "is-active" : "is-warn"}" data-action="rc-toggle-dryrun" data-testid="rc-dryrun-btn">
-              <span class="big-tile-title">${state.robotChatDryRun ? "Mode: Dry-Run (Safe)" : "Mode: Live (P0 Armed)"}</span>
-              <span class="big-tile-sub">Tap to toggle safe dry-run vs live P0 execution</span>
-            </button>
+        <!-- BOTTOM PANEL: Dedicated Interactive Chat Panel -->
+        <section style="display:flex;flex-direction:column;min-height:0;border:1px solid var(--border);border-radius:12px;background:rgba(10,13,18,0.94);overflow:hidden;" data-testid="rc-panel-chat">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:800;letter-spacing:.08em;">CHAT · ROBOT-CHAT (#${escapeHtml(ch.toUpperCase())})</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="tbl-chip ${hasControl ? "is-warn" : "is-active"}" data-action="${hasControl ? "rc-release" : "rc-claim"}" data-testid="rc-control-btn">${hasControl ? "Release P0" : "Take Control (P0)"}</button>
+              <button type="button" class="tbl-chip ${state.robotChatDryRun ? "is-active" : "is-warn"}" data-action="rc-toggle-dryrun" data-testid="rc-dryrun-btn">${state.robotChatDryRun ? "Dry-Run" : "Live P0"}</button>
+              <button type="button" class="tbl-chip is-warn" data-action="rc-estop" data-testid="rc-estop-btn">E-STOP</button>
+            </div>
           </div>
-          ${state.robotChatBanner ? `<div class="tbl-banner-bar is-live" style="margin-top:10px;">${escapeHtml(state.robotChatBanner)}</div>` : ""}
-          ${state.robotChatError ? `<div class="tbl-banner-bar is-warn" style="margin-top:10px;">${escapeHtml(state.robotChatError)}</div>` : ""}
-        </section>
 
-        <section class="cfg-section">
-          <div class="cfg-section-title">3. SEND CHAT TO ROBOT-CHAT</div>
-          <div class="cfg-btn-row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-            <button type="button" class="tbl-chip big-btn" data-rc-quick="status">status</button>
-            <button type="button" class="tbl-chip big-btn" data-rc-quick="cameras">cameras</button>
-            <button type="button" class="tbl-chip big-btn" data-rc-quick="tags">tags</button>
-            <button type="button" class="tbl-chip big-btn" data-rc-quick="move j1 +2">move j1 +2</button>
+          ${state.robotChatBanner ? `<div class="tbl-banner-bar is-live" style="margin:6px 10px 0;">${escapeHtml(state.robotChatBanner)}</div>` : ""}
+          ${state.robotChatError ? `<div class="tbl-banner-bar is-warn" style="margin:6px 10px 0;">${escapeHtml(state.robotChatError)}</div>` : ""}
+
+          <div style="flex:1;min-height:0;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;" data-testid="rc-chat-stream">
+            ${chatBubblesHtml}
           </div>
-          <form id="rc-chat-form" style="display:flex;gap:10px;flex-wrap:wrap;">
-            <input id="rc-chat-input" type="text" placeholder="Send prompt to #${escapeHtml(ch)} robot-chat (e.g. move j1 +2)..." style="flex:1;min-width:220px;min-height:52px;padding:0 14px;border-radius:12px;border:1px solid var(--border);background:rgba(14,18,24,.9);color:var(--text);font-family:inherit;font-size:15px;" />
-            <button type="submit" class="tbl-chip big-btn is-active" data-testid="rc-send-btn">Send</button>
-          </form>
-        </section>
 
-        <section class="cfg-section">
-          <div class="cfg-section-title">4. ROBOT CHAT LOG TABLE</div>
-          <div class="cfg-table-wrap">
-            <table class="earth-table" data-testid="rc-log-table">
-              <thead>
-                <tr>
-                  <th>TIME</th>
-                  <th>PROMPT</th>
-                  <th>MODE</th>
-                  <th>USER</th>
-                  <th>RESULT</th>
-                </tr>
-              </thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
+          <div style="padding:8px 10px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px;background:rgba(14,18,24,0.96);">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="tbl-chip" data-rc-quick="status">status</button>
+              <button type="button" class="tbl-chip" data-rc-quick="cameras">cameras</button>
+              <button type="button" class="tbl-chip" data-rc-quick="tags">tags</button>
+              <button type="button" class="tbl-chip" data-rc-quick="move j1 +2">move j1 +2</button>
+            </div>
+            <form id="rc-chat-form" style="display:flex;gap:8px;">
+              <input id="rc-chat-input" type="text" placeholder="Message robot-chat on #${escapeHtml(ch)} (e.g. status, cameras, move j1 +2)..." style="flex:1;min-width:160px;min-height:46px;padding:0 12px;border-radius:10px;border:1px solid var(--border);background:rgba(8,11,16,.95);color:var(--text);font-family:inherit;font-size:14px;" />
+              <button type="submit" class="tbl-chip big-btn is-active" style="min-height:46px;min-width:86px;" data-testid="rc-send-btn">Send</button>
+            </form>
           </div>
         </section>
       </div>
     </div>
   `;
+
+  if (show3D) {
+    window.requestAnimationFrame(() => drawRobot3DStage());
+  }
+  if (showVideo) {
+    void pollRobotChatVideoFrame();
+  } else {
+    stopRobotChatVideoPoller();
+  }
 }
 
 function renderBottomBar(): void {
@@ -2816,6 +3014,24 @@ function bindInteractions(): void {
       state.robotChatDryRun = !state.robotChatDryRun;
       renderAll();
     });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-rc-top-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.rcTopMode as "split" | "3d" | "video" | undefined;
+      if (!m) return;
+      state.robotChatTopMode = m;
+      renderAll();
+    });
+  });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-rc-cam]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.dataset.rcCam;
+      if (!cid) return;
+      state.robotChatCamId = cid;
+      renderAll();
+    });
+  });
 
   app.querySelectorAll<HTMLButtonElement>("[data-rc-track]").forEach((btn) => {
     btn.addEventListener("click", () => {

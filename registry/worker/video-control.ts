@@ -691,69 +691,137 @@ export async function handleVideoControlRoute(opts: {
     }
     const lease = await loadActiveLease(kv, channel, nowMs);
     const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
-    const camId = match[5];
+    const camIdRaw = match[5];
 
-    const cameras = [
+    const fallbackCameras = [
       {
         id: "mosaic",
         label: `${hostNode} Composited Mosaic`,
         host: hostNode,
         track: "video/mosaic-low",
         resolution: "640x360",
+        width: 640,
+        height: 360,
         fps: 10,
+        active: true,
+        seq: 0,
+        backend: "compositor",
         frame_url: `${url.origin}/api/channels/${channel}/cameras/mosaic/frame.jpg`,
-        direct_http_path: "/mosaic.jpg",
+        direct_http_path: "/video/mosaic.jpg",
       },
       {
-        id: "cam0",
-        label: `${hostNode} Overhead Workcell (cam0)`,
-        host: hostNode,
-        track: "video/cam0-720p",
-        resolution: "1280x720",
-        fps: 30,
-        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam0/frame.jpg`,
-        direct_http_path: "/cameras/cam0/frame.jpg",
-      },
-      {
-        id: "cam1",
-        label: `${hostNode} Arm Close-Up (cam1)`,
+        id: "1",
+        label: `${hostNode} RealSense 435i RGB (cam 1)`,
         host: hostNode,
         track: "video/cam1-720p",
         resolution: "1280x720",
+        width: 1280,
+        height: 720,
         fps: 30,
-        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam1/frame.jpg`,
-        direct_http_path: "/cameras/cam1/frame.jpg",
+        active: true,
+        seq: 0,
+        backend: "MediaFoundation",
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/1/frame.jpg`,
+        direct_http_path: "/video/cam/1/frame.jpg",
       },
       {
-        id: "cam2",
-        label: `${hostNode} Side Inspection (cam2)`,
+        id: "2",
+        label: `${hostNode} CAM3 (cam 2)`,
         host: hostNode,
         track: "video/cam2-720p",
-        resolution: "1280x720",
+        resolution: "1280x800",
+        width: 1280,
+        height: 800,
         fps: 30,
-        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam2/frame.jpg`,
-        direct_http_path: "/cameras/cam2/frame.jpg",
+        active: true,
+        seq: 0,
+        backend: "MediaFoundation",
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/2/frame.jpg`,
+        direct_http_path: "/video/cam/2/frame.jpg",
       },
       {
-        id: "cam3",
-        label: `${hostNode} AprilTag Fiducial (cam3)`,
+        id: "3",
+        label: `${hostNode} Arducam OV9281 (cam 3)`,
         host: hostNode,
         track: "video/cam3-720p",
-        resolution: "1280x720",
+        resolution: "1280x800",
+        width: 1280,
+        height: 800,
         fps: 30,
-        frame_url: `${url.origin}/api/channels/${channel}/cameras/cam3/frame.jpg`,
-        direct_http_path: "/cameras/cam3/frame.jpg",
+        active: true,
+        seq: 0,
+        backend: "MediaFoundation",
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/3/frame.jpg`,
+        direct_http_path: "/video/cam/3/frame.jpg",
+      },
+      {
+        id: "4",
+        label: `${hostNode} Arducam OV9281 (cam 4)`,
+        host: hostNode,
+        track: "video/cam4-720p",
+        resolution: "1280x800",
+        width: 1280,
+        height: 800,
+        fps: 30,
+        active: true,
+        seq: 0,
+        backend: "MediaFoundation",
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/4/frame.jpg`,
+        direct_http_path: "/video/cam/4/frame.jpg",
+      },
+      {
+        id: "5",
+        label: `${hostNode} Arducam OV9281 (cam 5)`,
+        host: hostNode,
+        track: "video/cam5-720p",
+        resolution: "1280x800",
+        width: 1280,
+        height: 800,
+        fps: 30,
+        active: true,
+        seq: 0,
+        backend: "MediaFoundation",
+        frame_url: `${url.origin}/api/channels/${channel}/cameras/5/frame.jpg`,
+        direct_http_path: "/video/cam/5/frame.jpg",
       },
     ];
 
-    if (camId) {
-      const target = cameras.find((c) => c.id === camId.toLowerCase());
-      if (!target) {
-        return jsonResp({ ok: false, error: `Unknown camera '${camId}'` }, 404, securityHeaders);
+    const resolveUpstreamCamId = (raw: string): string => {
+      const lower = raw.toLowerCase();
+      if (lower === "mosaic") return "mosaic";
+      if (lower === "cam0") return "1";
+      if (lower === "cam1") return "2";
+      if (lower === "cam2") return "3";
+      if (lower === "cam3") return "4";
+      if (lower === "cam4") return "5";
+      return lower;
+    };
+
+    if (camIdRaw) {
+      const mappedId = resolveUpstreamCamId(camIdRaw);
+      if (!/^[a-z0-9_-]{1,24}$/.test(mappedId)) {
+        return jsonResp({ ok: false, error: `Invalid camera id '${camIdRaw}'` }, 400, securityHeaders);
       }
+      const upstreamBasePath =
+        mappedId === "mosaic"
+          ? "/video/mosaic.jpg"
+          : `/video/cam/${encodeURIComponent(mappedId)}/frame.jpg`;
+      const forwardQs = new URLSearchParams();
+      for (const k of ["w", "h", "q", "fresh"]) {
+        const v = url.searchParams.get(k);
+        if (v && /^\d{1,4}$/.test(v)) {
+          forwardQs.set(k, v);
+        }
+      }
+      // P0 control holder automatically requests fresh frames
+      if (lease && lease.holder_email === email && !forwardQs.has("fresh")) {
+        forwardQs.set("fresh", "1");
+      }
+      const qsSuffix = forwardQs.toString() ? `?${forwardQs.toString()}` : "";
+
       if (opts.originFetch && opts.originBaseUrl && url.searchParams.get("meta") !== "1") {
         try {
-          const upstream = await opts.originFetch(`${opts.originBaseUrl}${target.direct_http_path}`, {
+          const upstream = await opts.originFetch(`${opts.originBaseUrl}${upstreamBasePath}${qsSuffix}`, {
             method: "GET",
             headers: { Accept: "image/jpeg" },
           });
@@ -763,8 +831,9 @@ export async function handleVideoControlRoute(opts: {
               headers: {
                 "Content-Type": upstream.headers.get("Content-Type") || "image/jpeg",
                 "Cache-Control": "no-store",
-                "X-Dialtone-Camera": target.id,
+                "X-Dialtone-Camera": mappedId,
                 "X-Dialtone-Host": hostNode,
+                "X-Dialtone-Bridge": "live",
                 ...securityHeaders,
               },
             });
@@ -773,6 +842,18 @@ export async function handleVideoControlRoute(opts: {
           // Fallback to structured route ticket metadata when direct origin bridge is offline
         }
       }
+
+      const target =
+        fallbackCameras.find((c) => c.id === mappedId) ?? {
+          id: mappedId,
+          label: `${hostNode} Camera (${mappedId})`,
+          host: hostNode,
+          track: `video/cam${mappedId}-720p`,
+          resolution: "1280x720",
+          fps: 30,
+          frame_url: `${url.origin}/api/channels/${channel}/cameras/${mappedId}/frame.jpg`,
+          direct_http_path: upstreamBasePath,
+        };
       const ticket = buildVideoRouteTicket({
         channel,
         viewerEmail: email,
@@ -797,14 +878,87 @@ export async function handleVideoControlRoute(opts: {
       );
     }
 
+    // Query live /video/cameras.json from build-1 via origin bridge when online
+    let cameras = fallbackCameras;
+    let bridgeLive = false;
+    let videoNode = hostNode;
+    if (opts.originFetch && opts.originBaseUrl) {
+      try {
+        const up = await opts.originFetch(`${opts.originBaseUrl}/video/cameras.json`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        });
+        if (up.ok) {
+          const raw = (await up.json()) as {
+            ok?: boolean;
+            node?: string;
+            cameras?: Array<{
+              id?: string;
+              name?: string;
+              backend?: string;
+              width?: number;
+              height?: number;
+              active?: boolean;
+              seq?: number;
+            }>;
+          };
+          if (raw && Array.isArray(raw.cameras) && raw.cameras.length > 0) {
+            bridgeLive = true;
+            videoNode = String(raw.node || hostNode);
+            cameras = [
+              {
+                id: "mosaic",
+                label: `${videoNode} Composited Mosaic`,
+                host: videoNode,
+                track: "video/mosaic-low",
+                resolution: "640x360",
+                width: 640,
+                height: 360,
+                fps: 10,
+                active: raw.cameras.some((c) => Boolean(c.active)),
+                seq: raw.cameras.reduce((acc, c) => Math.max(acc, Number(c.seq || 0)), 0),
+                backend: "compositor",
+                frame_url: `${url.origin}/api/channels/${channel}/cameras/mosaic/frame.jpg`,
+                direct_http_path: "/video/mosaic.jpg",
+              },
+              ...raw.cameras.map((c) => {
+                const cid = String(c.id || "0");
+                const w = Number(c.width || 640);
+                const h = Number(c.height || 480);
+                return {
+                  id: cid,
+                  label: `${c.name || `Camera ${cid}`} (${cid})`,
+                  host: videoNode,
+                  track: `video/cam${cid}-${h >= 720 ? "720p" : "360p"}`,
+                  resolution: `${w}x${h}`,
+                  width: w,
+                  height: h,
+                  fps: c.active ? 30 : 0,
+                  active: Boolean(c.active),
+                  seq: Number(c.seq || 0),
+                  backend: String(c.backend || "unknown"),
+                  frame_url: `${url.origin}/api/channels/${channel}/cameras/${encodeURIComponent(cid)}/frame.jpg`,
+                  direct_http_path: `/video/cam/${encodeURIComponent(cid)}/frame.jpg`,
+                };
+              }),
+            ];
+          }
+        }
+      } catch {
+        // Use fallback camera catalog when origin bridge is offline
+      }
+    }
+
     return jsonResp(
       {
         ok: true,
         channel,
-        host: hostNode,
+        host: videoNode,
+        bridge_live: bridgeLive,
         principal: email,
         granted_by_default_with_robot_chat: true,
         count: cameras.length,
+        active_count: cameras.filter((c) => c.active).length,
         cameras,
         governor,
         video_ticket_url: `${url.origin}/api/channels/${channel}/video/ticket`,
