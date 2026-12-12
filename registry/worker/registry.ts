@@ -1134,6 +1134,34 @@ export async function handleRegistryRoute(
     return new Response(null, { status: 302, headers });
   }
 
+  const relInstallerMatch = /^\/releases\/([^/]+)\/(install\.(?:sh|ps1))$/.exec(path);
+  if (relInstallerMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relInstallerMatch[1];
+    const scriptName = relInstallerMatch[2];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo" }, 400, securityHeaders);
+    }
+    if (!r2) {
+      return jsonResp({ error: "Release storage unavailable" }, 503, securityHeaders);
+    }
+    const tag = await resolveLatestTagForRepo(repo);
+    let obj = tag ? await r2.get(`releases/${repo}/${tag}/${scriptName}`) : null;
+    if (!obj) {
+      obj = await r2.get(`releases/${repo}/${scriptName}`);
+    }
+    if (!obj) {
+      return jsonResp({ error: `Installer ${scriptName} not published for ${repo}` }, 404, securityHeaders);
+    }
+    return binaryResp(
+      obj,
+      "text/plain; charset=utf-8",
+      scriptName,
+      obj.customMetadata?.sha256 || "",
+      securityHeaders,
+      tag ? { "X-Dialtone-Release-Tag": tag } : {},
+    );
+  }
+
   const relLatestRedirect = /^\/releases\/([^/]+)\/latest\/?$/.exec(path);
   if (relLatestRedirect && (request.method === "GET" || request.method === "HEAD")) {
     const repo = relLatestRedirect[1];

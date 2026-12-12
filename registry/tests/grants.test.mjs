@@ -600,3 +600,176 @@ test("test.dialtone.earth renders /metal/admin directly and falls back to Edge U
   assert.match(adminHtml, /TEMPORARY GRANTS &amp; NODE LOCKOUT/);
 });
 
+test("R2 encrypted vault, vault_box 1-tap AUTHBOX1 delivery, admin_lease v1 signing, and /releases/dialtone/install.sh", async () => {
+  const kv = makeKv();
+  const r2 = makeR2();
+  const edSeed = crypto.randomBytes(32);
+  const emails = [];
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-secret-token-12345678",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+    LEASE_SIGNING_KEY: `ed25519sec_${b64u(edSeed)}`,
+  };
+  const deps = {
+    nowSec: () => 1_780_000_200,
+    sendEmail: async (msg) => {
+      emails.push(msg);
+    },
+  };
+
+  // 1. Unauthenticated vault access is rejected (401)
+  const unauthPut = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/vault/blobs/openai", {
+      method: "PUT",
+      body: new Uint8Array([1, 2, 3]),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(unauthPut.status, 401);
+
+  // 2. Superuser uploads client-side encrypted blob to R2 vault
+  const clientCiphertext = Buffer.from("AUTHBOX1-CLIENT-ENCRYPTED-OPENAI-PAYLOAD");
+  const putVault = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/vault/blobs/openai", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+      body: clientCiphertext,
+    }),
+    env,
+    deps,
+  );
+  assert.equal(putVault.status, 200);
+  const listVault = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/vault/services", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(listVault.status, 200);
+  const listData = await listVault.json();
+  assert.equal(listData.services.length, 1);
+  assert.equal(listData.services[0].service, "openai");
+
+  // 3. VM requests vault_box via 1-tap email -> Worker seals R2 blob with AUTHBOX1 -> VM decrypts exact bytes
+  const x25519 = await crypto.webcrypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const vmPubRaw = new Uint8Array(await crypto.webcrypto.subtle.exportKey("raw", x25519.publicKey));
+  const verifier = crypto.randomBytes(32).toString("hex");
+  const challenge = b64u(crypto.createHash("sha256").update(verifier).digest());
+  const nodeId = "c".repeat(64);
+  const reqVault = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: nodeId,
+        node_name: "vm-vault-test",
+        channel: "metal",
+        grant_type: "vault_box",
+        scope: "vault:openai",
+        ttl_sec: 300,
+        code_challenge: challenge,
+        x25519_pubkey: `authpub1_${b64u(vmPubRaw)}`,
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(reqVault.status, 200);
+  const { grant_id: vaultGrantId } = await reqVault.json();
+  const vaultClick = emails[0].text.match(/token=([a-f0-9]+)/)[1];
+  const approveVault = await handleGatewayRequest(
+    new Request("https://dialtone.earth/auth/grant", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0" },
+      body: new URLSearchParams({ token: vaultClick, decision: "approve" }).toString(),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(approveVault.status, 200);
+  const pollVault = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: vaultGrantId, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(pollVault.status, 200);
+  const vaultResp = await pollVault.json();
+  const decryptedVault = await openAuthBox1(
+    x25519.privateKey,
+    vmPubRaw,
+    Buffer.from(vaultResp.sealed_payload_b64, "base64"),
+  );
+  assert.equal(decryptedVault, clientCiphertext.toString("utf8"));
+
+  // 4. admin_exec grant returns Ed25519-signed dialtone.admin.lease.v1
+  const cmdHash = crypto.createHash("sha256").update("systemctl restart foo").digest("hex");
+  const reqAdmin = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: nodeId,
+        node_name: "vm-vault-test",
+        channel: "metal",
+        grant_type: "admin_exec",
+        scope: "admin:vm-us:exec",
+        target: "vm-us",
+        action: "exec",
+        mode: "once",
+        cmd_sha256: cmdHash,
+        ttl_sec: 300,
+        code_challenge: challenge,
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(reqAdmin.status, 200);
+  const { grant_id: adminGrantId } = await reqAdmin.json();
+  const adminClick = emails[1].text.match(/token=([a-f0-9]+)/)[1];
+  const approveAdmin = await handleGatewayRequest(
+    new Request("https://dialtone.earth/auth/grant", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0" },
+      body: new URLSearchParams({ token: adminClick, decision: "approve" }).toString(),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(approveAdmin.status, 200);
+  const pollAdmin = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: adminGrantId, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(pollAdmin.status, 200);
+  const adminResp = await pollAdmin.json();
+  assert.equal(adminResp.admin_lease.schema, "dialtone.admin.lease.v1");
+  assert.equal(adminResp.admin_lease.target, "vm-us");
+  assert.equal(adminResp.admin_lease.cmd_sha256, cmdHash);
+  assert.ok(adminResp.admin_lease.signature.length > 40);
+
+  // 5. /releases/dialtone/install.sh serves directly from R2
+  await r2.put("releases/dialtone/install.sh", new TextEncoder().encode("#!/bin/sh\necho dialtone\n"));
+  const instResp = await handleGatewayRequest(
+    new Request("https://dialtone.earth/releases/dialtone/install.sh"),
+    env,
+    deps,
+  );
+  assert.equal(instResp.status, 200);
+  assert.match(await instResp.text(), /echo dialtone/);
+});
+
+

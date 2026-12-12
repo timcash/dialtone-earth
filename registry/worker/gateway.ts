@@ -112,7 +112,12 @@ export async function handleGatewayRequest(
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
 
-  if (url.pathname === "/auth/grant" || url.pathname.startsWith("/api/grants/")) {
+  if (
+    url.pathname === "/auth/grant" ||
+    url.pathname.startsWith("/api/grants/") ||
+    url.pathname === "/api/vault" ||
+    url.pathname.startsWith("/api/vault/")
+  ) {
     const grantResp = await handleGrantsRoute({
       request,
       env,

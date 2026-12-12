@@ -14,6 +14,7 @@ import {
   verifyCliBearerToken,
   type RbacEnv,
 } from "./rbac.ts";
+import type { R2BucketBinding } from "./registry.ts";
 
 export type GrantType =
   | "channel_join"
@@ -24,7 +25,9 @@ export type GrantType =
   | "vault_box";
 
 export interface GrantsEnv extends MagicLinkEnv, RbacEnv {
-  /** Ed25519 private key (`ed25519sec_<b64u32>`) for signing offline-verifiable grant leases. */
+  /** R2 bucket storing encrypted vault blobs (`vault/<service>.bin`). */
+  DIALTONE_REGISTRY?: R2BucketBinding;
+  /** Ed25519 private key (`ed25519sec_<b64u32>`) for signing offline-verifiable grant & admin leases. */
   LEASE_SIGNING_KEY?: string;
   /** Optional GCP Service Account JSON with Service Account Token Creator for short-lived impersonated tokens. */
   GCP_MINTER_SA_JSON?: string;
@@ -55,6 +58,30 @@ export interface SignedGrantLease {
   signature: string;
 }
 
+/** Wire-identical to dialtone/src/admin_lease.rs (`dialtone.admin.lease.v1`). */
+export interface SignedAdminLease {
+  schema: "dialtone.admin.lease.v1";
+  nonce: string;
+  caller_id: string;
+  target: string;
+  action: string; // "exec" | "shell" | "any"
+  mode: string; // "once" | "window"
+  cmd_sha256: string;
+  issued_at_unix: number;
+  expires_at_unix: number;
+  signature: string; // base64url nopad 64-byte Ed25519 sig
+  approver_pubkey: string;
+}
+
+export interface VaultBlobMeta {
+  service: string;
+  key: string;
+  sha256: string;
+  bytes: number;
+  updated_at: string;
+  updated_by: string;
+}
+
 export interface GrantRecord {
   grant_id: string;
   node_id: string;
@@ -66,6 +93,10 @@ export interface GrantRecord {
   ttl_sec: number;
   code_challenge: string;
   x25519_pubkey?: string;
+  admin_target?: string;
+  admin_action?: string;
+  admin_mode?: string;
+  admin_cmd_sha256?: string;
   status: "pending" | "approved" | "denied" | "revoked" | "expired";
   created_at: string;
   expires_at: string;
@@ -74,6 +105,7 @@ export interface GrantRecord {
   revoked_at?: string;
   revoked_by?: string;
   lease?: SignedGrantLease;
+  admin_lease?: SignedAdminLease;
   /** AUTHBOX1 ciphertext sealed to the VM's ephemeral X25519 pubkey; purged immediately on pickup. */
   sealed_payload_b64?: string;
 }
@@ -95,6 +127,10 @@ const GRANT_PREFIX = "grant:rec:";
 const GRANT_CLICK_PREFIX = "grant:click:";
 const GRANT_ACTIVE_INDEX_PREFIX = "grant:active:";
 const GRANT_REVOKED_NODE_PREFIX = "grant:revoked_node:";
+const VAULT_INDEX_KEY = "vault:index";
+const VAULT_META_PREFIX = "vault:meta:";
+const VAULT_SERVICE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MAX_VAULT_BLOB_BYTES = 512 * 1024;
 
 const PENDING_TTL_SEC = 600; // 10 min to approve email
 const PICKUP_TTL_SEC = 90; // 90s max window for VM to pick up sealed payload
@@ -338,6 +374,54 @@ async function signGrantLease(
   return {
     ...unsigned,
     signature: toHex(sigBytes),
+  };
+}
+
+export function canonicalAdminLeaseMessage(lease: Omit<SignedAdminLease, "signature" | "approver_pubkey">): string {
+  return [
+    lease.schema,
+    lease.nonce,
+    lease.caller_id,
+    lease.target,
+    lease.action,
+    lease.mode,
+    lease.cmd_sha256,
+    String(lease.issued_at_unix),
+    String(lease.expires_at_unix),
+  ].join("|");
+}
+
+async function signAdminLease(
+  env: GrantsEnv,
+  rec: GrantRecord,
+  nowSec: number,
+): Promise<SignedAdminLease | undefined> {
+  const rawKey = (env.LEASE_SIGNING_KEY ?? "").trim();
+  if (!rawKey) return undefined;
+  const { privateKey, pubHex } = await importLeaseSigningKey(rawKey);
+  const action =
+    rec.admin_action ||
+    (rec.grant_type === "admin_shell" ? "shell" : "exec");
+  const mode = rec.admin_mode === "window" ? "window" : "once";
+  const target = (rec.admin_target || rec.scope || rec.node_name).trim();
+  const cmdSha = (rec.admin_cmd_sha256 || "").trim().toLowerCase();
+  const unsigned: Omit<SignedAdminLease, "signature" | "approver_pubkey"> = {
+    schema: "dialtone.admin.lease.v1",
+    nonce: rec.grant_id,
+    caller_id: rec.node_id,
+    target,
+    action,
+    mode,
+    cmd_sha256: mode === "once" ? cmdSha : "",
+    issued_at_unix: nowSec,
+    expires_at_unix: nowSec + rec.ttl_sec,
+  };
+  const msg = asArrayBufferBytes(new TextEncoder().encode(canonicalAdminLeaseMessage(unsigned)));
+  const sigBytes = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, msg));
+  return {
+    ...unsigned,
+    signature: b64uEncode(sigBytes),
+    approver_pubkey: `ed25519:${pubHex}`,
   };
 }
 
@@ -667,6 +751,24 @@ async function resolveAdminEmail(
   return null;
 }
 
+async function resolveSuperuserEmail(
+  request: Request,
+  env: GrantsEnv,
+  host: string,
+  nowSec: number,
+): Promise<string | null> {
+  const owner = getOwnerEmail(env).toLowerCase();
+  const cli = await verifyCliBearerToken(request, env);
+  if (cli.valid && cli.email && cli.email.toLowerCase() === owner) {
+    return cli.email;
+  }
+  const session = await verifySessionCookie(request, env, host, nowSec);
+  if (session.valid && session.subject && session.subject.toLowerCase() === owner) {
+    return session.subject;
+  }
+  return null;
+}
+
 export async function handleGrantsRoute(opts: {
   request: Request;
   env: GrantsEnv;
@@ -684,7 +786,9 @@ export async function handleGrantsRoute(opts: {
 
   if (
     path !== "/auth/grant" &&
-    !path.startsWith("/api/grants/")
+    !path.startsWith("/api/grants/") &&
+    path !== "/api/vault" &&
+    !path.startsWith("/api/vault/")
   ) {
     return null;
   }
@@ -712,6 +816,107 @@ export async function handleGrantsRoute(opts: {
     return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding required" }, 503, securityHeaders);
   }
 
+  // 1b. Owner-only encrypted R2 Vault (/api/vault/services, /api/vault/blobs/<service>).
+  // Blobs are client-side encrypted before upload; Worker never decrypts vault secrets.
+  if (path === "/api/vault" || path === "/api/vault/services") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+    }
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    const idxRaw = await kv.get(VAULT_INDEX_KEY);
+    const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+    const services: VaultBlobMeta[] = [];
+    for (const name of names) {
+      const mRaw = await kv.get(`${VAULT_META_PREFIX}${name}`);
+      if (mRaw) {
+        try {
+          services.push(JSON.parse(mRaw) as VaultBlobMeta);
+        } catch {
+          // skip corrupt metadata
+        }
+      }
+    }
+    return jsonResp({ services }, 200, securityHeaders);
+  }
+
+  const vaultBlobMatch = /^\/api\/vault\/blobs\/([^/]+)$/.exec(path);
+  if (vaultBlobMatch) {
+    const service = vaultBlobMatch[1].trim().toLowerCase();
+    if (!VAULT_SERVICE_RE.test(service)) {
+      return jsonResp({ error: "Invalid vault service name" }, 400, securityHeaders);
+    }
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    const r2 = env.DIALTONE_REGISTRY;
+    if (!r2) {
+      return jsonResp({ error: "DIALTONE_REGISTRY R2 binding required" }, 503, securityHeaders);
+    }
+    const r2Key = `vault/${service}.bin`;
+    if (request.method === "PUT") {
+      const buf = new Uint8Array(await request.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_VAULT_BLOB_BYTES) {
+        return jsonResp(
+          { error: `Vault blob must be 1..${MAX_VAULT_BLOB_BYTES} bytes` },
+          400,
+          securityHeaders,
+        );
+      }
+      const digest = await crypto.subtle.digest("SHA-256", asArrayBufferBytes(buf));
+      const sha256 = toHex(new Uint8Array(digest));
+      await r2.put(r2Key, asArrayBufferBytes(buf), {
+        httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
+        customMetadata: { sha256, service },
+      });
+      const meta: VaultBlobMeta = {
+        service,
+        key: r2Key,
+        sha256,
+        bytes: buf.byteLength,
+        updated_at: nowIso,
+        updated_by: superuser,
+      };
+      await kv.put(`${VAULT_META_PREFIX}${service}`, JSON.stringify(meta));
+      const idxRaw = await kv.get(VAULT_INDEX_KEY);
+      const names: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+      if (!names.includes(service)) {
+        names.push(service);
+        names.sort();
+        await kv.put(VAULT_INDEX_KEY, JSON.stringify(names));
+      }
+      return jsonResp({ ok: true, ...meta }, 200, securityHeaders);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      const obj = await r2.get(r2Key);
+      if (!obj) {
+        return jsonResp({ error: "Vault blob not found" }, 404, securityHeaders);
+      }
+      const bytes = await obj.arrayBuffer();
+      const headers = grantHeaders(securityHeaders, "application/octet-stream");
+      if (obj.customMetadata?.sha256) {
+        headers.set("X-Dialtone-Sha256", obj.customMetadata.sha256);
+      }
+      return new Response(request.method === "HEAD" ? null : bytes, { status: 200, headers });
+    }
+    if (request.method === "DELETE") {
+      if (r2.delete) {
+        await r2.delete(r2Key);
+      }
+      await kv.delete(`${VAULT_META_PREFIX}${service}`);
+      const idxRaw = await kv.get(VAULT_INDEX_KEY);
+      if (idxRaw) {
+        const filtered = (JSON.parse(idxRaw) as string[]).filter((s) => s !== service);
+        await kv.put(VAULT_INDEX_KEY, JSON.stringify(filtered));
+      }
+      return jsonResp({ ok: true, deleted: service }, 200, securityHeaders);
+    }
+    return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+  }
+
   // 2. Request a scoped, time-limited grant (emails OWNER_EMAIL with 1-tap confirmation page).
   if (path === "/api/grants/request" && request.method === "POST") {
     let body: {
@@ -724,6 +929,10 @@ export async function handleGrantsRoute(opts: {
       ttl_sec?: number;
       code_challenge?: string;
       x25519_pubkey?: string;
+      target?: string;
+      action?: string;
+      mode?: string;
+      cmd_sha256?: string;
     };
     try {
       body = (await request.json()) as typeof body;
@@ -739,6 +948,10 @@ export async function handleGrantsRoute(opts: {
     const reason = String(body.reason || "").trim().slice(0, 200);
     const codeChallenge = String(body.code_challenge || "").trim();
     const x25519Pubkey = String(body.x25519_pubkey || "").trim();
+    const adminTarget = String(body.target || "").trim().slice(0, 128);
+    const adminAction = String(body.action || "").trim().toLowerCase();
+    const adminMode = String(body.mode || "").trim().toLowerCase();
+    const adminCmdSha256 = String(body.cmd_sha256 || "").trim().toLowerCase();
     const rawTtl = typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec) ? Math.floor(body.ttl_sec) : 1800;
     const ttlSec = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, rawTtl));
 
@@ -783,6 +996,12 @@ export async function handleGrantsRoute(opts: {
       ttl_sec: ttlSec,
       code_challenge: codeChallenge,
       ...(x25519Pubkey ? { x25519_pubkey: x25519Pubkey } : {}),
+      ...(adminTarget ? { admin_target: adminTarget } : {}),
+      ...(adminAction === "exec" || adminAction === "shell" || adminAction === "any"
+        ? { admin_action: adminAction }
+        : {}),
+      ...(adminMode === "once" || adminMode === "window" ? { admin_mode: adminMode } : {}),
+      ...(/^[a-f0-9]{64}$/.test(adminCmdSha256) ? { admin_cmd_sha256: adminCmdSha256 } : {}),
       status: "pending",
       created_at: nowIso,
       expires_at: new Date((nowSec + PENDING_TTL_SEC) * 1000).toISOString(),
@@ -907,6 +1126,9 @@ export async function handleGrantsRoute(opts: {
       rec.approved_by = approver;
       rec.expires_at = new Date((nowSec + rec.ttl_sec) * 1000).toISOString();
       rec.lease = await signGrantLease(env, rec, approver, nowSec);
+      if (rec.grant_type === "admin_exec" || rec.grant_type === "admin_shell") {
+        rec.admin_lease = await signAdminLease(env, rec, nowSec);
+      }
 
       if (rec.grant_type === "gcp_token" && env.GCP_MINTER_SA_JSON) {
         if (!rec.x25519_pubkey) {
@@ -975,6 +1197,42 @@ export async function handleGrantsRoute(opts: {
             securityHeaders,
           );
         }
+      } else if (rec.grant_type === "vault_box" && env.DIALTONE_REGISTRY) {
+        if (!rec.x25519_pubkey) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Request missing ephemeral x25519_pubkey required to seal vault blob",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        const service = rec.scope.replace(/^vault:/i, "").trim().toLowerCase();
+        if (!VAULT_SERVICE_RE.test(service)) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: "Invalid vault service name in scope",
+            }),
+            400,
+            securityHeaders,
+          );
+        }
+        const obj = await env.DIALTONE_REGISTRY.get(`vault/${service}.bin`);
+        if (!obj) {
+          return htmlResp(
+            renderGrantConfirmPage({
+              valid: false,
+              error: `Vault blob for '${service}' not found in R2`,
+            }),
+            404,
+            securityHeaders,
+          );
+        }
+        const rawBytes = new Uint8Array(await obj.arrayBuffer());
+        const sealed = await sealAuthBox1(rec.x25519_pubkey, rawBytes);
+        rec.sealed_payload_b64 = b64Encode(sealed);
       }
 
       // Keep pickup window short when carrying sealed token; otherwise keep for lease TTL.
@@ -1054,6 +1312,7 @@ export async function handleGrantsRoute(opts: {
         scope: rec.scope,
         expires_at: rec.expires_at,
         ...(rec.lease ? { lease: rec.lease } : {}),
+        ...(rec.admin_lease ? { admin_lease: rec.admin_lease } : {}),
         ...(sealed ? { sealed_payload_b64: sealed } : {}),
       },
       200,
