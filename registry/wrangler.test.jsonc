@@ -17,6 +17,9 @@
   // test.dialtone.earth runs 100% on Cloudflare Edge (KV + R2 + */10 cron + POST /api/tests/run)
   // and optional GCP VM cloud origins in MESH_ORIGINS_MAP — zero Legion/Rosie/Build-1 VPC tunnel dependency.
   "triggers": { "crons": ["*/10 * * * *"] },
+  // Mesh snapshots pushed by nodes (cloud serve --publish-mesh); one SQLite DO per channel.
+  "durable_objects": { "bindings": [{ "name": "MESH_CHANNEL", "class_name": "MeshChannelDO" }] },
+  "migrations": [{ "tag": "v1-mesh-channel", "new_sqlite_classes": ["MeshChannelDO"] }],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

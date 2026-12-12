@@ -936,6 +936,11 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 	}
 
 	apiToken, accountID := loadCloudflareDeployEnv(root)
+	client := &http.Client{Timeout: 60 * time.Second}
+	doBindings, doMigrations, doSummary, err := planWorkerDO(context.Background(), client, root, scriptName, apiToken, accountID)
+	if err != nil {
+		return fmt.Errorf("durable objects plan: %w", err)
+	}
 	if dryRun {
 		_, sha := diagGitInfo(root)
 		fmt.Fprintf(stdout, "deploy --dry-run (pure-Go Cloudflare API deployer, zero GitHub, zero Wrangler):\n")
@@ -945,13 +950,17 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 		fmt.Fprintf(stdout, "  assets_dir: %s\n", filepath.ToSlash(filepath.Join(regDir, "dist")))
 		fmt.Fprintf(stdout, "  account_id: %s\n", map[bool]string{true: accountID, false: "(set CLOUDFLARE_ACCOUNT_ID or .dialtone-earth/cloudflare-token.env)"}[accountID != ""])
 		fmt.Fprintf(stdout, "  api_token:  %s\n", map[bool]string{true: "configured", false: "(set CLOUDFLARE_API_TOKEN or .dialtone-earth/cloudflare-token.env)"}[apiToken != ""])
+		fmt.Fprintf(stdout, "  config:     %s\n", filepath.ToSlash(wranglerConfigForScript(root, scriptName)))
+		fmt.Fprintf(stdout, "  keep:       existing secret/plain_text/kv/r2/send_email/vpc_service bindings (unchanged)\n")
+		for _, line := range doSummary {
+			fmt.Fprintf(stdout, "  durable:    %s\n", line)
+		}
 		return nil
 	}
 	if apiToken == "" || accountID == "" {
 		return errors.New("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID required (in env or .dialtone-earth/cloudflare-token.env)")
 	}
 
-	client := &http.Client{Timeout: 60 * time.Second}
 	assetsJWT, _, err := uploadWorkerStaticAssetsPureGo(client, apiToken, accountID, scriptName, filepath.Join(regDir, "dist"), stdout)
 	if err != nil {
 		return fmt.Errorf("upload static assets: %w", err)
@@ -967,6 +976,16 @@ func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.
 		"main_module":        "index.mjs",
 		"compatibility_date": "2026-11-12",
 		"keep_bindings":      []string{"secret_text", "plain_text", "kv_namespace", "r2_bucket", "send_email", "vpc_service", "assets"},
+	}
+	if len(doBindings) > 0 {
+		// Durable Object namespaces are declared explicitly (not in keep_bindings) from wrangler config.
+		metaPayload["bindings"] = doBindings
+	}
+	if doMigrations != nil {
+		metaPayload["migrations"] = doMigrations
+	}
+	for _, line := range doSummary {
+		fmt.Fprintf(stdout, "deploy: %s\n", line)
 	}
 	if assetsJWT != "" {
 		metaPayload["assets"] = map[string]any{

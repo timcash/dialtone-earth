@@ -157,6 +157,11 @@ go run . tunnel status                                   # which nodes (legion, 
 go run . tunnel on --node vm-us                          # install mesh origin + tunnel replica on a node over the mesh (verifies origin before connecting)
 go run . tunnel off --node vm-us [--all] [--purge]       # remove the node from the pool (--purge = full rollback); --dry-run to preview
 go run . tunnel verify --count 10                        # tally which node answers /api/channels/metal/mesh/state
+go run . mesh keys add --node vm-us [--target test]        # per-node HMAC ingest key -> Worker secret MESH_INGEST_KEYS (never printed)
+go run . mesh publish on --node vm-us [--target test]      # node's cloud serve pushes snapshots to the MeshChannelDO (no tunnel needed)
+go run . mesh publish status [--node vm-us]                # which snapshots the Worker holds, from which node, how fresh
+go run . mesh publish preview                              # collect from the local daemon and show sizes/hashes; sends nothing
+go run . mesh snapshots off|on [--target test]             # kill switch: tunnel-only reads without a deploy
 go run . clean                                          # remove generated artifacts; retain archived run logs
 ```
 
