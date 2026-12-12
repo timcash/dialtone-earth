@@ -167,6 +167,7 @@ export async function handleGatewayRequest(
   }
 
   if (
+    url.pathname === "/join" ||
     url.pathname === "/auth/grant" ||
     url.pathname.startsWith("/api/grants/") ||
     url.pathname === "/api/vault" ||

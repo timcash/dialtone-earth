@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -438,8 +439,65 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.proxyVideoRoute(w, r, upstreamVideoPath, ttl)
 		return
 	}
+	if path == "/api/origin/invite" {
+		s.serveOriginInvite(w, r)
+		return
+	}
 
 	writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Route not allowlisted"})
+}
+
+func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Request) {
+	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
+	if channel == "" {
+		channel = "metal"
+	}
+	if !cloudSafeNodeIDRe.MatchString(channel) {
+		writeCloudJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid channel"})
+		return
+	}
+	ttl := strings.TrimSpace(r.URL.Query().Get("ttl"))
+	if ttl == "" {
+		ttl = "24h"
+	}
+	switch ttl {
+	case "15m", "30m", "1h", "2h", "6h", "12h", "24h", "48h", "72h":
+	default:
+		ttl = "24h"
+	}
+	bin := strings.TrimSpace(s.cfg.DialtoneBin)
+	if bin == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			cand := filepath.Join(home, ".dialtone", "bin", "dialtone")
+			if _, statErr := os.Stat(cand); statErr == nil {
+				bin = cand
+			}
+		}
+	}
+	if bin == "" {
+		bin = "dialtone"
+	}
+	listenAddr := strings.TrimPrefix(strings.TrimPrefix(s.cfg.MeshOrigin, "http://"), "https://")
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:8788"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "invite", "--listen", listenAddr, "--channel", channel, "--ttl", ttl, "--json")
+	out, err := cmd.Output()
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Failed to mint channel invite on origin"})
+		return
+	}
+	var parsed map[string]any
+	if json.Unmarshal(out, &parsed) != nil || parsed == nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid invite response from dialtone"})
+		return
+	}
+	parsed["ok"] = true
+	parsed["channel"] = channel
+	parsed["ttl"] = ttl
+	writeCloudJSON(w, http.StatusOK, parsed)
 }
 
 func resolveAllowlistedVideoPath(path string) (upstreamPath string, cacheTTL time.Duration, ok bool) {

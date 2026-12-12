@@ -772,4 +772,156 @@ test("R2 encrypted vault, vault_box 1-tap AUTHBOX1 delivery, admin_lease v1 sign
   assert.match(await instResp.text(), /echo dialtone/);
 });
 
+test("GET /join + channel_join requested_keys sends Email + iOS pending approval and delivers one-shot minted invite", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const kv = makeKv();
+  const edSeed = crypto.randomBytes(32);
+  const emails = [];
+  const originCalls = [];
+  const fakeInvite = "dialtone-invite-v2:eyJjaGFubmVsIjoibWV0YWwiLCJ0ZXN0IjoxfQ";
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-secret-token-12345678",
+    DIALTONE_AUTH_TOKENS: kv,
+    LEASE_SIGNING_KEY: `ed25519sec_${b64u(edSeed)}`,
+    MESH_ORIGIN_TOKEN: "mesh-origin-secret-token-9999",
+    METAL_ORIGIN_URL: "http://127.0.0.1:8795",
+    METAL_ORIGIN: {
+      fetch: async (input, init) => {
+        const reqUrl = typeof input === "string" ? input : input.url;
+        const auth = init?.headers instanceof Headers ? init.headers.get("Authorization") : init?.headers?.Authorization;
+        originCalls.push({ reqUrl, auth });
+        return new Response(
+          JSON.stringify({ ok: true, channel: "metal", invite: fakeInvite, expires_at_unix: 1_780_086_400 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    },
+  };
+  const deps = {
+    nowSec: () => 1_780_000_500,
+    sendEmail: async (msg) => {
+      emails.push(msg);
+    },
+  };
+
+  // 1. GET /join returns valid POSIX shell script with zero secrets
+  const joinRes = await handleGatewayRequest(new Request("https://dialtone.earth/join"), env, deps);
+  assert.equal(joinRes.status, 200);
+  const script = await joinRes.text();
+  assert.match(script, /^#!\/usr\/bin\/env sh/);
+  assert.match(script, /v0\.6\.10/);
+  assert.match(script, /\/api\/grants\/request/);
+  assert.match(script, /\/api\/grants\/poll/);
+  assert.doesNotMatch(script, /dialtone-invite-v2:/);
+  // Syntax check with /bin/sh -n
+  execFileSync("sh", ["-n"], { input: script });
+
+  // 2. Cloud VM submits channel_join with requested_keys (default notify="both")
+  const verifier = crypto.randomBytes(32).toString("hex");
+  const challenge = b64u(crypto.createHash("sha256").update(verifier).digest());
+  const reqRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: "d".repeat(64),
+        node_name: "codex-vm-9",
+        channel: "metal",
+        grant_type: "channel_join",
+        scope: "channel:metal",
+        requested_keys: ["metal-invite", "robot-chat", "cameras"],
+        reason: "Codex cloud VM joining metal",
+        ttl_sec: 86400,
+        code_challenge: challenge,
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(reqRes.status, 200);
+  const reqData = await reqRes.json();
+  assert.equal(reqData.email_sent, true);
+  assert.equal(emails.length, 1);
+  assert.match(emails[0].subject, /metal-invite, robot-chat, cameras/);
+  assert.match(emails[0].text, /Requested Keys: metal-invite, robot-chat, cameras/);
+  assert.match(emails[0].html, /metal-invite/);
+  assert.match(emails[0].html, /robot-chat/);
+  assert.match(emails[0].html, /cameras/);
+
+  // 3. Pending queue (used by Dialtone iOS app) shows requested_keys
+  const pendingRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/pending", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(pendingRes.status, 200);
+  const pendingData = await pendingRes.json();
+  assert.equal(pendingData.grants.length, 1);
+  assert.deepEqual(pendingData.grants[0].requested_keys, ["metal-invite", "robot-chat", "cameras"]);
+  assert.match(pendingData.grants[0].scope, /metal-invite, robot-chat, cameras/);
+
+  // 4. Confirm page displays requested keys badges
+  const clickToken = emails[0].text.match(/token=([a-f0-9]+)/)[1];
+  const confirmPage = await handleGatewayRequest(
+    new Request(`https://dialtone.earth/auth/grant?token=${clickToken}`, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+    }),
+    env,
+    deps,
+  );
+  assert.equal(confirmPage.status, 200);
+  const confirmHtml = await confirmPage.text();
+  assert.match(confirmHtml, /Requested Keys/);
+  assert.match(confirmHtml, /robot-chat/);
+
+  // 5. Tim taps Approve via Dialtone iOS app (/api/grants/decide) -> mints invite from METAL_ORIGIN
+  const decideRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: reqData.grant_id, decision: "approve" }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(decideRes.status, 200);
+  assert.equal(originCalls.length, 1);
+  assert.equal(originCalls[0].reqUrl, "http://127.0.0.1:8795/api/origin/invite?channel=metal&ttl=1h");
+  assert.equal(originCalls[0].auth, "Bearer mesh-origin-secret-token-9999");
+
+  // 6. VM polls with PKCE verifier -> gets one-shot join_invite, then immediately purged
+  const poll1 = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: reqData.grant_id, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(poll1.status, 200);
+  const pollData = await poll1.json();
+  assert.equal(pollData.status, "approved");
+  assert.equal(pollData.join_invite, fakeInvite);
+  assert.deepEqual(pollData.requested_keys, ["metal-invite", "robot-chat", "cameras"]);
+
+  const poll2 = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: reqData.grant_id, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(poll2.status, 404);
+});
+
+
 

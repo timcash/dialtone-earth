@@ -47,6 +47,12 @@ export interface GrantsEnv extends MagicLinkEnv, RbacEnv, PushEnv {
   CF_MINTER_PARENT_TOKEN?: string;
   /** Optional JSON map of scope alias -> { name, policies } allowlisted for Cloudflare child token minting. */
   CF_MINTER_POLICY_MAP?: string;
+  /** Cloudflare VPC service binding to vm-us origin bridge for minting fresh channel invites on approval. */
+  METAL_ORIGIN?: { fetch: typeof fetch };
+  /** Loopback base URL for METAL_ORIGIN (default http://127.0.0.1:8795). */
+  METAL_ORIGIN_URL?: string;
+  /** Shared Bearer token authenticating Worker -> vm-us origin calls. */
+  MESH_ORIGIN_TOKEN?: string;
 }
 
 export interface GrantsDeps extends MagicLinkDeps {
@@ -128,6 +134,8 @@ export interface GrantRecord {
   channel: string;
   grant_type: GrantType;
   scope: string;
+  /** Explicit list of keys / capabilities requested by the joining VM or agent. */
+  requested_keys?: string[];
   reason: string;
   ttl_sec: number;
   code_challenge: string;
@@ -147,6 +155,8 @@ export interface GrantRecord {
   admin_lease?: SignedAdminLease;
   /** AUTHBOX1 ciphertext sealed to the VM's ephemeral X25519 pubkey; purged immediately on pickup. */
   sealed_payload_b64?: string;
+  /** One-shot fresh dialtone-invite-v2 minted on approval for PKCE-verified channel_join pickup; purged immediately. */
+  join_invite?: string;
 }
 
 export interface ActiveGrantSummary {
@@ -1015,6 +1025,16 @@ function renderGrantApprovalEmailHtml(opts: {
 }): string {
   const { host, rec, reviewUrl } = opts;
   const ttlMin = Math.round(rec.ttl_sec / 60);
+  const reqKeys = rec.requested_keys ?? [];
+  const keysHtml =
+    reqKeys.length > 0
+      ? `<tr><td style="padding:6px 0;color:#9c9c9c;vertical-align:top;">Keys</td><td style="padding:6px 0;color:#ffffff;">${reqKeys
+          .map(
+            (k) =>
+              `<span style="display:inline-block;margin:0 6px 6px 0;padding:3px 8px;border-radius:6px;background:#242c28;border:1px solid #36d66b;color:#36d66b;font-size:12px;">${escapeHtml(k)}</span>`,
+          )
+          .join("")}</td></tr>`
+      : "";
   return `<!doctype html>
 <html lang="en">
 <body style="margin:0;padding:24px;background:#111111;color:#ececec;font-family:ui-monospace,Menlo,Consolas,monospace;">
@@ -1026,13 +1046,14 @@ function renderGrantApprovalEmailHtml(opts: {
       <tr><td style="padding:6px 0;color:#9c9c9c;">Channel</td><td style="padding:6px 0;color:#ffffff;">${escapeHtml(rec.channel)}</td></tr>
       <tr><td style="padding:6px 0;color:#9c9c9c;">Type</td><td style="padding:6px 0;color:#ffffff;">${escapeHtml(rec.grant_type)}</td></tr>
       <tr><td style="padding:6px 0;color:#9c9c9c;">Scope</td><td style="padding:6px 0;color:#ffffff;"><code>${escapeHtml(rec.scope)}</code></td></tr>
+      ${keysHtml}
       <tr><td style="padding:6px 0;color:#9c9c9c;">TTL</td><td style="padding:6px 0;color:#ffffff;">${ttlMin} min (${rec.ttl_sec}s)</td></tr>
       ${rec.reason ? `<tr><td style="padding:6px 0;color:#9c9c9c;">Reason</td><td style="padding:6px 0;color:#d4d4d4;">${escapeHtml(rec.reason)}</td></tr>` : ""}
     </table>
     <p style="margin:0 0 14px;">
       <a href="${escapeHtml(reviewUrl)}" style="display:inline-block;padding:12px 20px;background:#f4f4f4;color:#111111;text-decoration:none;border-radius:8px;font-weight:700;font-size:14px;">Review &amp; Approve on ${escapeHtml(host)}</a>
     </p>
-    <p style="margin:0;font-size:12px;color:#9c9c9c;">Opening this link shows a confirmation page (link scanners cannot auto-approve). Request expires in 10 minutes.</p>
+    <p style="margin:0;font-size:12px;color:#9c9c9c;">You can also approve or deny this directly inside the Dialtone iOS app (Approvals table). Request expires in 10 minutes.</p>
   </div>
 </body>
 </html>`;
@@ -1052,18 +1073,24 @@ function renderGrantConfirmPage(opts: {
   } else if (doneStatus === "approved") {
     body = `<h1>Approved</h1>
       <p>Temporary grant <code>${escapeHtml(rec.grant_id)}</code> for <strong>${escapeHtml(rec.node_name)}</strong> on <strong>${escapeHtml(rec.channel)}</strong> is approved (expires ${escapeHtml(rec.expires_at)}).</p>
-      <p>The waiting agent will pick up its sealed grant automatically. You can close this tab.</p>`;
+      <p>The waiting agent will pick up its fresh invite &amp; sealed keys automatically. You can close this tab.</p>`;
   } else if (doneStatus === "denied") {
     body = `<h1>Denied</h1>
       <p>Request <code>${escapeHtml(rec.grant_id)}</code> from <strong>${escapeHtml(rec.node_name)}</strong> was denied. You can close this tab.</p>`;
   } else {
     const ttlMin = Math.round(rec.ttl_sec / 60);
+    const reqKeys = rec.requested_keys ?? [];
+    const keysRow =
+      reqKeys.length > 0
+        ? `<div><dt>Requested Keys</dt><dd>${reqKeys.map((k) => `<code>${escapeHtml(k)}</code>`).join(" · ")}</dd></div>`
+        : "";
     body = `<h1>Approve Temporary Access?</h1>
       <dl class="meta">
         <div><dt>Node</dt><dd><strong>${escapeHtml(rec.node_name)}</strong> <code>${escapeHtml(rec.node_id.slice(0, 16))}...</code></dd></div>
         <div><dt>Channel</dt><dd>${escapeHtml(rec.channel)}</dd></div>
         <div><dt>Grant Type</dt><dd>${escapeHtml(rec.grant_type)}</dd></div>
         <div><dt>Scope</dt><dd><code>${escapeHtml(rec.scope)}</code></dd></div>
+        ${keysRow}
         <div><dt>Expires After</dt><dd>${ttlMin} min (${rec.ttl_sec}s)</dd></div>
         ${rec.reason ? `<div><dt>Reason</dt><dd>${escapeHtml(rec.reason)}</dd></div>` : ""}
       </dl>
@@ -1372,10 +1399,59 @@ async function commitGrantDecision(opts: {
     const rawBytes = new Uint8Array(await obj.arrayBuffer());
     const sealed = await sealAuthBox1(rec.x25519_pubkey, rawBytes);
     rec.sealed_payload_b64 = b64Encode(sealed);
+  } else if (rec.grant_type === "channel_join" && env.METAL_ORIGIN) {
+    try {
+      const originBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+      const ttlParam =
+        rec.ttl_sec >= 48 * 3600
+          ? "48h"
+          : rec.ttl_sec >= 24 * 3600
+            ? "24h"
+            : rec.ttl_sec >= 12 * 3600
+              ? "12h"
+              : rec.ttl_sec >= 2 * 3600
+                ? "2h"
+                : "1h";
+      const headers = new Headers({ Accept: "application/json" });
+      if (env.MESH_ORIGIN_TOKEN) {
+        headers.set("Authorization", `Bearer ${env.MESH_ORIGIN_TOKEN}`);
+      }
+      const invRes = await env.METAL_ORIGIN.fetch(
+        `${originBase}/api/origin/invite?channel=${encodeURIComponent(rec.channel)}&ttl=${encodeURIComponent(ttlParam)}`,
+        { method: "GET", headers },
+      );
+      if (invRes.ok) {
+        const invData = (await invRes.json()) as { invite?: string; token?: string; expires_at_unix?: number };
+        const inviteStr = String(invData.invite || invData.token || "").trim();
+        if (inviteStr.startsWith("dialtone-invite-v2:")) {
+          if (rec.x25519_pubkey) {
+            const sealed = await sealAuthBox1(
+              rec.x25519_pubkey,
+              new TextEncoder().encode(
+                JSON.stringify({
+                  channel: rec.channel,
+                  invite: inviteStr,
+                  expires_at_unix: invData.expires_at_unix ?? null,
+                  requested_keys: rec.requested_keys ?? [],
+                }),
+              ),
+            );
+            rec.sealed_payload_b64 = b64Encode(sealed);
+          } else {
+            rec.join_invite = inviteStr;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: signed lease still delivered even if origin invite bridge is temporarily unreachable.
+    }
   }
 
-  // Keep pickup window short when carrying sealed token; otherwise keep for lease TTL.
-  const kvTtl = rec.sealed_payload_b64 ? PICKUP_TTL_SEC : Math.max(PICKUP_TTL_SEC, rec.ttl_sec);
+  // Keep pickup window short when carrying sealed token or one-shot invite; otherwise keep for lease TTL.
+  const kvTtl =
+    rec.sealed_payload_b64 || rec.join_invite
+      ? PICKUP_TTL_SEC
+      : Math.max(PICKUP_TTL_SEC, rec.ttl_sec);
   await kv.put(`${GRANT_PREFIX}${rec.grant_id}`, JSON.stringify(rec), { expirationTtl: kvTtl });
 
   // Record nonsecret metadata in active channel grant index for /<channel>/admin.
@@ -1403,6 +1479,219 @@ async function commitGrantDecision(opts: {
   return { ok: true, status: "approved", rec };
 }
 
+function renderZeroFileJoinScript(origin: string): string {
+  const safeOrigin = origin.replace(/\/+$/, "");
+  return `#!/usr/bin/env sh
+# Zero-file, 1-command Dialtone cloud VM join bootstrap
+# Usage:
+#   curl -fsSL ${safeOrigin}/join | sh -s -- --node codex-vm-1 --channel metal --keys metal-invite,robot-chat,cameras
+set -eu
+
+HUB="\${DIALTONE_HUB:-${safeOrigin}}"
+CHANNEL="metal"
+NODE_NAME=""
+KEYS_CSV="metal-invite"
+REASON="Cloud VM join request"
+NOTIFY="both"
+TTL_SEC="3600"
+TIMEOUT_SEC="600"
+VERSION="\${DIALTONE_VERSION:-v0.6.10}"
+LISTEN="\${DIALTONE_LISTEN:-127.0.0.1:8788}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --node) NODE_NAME="$2"; shift 2 ;;
+    --channel) CHANNEL="$2"; shift 2 ;;
+    --keys) KEYS_CSV="$2"; shift 2 ;;
+    --reason) REASON="$2"; shift 2 ;;
+    --notify) NOTIFY="$2"; shift 2 ;;
+    --ttl) TTL_SEC="$2"; shift 2 ;;
+    --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+    --version) VERSION="$2"; shift 2 ;;
+    --listen) LISTEN="$2"; shift 2 ;;
+    --hub) HUB="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: curl -fsSL ${safeOrigin}/join | sh -s -- [--node NAME] [--channel metal] [--keys k1,k2] [--notify both|app|email] [--reason TEXT]"
+      exit 0
+      ;;
+    *) shift ;;
+  esac
+done
+
+rand_hex() {
+  n="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import secrets; print(secrets.token_hex($n))"
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$n"
+  else
+    od -An -N "$n" -tx1 /dev/urandom | tr -d ' \\n'
+  fi
+}
+
+# Disambiguate generic container hostnames (vm, localhost, sandbox, codex, ubuntu, etc.)
+if [ -z "$NODE_NAME" ]; then
+  RAW_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo vm)"
+  RAW_HOST="$(printf '%s' "$RAW_HOST" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')"
+  [ -z "$RAW_HOST" ] && RAW_HOST="vm"
+  case "$RAW_HOST" in
+    vm|localhost|sandbox|container|ubuntu|debian|alpine|codex|agent|node|worker|devbox)
+      NODE_NAME="\${RAW_HOST}-$(rand_hex 2)"
+      ;;
+    *)
+      NODE_NAME="$RAW_HOST"
+      ;;
+  esac
+fi
+
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+case "$OS" in
+  linux) ASSET_OS="linux" ;;
+  darwin) ASSET_OS="macos" ;;
+  *) echo "[dialtone-join] Unsupported OS: $OS" >&2; exit 1 ;;
+esac
+case "$ARCH" in
+  x86_64|amd64) ASSET_ARCH="x86_64" ;;
+  aarch64|arm64) ASSET_ARCH="arm64" ;;
+  *) echo "[dialtone-join] Unsupported arch: $ARCH" >&2; exit 1 ;;
+esac
+
+BIN_DIR="\${DIALTONE_BIN_DIR:-\$HOME/.dialtone/bin}"
+BIN="$BIN_DIR/dialtone"
+mkdir -p "$BIN_DIR"
+
+NEED_INSTALL=1
+if [ -x "$BIN" ]; then
+  CUR_VER="$("$BIN" --version 2>/dev/null || true)"
+  case "$CUR_VER" in
+    *"\${VERSION#v}"*) NEED_INSTALL=0 ;;
+  esac
+fi
+
+if [ "$NEED_INSTALL" = "1" ]; then
+  ASSET="dialtone-\${ASSET_OS}-\${ASSET_ARCH}"
+  DL_URL="\${HUB}/releases/dialtone/download/\${VERSION}/\${ASSET}"
+  echo "[dialtone-join] Installing dialtone \${VERSION} (\${ASSET})..."
+  TMP_BIN="$BIN.tmp.$$"
+  if curl -fsSL "$DL_URL" -o "$TMP_BIN"; then
+    chmod +x "$TMP_BIN"
+    mv "$TMP_BIN" "$BIN"
+  else
+    rm -f "$TMP_BIN"
+    echo "[dialtone-join] Release asset \${DL_URL} unavailable, falling back to \${HUB}/install.sh..."
+    curl -fsSL "\${HUB}/install.sh" | sh
+  fi
+fi
+
+# Check if already running on target channel
+if curl -fsS "http://\${LISTEN}/api/channels" 2>/dev/null | grep -q "\\"\${CHANNEL}\\""; then
+  echo "[dialtone-join] Node is already active on channel #\${CHANNEL}."
+  "$BIN" status || true
+  exit 0
+fi
+
+# Generate PKCE verifier + SHA-256 base64url challenge + node_id
+NODE_ID="$(rand_hex 32)"
+if command -v python3 >/dev/null 2>&1; then
+  PKCE_PAIR="$(python3 - <<'PY'
+import base64, hashlib, secrets
+v = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+c = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).decode().rstrip("=")
+print(v + " " + c)
+PY
+)"
+  CODE_VERIFIER="$(printf '%s' "$PKCE_PAIR" | awk '{print $1}')"
+  CODE_CHALLENGE="$(printf '%s' "$PKCE_PAIR" | awk '{print $2}')"
+elif command -v openssl >/dev/null 2>&1; then
+  CODE_VERIFIER="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\\n')"
+  CODE_CHALLENGE="$(printf '%s' "$CODE_VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=\\n')"
+else
+  echo "[dialtone-join] python3 or openssl is required for PKCE challenge generation" >&2
+  exit 1
+fi
+
+# Build JSON payload safely
+if command -v python3 >/dev/null 2>&1; then
+  REQ_JSON="$(python3 - "$NODE_ID" "$NODE_NAME" "$CHANNEL" "$KEYS_CSV" "$REASON" "$NOTIFY" "$TTL_SEC" "$CODE_CHALLENGE" <<'PY'
+import json, sys
+node_id, node_name, channel, keys_csv, reason, notify, ttl_sec, challenge = sys.argv[1:9]
+keys = [k.strip() for k in keys_csv.split(",") if k.strip()]
+print(json.dumps({
+    "node_id": node_id,
+    "node_name": node_name,
+    "channel": channel,
+    "grant_type": "channel_join",
+    "scope": f"channel:{channel}",
+    "requested_keys": keys,
+    "reason": reason,
+    "notify": notify,
+    "ttl_sec": int(ttl_sec),
+    "code_challenge": challenge,
+}))
+PY
+)"
+else
+  KEYS_JSON="$(printf '%s' "$KEYS_CSV" | awk -F',' '{printf "["; for(i=1;i<=NF;i++){if(i>1)printf ","; gsub(/^ +| +$/,"",$i); printf "\\"%s\\"", $i} printf "]"}')"
+  REQ_JSON="{\\"node_id\\":\\"\${NODE_ID}\\",\\"node_name\\":\\"\${NODE_NAME}\\",\\"channel\\":\\"\${CHANNEL}\\",\\"grant_type\\":\\"channel_join\\",\\"scope\\":\\"channel:\${CHANNEL}\\",\\"requested_keys\\":\${KEYS_JSON},\\"reason\\":\\"\${REASON}\\",\\"notify\\":\\"\${NOTIFY}\\",\\"ttl_sec\\":\${TTL_SEC},\\"code_challenge\\":\\"\${CODE_CHALLENGE}\\"}"
+fi
+
+RESP="$(curl -fsS -X POST "\${HUB}/api/grants/request" -H "Content-Type: application/json" -d "$REQ_JSON")"
+GRANT_ID="$(printf '%s' "$RESP" | sed -n 's/.*"grant_id":"\\([^"]*\\)".*/\\1/p')"
+if [ -z "$GRANT_ID" ]; then
+  echo "[dialtone-join] Failed to submit approval request: $RESP" >&2
+  exit 1
+fi
+
+echo "[dialtone-join] Approval requested (grant_id=\${GRANT_ID}, node=\${NODE_NAME}, channel=#\${CHANNEL})"
+echo "[dialtone-join] Requested keys: \${KEYS_CSV}"
+echo "[dialtone-join] Notification sent via \${NOTIFY} (Email + Dialtone iOS App). Waiting for 1-tap approval..."
+
+umask 077
+INV_FILE="$(mktemp "\${TMPDIR:-/tmp}/dialtone-join.XXXXXX")"
+trap 'rm -f "$INV_FILE"' EXIT INT TERM
+
+START_TS="$(date +%s)"
+while :; do
+  NOW_TS="$(date +%s)"
+  ELAPSED=$((NOW_TS - START_TS))
+  if [ "$ELAPSED" -ge "$TIMEOUT_SEC" ]; then
+    echo "[dialtone-join] Timed out after \${TIMEOUT_SEC}s waiting for approval." >&2
+    exit 1
+  fi
+  POLL_BODY="{\\"grant_id\\":\\"\${GRANT_ID}\\",\\"code_verifier\\":\\"\${CODE_VERIFIER}\\"}"
+  POLL_RESP="$(curl -sS -X POST "\${HUB}/api/grants/poll" -H "Content-Type: application/json" -d "$POLL_BODY" || true)"
+  STATUS="$(printf '%s' "$POLL_RESP" | sed -n 's/.*"status":"\\([^"]*\\)".*/\\1/p')"
+  case "$STATUS" in
+    approved)
+      INVITE="$(printf '%s' "$POLL_RESP" | sed -n 's/.*"join_invite":"\\([^"]*\\)".*/\\1/p')"
+      if [ -z "$INVITE" ]; then
+        echo "[dialtone-join] Approved, but no join_invite was returned (check METAL_ORIGIN on \${HUB})." >&2
+        exit 1
+      fi
+      printf '%s\\n' "$INVITE" > "$INV_FILE"
+      chmod 600 "$INV_FILE"
+      unset INVITE POLL_RESP
+      echo "[dialtone-join] Approved! Joining #\${CHANNEL} as \${NODE_NAME}..."
+      "$BIN" join "$(cat "$INV_FILE")" --node "$NODE_NAME" --listen "$LISTEN"
+      rm -f "$INV_FILE"
+      echo "[dialtone-join] Joined #\${CHANNEL} successfully. Running status check:"
+      sleep 3
+      "$BIN" status --listen "$LISTEN" || true
+      exit 0
+      ;;
+    denied|revoked|expired)
+      echo "[dialtone-join] Approval \${STATUS}." >&2
+      exit 1
+      ;;
+    *)
+      sleep 3
+      ;;
+  esac
+done
+`;
+}
+
 export async function handleGrantsRoute(opts: {
   request: Request;
   env: GrantsEnv;
@@ -1419,12 +1708,27 @@ export async function handleGrantsRoute(opts: {
   const host = url.hostname.toLowerCase();
 
   if (
+    path !== "/join" &&
     path !== "/auth/grant" &&
     !path.startsWith("/api/grants/") &&
     path !== "/api/vault" &&
     !path.startsWith("/api/vault/")
   ) {
     return null;
+  }
+
+  // 0. Zero-file, 1-command cloud VM join script:
+  //    curl -fsSL https://dialtone.earth/join | sh -s -- --node codex-vm-1 --channel metal --keys metal-invite,robot-chat,cameras
+  if (path === "/join" && (request.method === "GET" || request.method === "HEAD")) {
+    const script = renderZeroFileJoinScript(url.origin);
+    return new Response(request.method === "HEAD" ? null : script, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/x-shellscript; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...securityHeaders,
+      },
+    });
   }
 
   // 1. Public Ed25519 verifying key(s) for offline verification on dialtone nodes.
@@ -1951,6 +2255,7 @@ export async function handleGrantsRoute(opts: {
       channel?: string;
       grant_type?: string;
       scope?: string;
+      requested_keys?: string[];
       reason?: string;
       ttl_sec?: number;
       code_challenge?: string;
@@ -1971,6 +2276,15 @@ export async function handleGrantsRoute(opts: {
     const nodeName = String(body.node_name || "").trim();
     const channel = String(body.channel || "").trim().toLowerCase();
     const grantType = String(body.grant_type || "").trim() as GrantType;
+    const requestedKeys = Array.isArray(body.requested_keys)
+      ? Array.from(
+          new Set(
+            body.requested_keys
+              .map((k) => String(k || "").trim())
+              .filter((k) => /^[a-zA-Z0-9._:@/-]{1,64}$/.test(k)),
+          ),
+        ).slice(0, 16)
+      : [];
     const scope = String(body.scope || "").trim();
     const reason = String(body.reason || "").trim().slice(0, 200);
     const codeChallenge = String(body.code_challenge || "").trim();
@@ -1979,7 +2293,9 @@ export async function handleGrantsRoute(opts: {
     const adminAction = String(body.action || "").trim().toLowerCase();
     const adminMode = String(body.mode || "").trim().toLowerCase();
     const adminCmdSha256 = String(body.cmd_sha256 || "").trim().toLowerCase();
-    const notifyMode = String(body.notify || "auto").trim().toLowerCase();
+    // Default channel_join to "both" (Email AND Dialtone iOS App alert) unless explicitly overridden.
+    const defaultNotify = grantType === "channel_join" ? "both" : "auto";
+    const notifyMode = String(body.notify || defaultNotify).trim().toLowerCase();
     const rawTtl = typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec) ? Math.floor(body.ttl_sec) : 1800;
     const ttlSec = Math.max(MIN_LEASE_TTL_SEC, Math.min(MAX_LEASE_TTL_SEC, rawTtl));
 
@@ -2020,6 +2336,7 @@ export async function handleGrantsRoute(opts: {
       channel,
       grant_type: grantType,
       scope,
+      ...(requestedKeys.length > 0 ? { requested_keys: requestedKeys } : {}),
       reason,
       ttl_sec: ttlSec,
       code_challenge: codeChallenge,
@@ -2053,6 +2370,7 @@ export async function handleGrantsRoute(opts: {
     }
 
     const ttlMin = Math.max(1, Math.round(ttlSec / 60));
+    const keysSummary = requestedKeys.length > 0 ? `Keys: ${requestedKeys.join(", ")}` : `Scope: ${scope}`;
     const pushResult =
       notifyMode === "email"
         ? { attempted: 0, delivered: 0, prefer_app_only: false, apns_configured: isApnsConfigured(env), errors: [] }
@@ -2062,14 +2380,14 @@ export async function handleGrantsRoute(opts: {
             payload: {
               kind: "grant",
               title: `Approve ${grantType} (${ttlMin}m)`,
-              subtitle: `${nodeName} on ${channel}`,
-              body: reason ? `${scope} — ${reason}` : `Scope: ${scope}`,
+              subtitle: `${nodeName} on #${channel}`,
+              body: reason ? `${keysSummary} — ${reason}` : keysSummary,
               badge: 1,
               grant_id: grantId,
               node_name: nodeName,
               channel,
               grant_type: grantType,
-              scope,
+              scope: requestedKeys.length > 0 ? `${scope} [${requestedKeys.join(", ")}]` : scope,
               ttl_sec: ttlSec,
               reason,
             },
@@ -2088,13 +2406,17 @@ export async function handleGrantsRoute(opts: {
       await sendGrantEmail(env, deps, {
         from: { email: fromEmail, name: "dialtone.earth" },
         to: ownerEmail,
-        subject: `Approve ${grantType} (${channel}): ${nodeName} -> ${scope}`,
+        subject:
+          requestedKeys.length > 0
+            ? `Approve ${grantType} (#${channel}): ${nodeName} [${requestedKeys.join(", ")}]`
+            : `Approve ${grantType} (${channel}): ${nodeName} -> ${scope}`,
         text: [
           `Temporary access request on ${host}`,
           `Node: ${nodeName} (${nodeId})`,
           `Channel: ${channel}`,
           `Type: ${grantType}`,
           `Scope: ${scope}`,
+          requestedKeys.length > 0 ? `Requested Keys: ${requestedKeys.join(", ")}` : "",
           `TTL: ${ttlSec}s`,
           reason ? `Reason: ${reason}` : "",
           "",
@@ -2143,7 +2465,13 @@ export async function handleGrantsRoute(opts: {
         node_name: rec.node_name,
         channel: rec.channel,
         grant_type: rec.grant_type,
-        scope: rec.scope,
+        scope:
+          rec.requested_keys && rec.requested_keys.length > 0
+            ? `${rec.scope} [${rec.requested_keys.join(", ")}]`
+            : rec.scope,
+        ...(rec.requested_keys && rec.requested_keys.length > 0
+          ? { requested_keys: rec.requested_keys }
+          : {}),
         reason: rec.reason,
         ttl_sec: rec.ttl_sec,
         status: rec.status,
@@ -2359,8 +2687,9 @@ export async function handleGrantsRoute(opts: {
       return jsonResp({ status: rec.status, grant_id: rec.grant_id }, 200, securityHeaders);
     }
 
-    // One-shot delivery: purge sealed ciphertext from KV immediately on pickup.
+    // One-shot delivery: purge sealed ciphertext and one-shot invite from KV immediately on pickup.
     const sealed = rec.sealed_payload_b64;
+    const joinInvite = rec.join_invite;
     await kv.delete(`${GRANT_PREFIX}${grantId}`);
 
     return jsonResp(
@@ -2372,10 +2701,14 @@ export async function handleGrantsRoute(opts: {
         channel: rec.channel,
         grant_type: rec.grant_type,
         scope: rec.scope,
+        ...(rec.requested_keys && rec.requested_keys.length > 0
+          ? { requested_keys: rec.requested_keys }
+          : {}),
         expires_at: rec.expires_at,
         ...(rec.lease ? { lease: rec.lease } : {}),
         ...(rec.admin_lease ? { admin_lease: rec.admin_lease } : {}),
         ...(sealed ? { sealed_payload_b64: sealed } : {}),
+        ...(joinInvite ? { join_invite: joinInvite } : {}),
       },
       200,
       securityHeaders,
@@ -2429,6 +2762,7 @@ export async function handleGrantsRoute(opts: {
         rec.revoked_at = nowIso;
         rec.revoked_by = admin;
         delete rec.sealed_payload_b64;
+        delete rec.join_invite;
         await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PICKUP_TTL_SEC });
       }
     }
