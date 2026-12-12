@@ -1331,6 +1331,56 @@ export async function runCloudEndToEndSuite(
   );
 
   await runHttpCheck(
+    "http.dialtone.releases_latest",
+    "dialtone.earth /releases/dialtone/latest 302",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/releases/dialtone/latest",
+    (resp) => {
+      if (resp.status !== 302) return `expected 302, got HTTP ${resp.status}`;
+      const loc = resp.headers.get("location") || "";
+      if (!/\/releases\/dialtone\/tag\/v[0-9]+\.[0-9]+\.[0-9]+/.test(loc)) {
+        return `unexpected redirect target: ${loc}`;
+      }
+      return null;
+    },
+  );
+
+  await runHttpCheck(
+    "http.dialtone.vault_gate",
+    "dialtone.earth /api/vault/services 401 gate",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/api/vault/services",
+    (resp) => (resp.status === 401 ? null : `expected 401, got HTTP ${resp.status}`),
+  );
+
+  await runHttpCheck(
+    "http.dialtone.grants_gate",
+    "dialtone.earth /api/grants/active 401 gate",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/api/grants/active",
+    (resp) => (resp.status === 401 ? null : `expected 401, got HTTP ${resp.status}`),
+  );
+
+  await runHttpCheck(
+    "http.test.grants_pubkey",
+    "test.dialtone.earth /api/grants/pubkey",
+    [],
+    "https://test.dialtone.earth/api/grants/pubkey",
+    (resp, body) => {
+      if (resp.status !== 200) return `HTTP ${resp.status}`;
+      try {
+        const parsed = JSON.parse(body) as { pubkey?: string };
+        if (!parsed.pubkey || !parsed.pubkey.startsWith("ed25519:")) {
+          return "missing ed25519 pubkey";
+        }
+        return null;
+      } catch {
+        return "invalid JSON";
+      }
+    },
+  );
+
+  await runHttpCheck(
     "http.metal.home",
     "metal.dialtone.earth homepage",
     [],

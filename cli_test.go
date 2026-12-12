@@ -139,6 +139,54 @@ func TestDialtoneEarthOriginBridge(t *testing.T) {
 	runToolInDir(t, "registry", "node", "--test", "tests/origin-bridge.test.mjs")
 }
 
+func TestDialtoneEarthGrantsAndVaultWorker(t *testing.T) {
+	runToolInDir(t, "registry", "node", "--test", "tests/grants.test.mjs")
+}
+
+func TestDialtoneEarthMeshSnapshotsDO(t *testing.T) {
+	runToolInDir(t, "registry", "node", "--test", "tests/mesh-snapshots.test.mjs")
+}
+
+func TestDialtoneEarthPlatformRBAC(t *testing.T) {
+	runToolInDir(t, "registry", "node", "--test", "tests/platform.test.mjs")
+}
+
+func TestDialtoneEarthBootstrapInvites(t *testing.T) {
+	runToolInDir(t, "registry", "node", "--test", "tests/bootstrap.test.mjs")
+}
+
+func TestDialtoneEarthAgentLogin(t *testing.T) {
+	runToolInDir(t, "registry", "node", "--test", "tests/agent-login.test.mjs")
+}
+
+func TestDialtoneAuthPlugin(t *testing.T) {
+	runTool(t, "go", "test", "./cmd/dialtone-auth")
+}
+
+func TestDialtoneCoreLeaseAndManifestRust(t *testing.T) {
+	root, err := projectRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialtoneDir := filepath.Join(filepath.Dir(root), "dialtone")
+	if _, err := os.Stat(filepath.Join(dialtoneDir, "Cargo.toml")); err != nil {
+		t.Skip("sibling ../dialtone checkout not present")
+	}
+	runToolInDir(t, filepath.Join("..", "dialtone"), "cargo", "test", "--lib", "--", "lease::", "admin_lease::", "channel_manifest::", "update::", "plugin::")
+}
+
+func TestDialtoneShellPluginSuite(t *testing.T) {
+	root, err := projectRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellDir := filepath.Join(filepath.Dir(root), "dialtone-shell")
+	if _, err := os.Stat(filepath.Join(shellDir, "Cargo.toml")); err != nil {
+		t.Skip("sibling ../dialtone-shell checkout not present")
+	}
+	runToolInDir(t, filepath.Join("..", "dialtone-shell"), "cargo", "test")
+}
+
 func TestLintAllSources(t *testing.T) {
 	runAction(t, "lint")
 }

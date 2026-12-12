@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "test": "node --test tests/networks.test.mjs tests/security-headers.test.mjs tests/simulation.test.mjs tests/gateway.test.mjs tests/agent-login.test.mjs tests/origin-bridge.test.mjs tests/mesh-snapshots.test.mjs tests/metal-ui-e2e.test.mjs",
+    "test": "node --test tests/networks.test.mjs tests/security-headers.test.mjs tests/simulation.test.mjs tests/gateway.test.mjs tests/agent-login.test.mjs tests/origin-bridge.test.mjs tests/mesh-snapshots.test.mjs tests/grants.test.mjs tests/registry.test.mjs tests/platform.test.mjs tests/bootstrap.test.mjs tests/owner-access.test.mjs tests/diagnostics.test.mjs tests/metal-ui-e2e.test.mjs",
     "test:live": "node scripts/qa-live-browser.mjs",
     "test:live:headed": "node scripts/qa-live-browser.mjs --headed",
     "build": "tsc --noEmit && vite build",

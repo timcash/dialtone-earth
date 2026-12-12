@@ -274,6 +274,18 @@ test("scheduled HTTP-only diagnostics cron runs read-only GET checks and persist
     if (u === "https://dialtone.earth/api/bootstrap/health") {
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
+    if (u === "https://dialtone.earth/releases/dialtone/latest") {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://dialtone.earth/releases/dialtone/tag/v0.6.6" },
+      });
+    }
+    if (u === "https://dialtone.earth/api/vault/services" || u === "https://dialtone.earth/api/grants/active") {
+      return new Response(JSON.stringify({ error: "auth required" }), { status: 401 });
+    }
+    if (u === "https://test.dialtone.earth/api/grants/pubkey") {
+      return new Response(JSON.stringify({ pubkey: `ed25519:${"a".repeat(64)}` }), { status: 200 });
+    }
     if (u === "https://metal.dialtone.earth/") {
       return new Response('<html><div id="app"></div></html>', { status: 200 });
     }
