@@ -289,10 +289,16 @@ export async function handleGatewayRequest(
   const isUserUiConfigMutation =
     url.pathname === "/api/user/ui-config" &&
     (request.method === "PUT" || request.method === "DELETE");
+  const isVideoControlMutation =
+    request.method === "POST" &&
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop))$/.test(
+      url.pathname,
+    );
 
   if (
     !isPresenceUpdate &&
     !isUserUiConfigMutation &&
+    !isVideoControlMutation &&
     request.method !== "GET" &&
     request.method !== "HEAD"
   ) {
