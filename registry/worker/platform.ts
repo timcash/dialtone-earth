@@ -13,20 +13,26 @@ import {
 } from "./lanes.ts";
 import {
   canAdminChannel,
+  canAdminRepo,
   canEditPlatform,
   canViewChannel,
   deletePkceSession,
   getPkceSession,
+  hasAnyRepoAccess,
   hasTestWorkbenchAccess,
   isSiteSuperuser,
   isValidChannelSlug,
   isValidEmail,
+  isValidRepoPermissionTarget,
+  isValidRepoRole,
   isValidRole,
   listUserChannels,
+  listUserRepos,
   loadCliDevices,
   loadRbacState,
   mintCliDeviceToken,
   normalizeEmail,
+  normalizeRepoTarget,
   putPkceSession,
   randomTokenHex,
   revokeCliDeviceById,
@@ -38,8 +44,16 @@ import {
   type RbacChannel,
   type RbacRole,
   type RbacState,
+  type RepoPermission,
+  type RepoRole,
 } from "./rbac.ts";
-import { handleRegistryRoute, renderOwnerCodePortal } from "./registry.ts";
+import {
+  handleRegistryRoute,
+  listHostedCodeRepos,
+  listHostedPluginNames,
+  renderOwnerCodePortal,
+  type StoredRepoRecord,
+} from "./registry.ts";
 import {
   deepRedact,
   handleMeshIngest,
@@ -184,14 +198,16 @@ async function sendPlatformEmail(
   env: GatewayEnv,
   deps: GatewayDeps,
   payload: SendEmailPayload,
-): Promise<void> {
+): Promise<boolean> {
   if (deps.sendEmail) {
     await deps.sendEmail(payload);
-    return;
+    return true;
   }
   if (env.SEND_EMAIL) {
     await env.SEND_EMAIL.send(payload);
+    return true;
   }
+  return false;
 }
 
 function renderOneCommandBootstrapSh(origin: string): string {
@@ -386,6 +402,9 @@ function renderAdminHtml(opts: {
   allChannels: RbacChannel[];
   devices: Array<{ device_id: string; email: string; device_name: string; channel: string; created_at: string }>;
   grants: ActiveGrantSummary[];
+  hostedRepos: StoredRepoRecord[];
+  hostedPlugins: string[];
+  repoPermissions: RepoPermission[];
   actorEmail: string;
 }): string {
   const slug = opts.channel.slug;
@@ -430,6 +449,89 @@ function renderAdminHtml(opts: {
       </tr>`,
     )
     .join("");
+
+  const permsByRepo = new Map<string, number>();
+  for (const p of opts.repoPermissions) {
+    permsByRepo.set(p.repo, (permsByRepo.get(p.repo) || 0) + 1);
+  }
+  const selectableRepoSlugs = Array.from(
+    new Set([
+      ...opts.hostedRepos.map((r) => r.name),
+      ...opts.hostedPlugins.map((p) => (p.startsWith("dialtone-") || p === "dialtone" ? p : `dialtone-${p}`)),
+      ...opts.repoPermissions.map((p) => p.repo).filter((r) => r !== "*"),
+    ]),
+  ).sort();
+
+  const hostedRepoRows = opts.hostedRepos
+    .map((r) => {
+      const collabCount = permsByRepo.get(r.name) || 0;
+      return `<tr>
+        <td data-label="REPO / PLUGIN"><code>${escapeHtml(r.name)}</code></td>
+        <td data-label="BRANCH">${escapeHtml(r.default_branch || "main")}</td>
+        <td data-label="HEAD"><code>${escapeHtml((r.head_sha || "").slice(0, 10) || "-")}</code></td>
+        <td data-label="COLLABORATORS">${collabCount}</td>
+        <td data-label="UPDATED" class="muted">${escapeHtml(r.updated_at || "")}</td>
+        <td class="action-cell"><a class="link" href="/dialtone/code">Open Code</a></td>
+      </tr>`;
+    })
+    .join("");
+
+  const repoPermRows = opts.repoPermissions
+    .map(
+      (p) => `<tr>
+        <td data-label="EMAIL"><code>${escapeHtml(p.email)}</code></td>
+        <td data-label="REPO / PLUGIN"><code>${escapeHtml(p.repo === "*" ? "* (all repos & plugins)" : p.repo)}</code></td>
+        <td data-label="PERMISSION"><strong>${escapeHtml(p.role.toUpperCase())}</strong></td>
+        <td data-label="ADDED BY" class="muted">${escapeHtml(p.added_by)}</td>
+        <td class="action-cell"><button class="rm-repo-perm secondary" data-email="${escapeHtml(p.email)}" data-repo="${escapeHtml(p.repo)}">Revoke</button></td>
+      </tr>`,
+    )
+    .join("");
+
+  const repoCheckboxes = [
+    `<label class="check-row"><input type="checkbox" name="repo_choice" value="*" /> <code>* (all repos &amp; plugins)</code></label>`,
+    ...selectableRepoSlugs.map(
+      (r) =>
+        `<label class="check-row"><input type="checkbox" name="repo_choice" value="${escapeHtml(r)}" /> <code>${escapeHtml(r)}</code></label>`,
+    ),
+  ].join("");
+
+  const reposAccessSection = opts.isSuperuserPage
+    ? `<section class="card">
+        <h2>HOSTED CODE &amp; PLUGIN REPOSITORIES (ZERO-GITHUB)</h2>
+        <p class="muted">All Dialtone core &amp; plugin git repositories hosted on <code>dialtone.earth</code>. Invite collaborators by email below and grant scoped <code>read</code>, <code>write</code>, or <code>admin</code> access per plugin.</p>
+        <div class="table-wrap">
+        <table class="mobile-cards">
+          <thead><tr><th>REPO / PLUGIN</th><th>BRANCH</th><th>HEAD</th><th>COLLABORATORS</th><th>UPDATED</th><th>CODE</th></tr></thead>
+          <tbody>${hostedRepoRows || '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No hosted repositories yet. Push with <code>dialtone-earth code push --repo dialtone</code>.</td></tr>'}</tbody>
+        </table>
+        </div>
+        <h3 style="margin:14px 0 6px;font-size:12px;letter-spacing:0.06em;">COLLABORATOR PERMISSIONS</h3>
+        <div class="table-wrap">
+        <table class="mobile-cards">
+          <thead><tr><th>EMAIL</th><th>REPO / PLUGIN</th><th>PERMISSION</th><th>ADDED BY</th><th>ACTION</th></tr></thead>
+          <tbody>${repoPermRows || '<tr class="empty-row"><td colspan="5" class="muted empty-cell">Only site superusers currently have repository access. Invite collaborators below.</td></tr>'}</tbody>
+        </table>
+        </div>
+        <h3 style="margin:14px 0 6px;font-size:12px;letter-spacing:0.06em;">INVITE BY EMAIL &amp; ASSIGN PLUGIN PERMISSIONS</h3>
+        <form id="repo-invite-form">
+          <div class="inline-form">
+            <input name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" placeholder="collaborator@example.com" required />
+            <select name="role" aria-label="Repository permission">
+              <option value="write" selected>write (clone, pull, push &amp; publish plugin)</option>
+              <option value="read">read (clone &amp; pull only)</option>
+              <option value="admin">admin (write + manage plugin collaborators)</option>
+            </select>
+            <input name="custom_repos" autocapitalize="none" autocorrect="off" placeholder="extra repo slugs (comma-separated, optional)" />
+          </div>
+          <div class="inline-form" style="margin-top:8px;">${repoCheckboxes}</div>
+          <div class="inline-form" style="margin-top:10px;">
+            <label class="check-row"><input type="checkbox" name="send_invite" checked /> <span>Send email invitation with 1-tap login &amp; clone/push instructions</span></label>
+            <button type="submit">Invite &amp; Assign Permissions</button>
+          </div>
+        </form>
+      </section>`
+    : "";
 
   const channelsSection = opts.isSuperuserPage
     ? `<section class="card">
@@ -494,6 +596,7 @@ function renderAdminHtml(opts: {
       <button type="submit">Add / Update Member</button>
     </form>
   </section>
+  ${reposAccessSection}
   ${channelsSection}
   <section class="card">
     <h2>CHANNEL CLOUD ORIGINS (GOOGLE VMs / TUNNELS)</h2>
@@ -545,6 +648,28 @@ function renderAdminHtml(opts: {
   });
   document.querySelectorAll('.rm-member').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/' + encodeURIComponent(slug) + '/members?email=' + encodeURIComponent(b.dataset.email), 'DELETE'));
+  });
+  document.getElementById('repo-invite-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const fd = new FormData(form);
+    const chosen = Array.from(form.querySelectorAll('input[name="repo_choice"]:checked')).map((el) => el.value);
+    const custom = String(fd.get('custom_repos') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const repos = Array.from(new Set([...chosen, ...custom]));
+    if (repos.length === 0) {
+      msg.style.color = '#ef4136';
+      msg.textContent = 'Select at least one repository or plugin (or enter a repo slug).';
+      return;
+    }
+    postJson('/api/admin/dialtone/repos', 'POST', {
+      email: fd.get('email'),
+      role: fd.get('role'),
+      repos,
+      send_invite: fd.get('send_invite') === 'on',
+    });
+  });
+  document.querySelectorAll('.rm-repo-perm').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/admin/dialtone/repos?email=' + encodeURIComponent(b.dataset.email) + '&repo=' + encodeURIComponent(b.dataset.repo), 'DELETE'));
   });
   document.querySelectorAll('.rm-grant').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/grants/revoke', 'POST', {
@@ -812,7 +937,8 @@ export async function handlePlatformRoute({
     const allowed =
       isSiteSuperuser(env, rbac, email) ||
       canViewChannel(env, rbac, email, channel) ||
-      Object.values(rbac.channels).some((ch) => Boolean(ch.members?.[email]));
+      Object.values(rbac.channels).some((ch) => Boolean(ch.members?.[email])) ||
+      hasAnyRepoAccess(env, rbac, email);
 
     if (allowed) {
       await putPkceSession(kv, {
@@ -937,6 +1063,7 @@ export async function handlePlatformRoute({
         is_superuser: isSiteSuperuser(env, rbac, device.email),
         test_access: hasTestWorkbenchAccess(env, rbac, device.email),
         channels: listUserChannels(env, rbac, device.email),
+        repos: listUserRepos(env, rbac, device.email),
       },
       200,
       securityHeaders,
@@ -959,6 +1086,7 @@ export async function handlePlatformRoute({
         can_edit: ident.canEdit,
         test_access: ident.testAccess,
         channels: ident.channels,
+        repos: listUserRepos(env, rbac, ident.email),
       },
       200,
       securityHeaders,
@@ -992,7 +1120,7 @@ export async function handlePlatformRoute({
   }
 
   // --- 4. Admin APIs (/api/admin/<channel>/*) ---
-  const adminApiMatch = /^\/api\/admin\/([a-z0-9][a-z0-9-]{0,31})\/(members|origins|devices|channels)$/.exec(path);
+  const adminApiMatch = /^\/api\/admin\/([a-z0-9][a-z0-9-]{0,31})\/(members|origins|devices|channels|repos)$/.exec(path);
   if (adminApiMatch) {
     const targetSlug = adminApiMatch[1];
     const resource = adminApiMatch[2];
@@ -1001,6 +1129,188 @@ export async function handlePlatformRoute({
     if (!ident.authenticated) {
       return jsonResp({ error: "Sign-in required" }, 401, securityHeaders);
     }
+
+    if (resource === "repos") {
+      if (targetSlug !== SUPERUSER_CHANNEL) {
+        return jsonResp({ error: "Repository permissions are managed via /api/admin/dialtone/repos" }, 400, securityHeaders);
+      }
+      const repoMap = rbac.repos || {};
+      const flattenPerms = (): RepoPermission[] => {
+        const out: RepoPermission[] = [];
+        for (const [repoSlug, members] of Object.entries(repoMap)) {
+          for (const perm of Object.values(members || {})) {
+            out.push({ ...perm, repo: repoSlug });
+          }
+        }
+        return out.sort((a, b) => a.email.localeCompare(b.email) || a.repo.localeCompare(b.repo));
+      };
+
+      if (request.method === "GET") {
+        if (!ident.isSuperuser && !Object.keys(repoMap).some((r) => canAdminRepo(env, rbac, ident.email, r))) {
+          return jsonResp({ error: "Forbidden: site superuser or repository admin required" }, 403, securityHeaders);
+        }
+        const [hostedRepos, hostedPlugins] = await Promise.all([
+          listHostedCodeRepos(kv),
+          listHostedPluginNames(kv),
+        ]);
+        const allPerms = flattenPerms();
+        const visiblePerms = ident.isSuperuser
+          ? allPerms
+          : allPerms.filter((p) => canAdminRepo(env, rbac, ident.email, p.repo));
+        const visibleRepos = ident.isSuperuser
+          ? hostedRepos
+          : hostedRepos.filter((r) => canAdminRepo(env, rbac, ident.email, r.name));
+        return jsonResp(
+          {
+            repos: visibleRepos.map((r) => ({
+              name: r.name,
+              default_branch: r.default_branch,
+              head_sha: r.head_sha,
+              head_subject: r.head_subject,
+              updated_at: r.updated_at,
+              tags: r.tags,
+            })),
+            plugins: hostedPlugins,
+            permissions: visiblePerms,
+          },
+          200,
+          securityHeaders,
+        );
+      }
+
+      if (request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          email?: string;
+          repo?: string;
+          repos?: string[];
+          role?: string;
+          send_invite?: boolean;
+        };
+        const memberEmail = normalizeEmail(String(body.email || ""));
+        const role = String(body.role || "write").trim().toLowerCase();
+        const rawRepos = Array.isArray(body.repos)
+          ? body.repos
+          : body.repo
+            ? [body.repo]
+            : [];
+        const targets = Array.from(
+          new Set(rawRepos.map((r) => normalizeRepoTarget(String(r || ""))).filter(Boolean)),
+        );
+        if (!isValidEmail(memberEmail) || !isValidRepoRole(role) || targets.length === 0) {
+          return jsonResp(
+            { error: "Valid email, role (read|write|admin), and at least one repo/plugin slug are required" },
+            400,
+            securityHeaders,
+          );
+        }
+        for (const t of targets) {
+          if (!isValidRepoPermissionTarget(t)) {
+            return jsonResp({ error: `Invalid repository/plugin target: ${t}` }, 400, securityHeaders);
+          }
+          if (!ident.isSuperuser && (t === "*" || !canAdminRepo(env, rbac, ident.email, t))) {
+            return jsonResp(
+              { error: `Forbidden: admin permission on '${t}' or site superuser required` },
+              403,
+              securityHeaders,
+            );
+          }
+        }
+        rbac.repos = rbac.repos || {};
+        const sendInvite = body.send_invite !== false;
+        const granted: RepoPermission[] = [];
+        for (const t of targets) {
+          rbac.repos[t] = rbac.repos[t] || {};
+          const rec: RepoPermission = {
+            email: memberEmail,
+            repo: t,
+            role: role as RepoRole,
+            added_by: ident.email,
+            updated_at: nowIso,
+            ...(sendInvite ? { invited_at: nowIso } : {}),
+          };
+          rbac.repos[t][memberEmail] = rec;
+          granted.push(rec);
+        }
+        await saveRbacState(env, rbac);
+
+        let inviteSent = false;
+        if (sendInvite) {
+          const deliveryMap = parseDeliveryMap(env.MAGIC_LINK_DELIVERY_MAP);
+          const deliverTo = deliveryMap[memberEmail] || memberEmail;
+          const fromAddr = (env.MAGIC_LINK_FROM || `login@${host}`).trim();
+          const repoLabel = targets.map((t) => (t === "*" ? "all dialtone.earth repos & plugins" : t)).join(", ");
+          const firstRepo = targets.find((t) => t !== "*") || "dialtone";
+          const codePortalUrl = `${url.origin}/dialtone/code`;
+          const pushHint =
+            role === "write" || role === "admin"
+              ? `\n  dialtone-earth code push --repo ${firstRepo} --url ${url.origin}`
+              : "";
+          inviteSent = await sendPlatformEmail(env, deps, {
+            from: { email: fromAddr, name: "dialtone.earth" },
+            to: deliverTo,
+            subject: `You were invited to ${repoLabel} on ${host} (${role})`,
+            text:
+              `${ident.email} granted ${memberEmail} '${role}' access to ${repoLabel} on ${host} (zero GitHub required).\n\n` +
+              `1. Open the code portal in your browser (sign in with your email): ${codePortalUrl}\n` +
+              `2. Or sign in and work from your CLI:\n` +
+              `  dialtone-earth auth login ${memberEmail}\n` +
+              `  dialtone-earth code clone --repo ${firstRepo} --url ${url.origin}${pushHint}\n`,
+            html:
+              `<p><strong>${escapeHtml(ident.email)}</strong> granted <strong>${escapeHtml(memberEmail)}</strong> ` +
+              `<code>${escapeHtml(role.toUpperCase())}</code> access to <code>${escapeHtml(repoLabel)}</code> on <strong>${escapeHtml(host)}</strong>.</p>` +
+              `<p><a href="${escapeHtml(codePortalUrl)}">Open Hosted Code Portal (${escapeHtml(codePortalUrl)})</a></p>` +
+              `<pre>dialtone-earth auth login ${escapeHtml(memberEmail)}\ndialtone-earth code clone --repo ${escapeHtml(firstRepo)} --url ${escapeHtml(url.origin)}${escapeHtml(pushHint)}</pre>`,
+          });
+        }
+        return jsonResp(
+          { ok: true, email: memberEmail, role, repos: targets, permissions: granted, invite_sent: inviteSent },
+          200,
+          securityHeaders,
+        );
+      }
+
+      if (request.method === "DELETE") {
+        const memberEmail = normalizeEmail(url.searchParams.get("email") || "");
+        const repoParam = normalizeRepoTarget(url.searchParams.get("repo") || "");
+        if (!isValidEmail(memberEmail)) {
+          return jsonResp({ error: "Valid email query param required" }, 400, securityHeaders);
+        }
+        rbac.repos = rbac.repos || {};
+        const removed: string[] = [];
+        if (repoParam && repoParam !== "all") {
+          if (!ident.isSuperuser && !canAdminRepo(env, rbac, ident.email, repoParam)) {
+            return jsonResp(
+              { error: `Forbidden: admin permission on '${repoParam}' or site superuser required` },
+              403,
+              securityHeaders,
+            );
+          }
+          if (rbac.repos[repoParam]?.[memberEmail]) {
+            delete rbac.repos[repoParam][memberEmail];
+            if (Object.keys(rbac.repos[repoParam]).length === 0) {
+              delete rbac.repos[repoParam];
+            }
+            removed.push(repoParam);
+          }
+        } else {
+          if (!ident.isSuperuser) {
+            return jsonResp({ error: "Forbidden: site superuser required to revoke all repos" }, 403, securityHeaders);
+          }
+          for (const repoSlug of Object.keys(rbac.repos)) {
+            if (rbac.repos[repoSlug]?.[memberEmail]) {
+              delete rbac.repos[repoSlug][memberEmail];
+              if (Object.keys(rbac.repos[repoSlug]).length === 0) {
+                delete rbac.repos[repoSlug];
+              }
+              removed.push(repoSlug);
+            }
+          }
+        }
+        await saveRbacState(env, rbac);
+        return jsonResp({ ok: true, email: memberEmail, removed }, 200, securityHeaders);
+      }
+    }
+
     if (!canAdminChannel(env, rbac, ident.email, targetSlug)) {
       return jsonResp(
         { error: `Forbidden: admin role in /${targetSlug}/admin or /dialtone/admin superuser required` },
@@ -1219,8 +1529,8 @@ export async function handlePlatformRoute({
       }
       return redirectToLogin(path, securityHeaders);
     }
-    if (!ident.isSuperuser && !ident.canEdit) {
-      return jsonResp({ error: "Forbidden: /dialtone/admin editor or admin role required" }, 403, securityHeaders);
+    if (!ident.isSuperuser && !ident.canEdit && !hasAnyRepoAccess(env, rbac, ident.email)) {
+      return jsonResp({ error: "Forbidden: repository access via /dialtone/admin required" }, 403, securityHeaders);
     }
     if (path === "/dialtone/code" || path === "/dialtone/code/") {
       return renderOwnerCodePortal(env, host, ident.email, securityHeaders);
@@ -1231,9 +1541,7 @@ export async function handlePlatformRoute({
         : `${url.origin}/api/code/dialtone-earth`;
     const proxyReq = new Request(targetApi, {
       method: request.method,
-      headers: {
-        Authorization: `Bearer ${(env.LIVE_CONTROL_TOKEN ?? "").trim()}`,
-      },
+      headers: request.headers,
     });
     return handleRegistryRoute(proxyReq, env, securityHeaders, nowSec);
   }
@@ -1289,21 +1597,37 @@ export async function handlePlatformRoute({
         securityHeaders,
       );
     }
+    const isSuperPage = slug === SUPERUSER_CHANNEL;
     const allDevices = await loadCliDevices(kv);
-    const visibleDevices =
-      slug === SUPERUSER_CHANNEL
-        ? allDevices
-        : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
+    const visibleDevices = isSuperPage
+      ? allDevices
+      : allDevices.filter((d) => d.channel === slug || Boolean(ch.members?.[d.email]));
     const allChannels = Object.values(rbac.channels).sort((a, b) => a.slug.localeCompare(b.slug));
-    const grantChannels = slug === SUPERUSER_CHANNEL ? allChannels.map((c) => c.slug) : [slug];
-    const activeGrants = await listActiveGrantsForChannels(kv, grantChannels, nowSec);
+    const grantChannels = isSuperPage ? allChannels.map((c) => c.slug) : [slug];
+    const [activeGrants, hostedRepos, hostedPlugins] = await Promise.all([
+      listActiveGrantsForChannels(kv, grantChannels, nowSec),
+      isSuperPage ? listHostedCodeRepos(kv) : Promise.resolve([]),
+      isSuperPage ? listHostedPluginNames(kv) : Promise.resolve([]),
+    ]);
+    const repoPermissions: RepoPermission[] = [];
+    if (isSuperPage) {
+      for (const [repoSlug, members] of Object.entries(rbac.repos || {})) {
+        for (const perm of Object.values(members || {})) {
+          repoPermissions.push({ ...perm, repo: repoSlug });
+        }
+      }
+      repoPermissions.sort((a, b) => a.email.localeCompare(b.email) || a.repo.localeCompare(b.repo));
+    }
     return htmlResp(
       renderAdminHtml({
         channel: ch,
-        isSuperuserPage: slug === SUPERUSER_CHANNEL,
+        isSuperuserPage: isSuperPage,
         allChannels,
         devices: visibleDevices,
         grants: activeGrants,
+        hostedRepos,
+        hostedPlugins,
+        repoPermissions,
         actorEmail: ident.email,
       }),
       200,

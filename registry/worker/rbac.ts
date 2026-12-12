@@ -3,6 +3,7 @@ import { parseAllowlistMap } from "./auth.ts";
 import { getOwnerEmail } from "./live.ts";
 
 export type RbacRole = "admin" | "editor" | "viewer";
+export type RepoRole = "admin" | "write" | "read";
 
 export interface RbacMember {
   email: string;
@@ -10,6 +11,15 @@ export interface RbacMember {
   test_access?: boolean;
   added_by: string;
   updated_at: string;
+}
+
+export interface RepoPermission {
+  email: string;
+  repo: string;
+  role: RepoRole;
+  added_by: string;
+  updated_at: string;
+  invited_at?: string;
 }
 
 export interface RbacChannel {
@@ -22,6 +32,8 @@ export interface RbacChannel {
 
 export interface RbacState {
   channels: Record<string, RbacChannel>;
+  /** Per-repo/plugin collaborator permissions: repo slug (or "*") -> email -> RepoPermission. */
+  repos?: Record<string, Record<string, RepoPermission>>;
 }
 
 export interface CliDeviceRecord {
@@ -107,6 +119,50 @@ export function isValidRole(raw: string): raw is RbacRole {
   return raw === "admin" || raw === "editor" || raw === "viewer";
 }
 
+const REPO_PERM_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function normalizeRepoTarget(raw: string): string {
+  const clean = raw.trim().toLowerCase();
+  if (clean === "*") return "*";
+  return clean;
+}
+
+export function isValidRepoPermissionTarget(raw: string): boolean {
+  const clean = normalizeRepoTarget(raw);
+  return clean === "*" || REPO_PERM_RE.test(clean);
+}
+
+export function isValidRepoRole(raw: string): raw is RepoRole {
+  return raw === "admin" || raw === "write" || raw === "read";
+}
+
+function repoRoleRank(role: RepoRole | null): number {
+  if (role === "admin") return 3;
+  if (role === "write") return 2;
+  if (role === "read") return 1;
+  return 0;
+}
+
+function maxRepoRole(a: RepoRole | null, b: RepoRole | null): RepoRole | null {
+  return repoRoleRank(a) >= repoRoleRank(b) ? a : b;
+}
+
+/**
+ * Resolve repo/plugin aliases so a grant on "dialtone-robot-chat" also authorizes
+ * plugin "robot-chat" (and vice-versa), while keeping "dialtone" distinct.
+ */
+export function repoAliasCandidates(target: string): string[] {
+  const clean = normalizeRepoTarget(target);
+  if (!clean || clean === "*") return ["*"];
+  const out = new Set<string>([clean]);
+  if (clean.startsWith("dialtone-") && clean.length > "dialtone-".length) {
+    out.add(clean.slice("dialtone-".length));
+  } else if (clean !== "dialtone") {
+    out.add(`dialtone-${clean}`);
+  }
+  return Array.from(out);
+}
+
 function defaultRbacState(env: RbacEnv): RbacState {
   const owner = getOwnerEmail(env);
   const nowIso = new Date().toISOString();
@@ -140,6 +196,7 @@ function defaultRbacState(env: RbacEnv): RbacState {
         updated_at: nowIso,
       },
     },
+    repos: {},
   };
 }
 
@@ -155,6 +212,33 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
       ...fallback.channels,
       ...(parsed.channels || {}),
     };
+    const repos: Record<string, Record<string, RepoPermission>> = {};
+    if (parsed.repos && typeof parsed.repos === "object") {
+      for (const [repoKey, members] of Object.entries(parsed.repos)) {
+        const normRepo = normalizeRepoTarget(repoKey);
+        if (!isValidRepoPermissionTarget(normRepo) || !members || typeof members !== "object") {
+          continue;
+        }
+        const cleanedMembers: Record<string, RepoPermission> = {};
+        for (const [emailKey, perm] of Object.entries(members)) {
+          const normEmail = normalizeEmail(perm?.email || emailKey);
+          if (!isValidEmail(normEmail) || !isValidRepoRole(String(perm?.role || ""))) {
+            continue;
+          }
+          cleanedMembers[normEmail] = {
+            email: normEmail,
+            repo: normRepo,
+            role: perm.role,
+            added_by: String(perm.added_by || "system"),
+            updated_at: String(perm.updated_at || fallback.channels[SUPERUSER_CHANNEL].updated_at),
+            ...(perm.invited_at ? { invited_at: String(perm.invited_at) } : {}),
+          };
+        }
+        if (Object.keys(cleanedMembers).length > 0) {
+          repos[normRepo] = cleanedMembers;
+        }
+      }
+    }
     // Always keep owner guaranteed in superuser channel so owner can never be locked out.
     const owner = getOwnerEmail(env);
     const superCh = channels[SUPERUSER_CHANNEL] || fallback.channels[SUPERUSER_CHANNEL];
@@ -169,7 +253,7 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
       },
     };
     channels[SUPERUSER_CHANNEL] = superCh;
-    return { channels };
+    return { channels, repos };
   } catch {
     return fallback;
   }
@@ -270,6 +354,98 @@ export function listUserChannels(
   return out;
 }
 
+export function getRepoRole(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+  repo: string,
+): RepoRole | null {
+  const clean = normalizeEmail(email);
+  const target = normalizeRepoTarget(repo);
+  if (!clean || !target) return null;
+  if (isSiteSuperuser(env, state, clean)) return "admin";
+
+  let best: RepoRole | null = null;
+  // Backwards compatibility: /dialtone/admin editors have global write access.
+  if (canEditPlatform(env, state, clean)) {
+    best = maxRepoRole(best, "write");
+  }
+  const repoMap = state.repos || {};
+  const wildcard = repoMap["*"]?.[clean]?.role ?? null;
+  best = maxRepoRole(best, wildcard);
+
+  if (target !== "*") {
+    for (const candidate of repoAliasCandidates(target)) {
+      const direct = repoMap[candidate]?.[clean]?.role ?? null;
+      best = maxRepoRole(best, direct);
+    }
+  }
+  return best;
+}
+
+export function canReadRepo(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+  repo: string,
+): boolean {
+  return getRepoRole(env, state, email, repo) !== null;
+}
+
+export function canWriteRepo(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+  repo: string,
+): boolean {
+  const role = getRepoRole(env, state, email, repo);
+  return role === "write" || role === "admin";
+}
+
+export function canAdminRepo(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+  repo: string,
+): boolean {
+  return getRepoRole(env, state, email, repo) === "admin";
+}
+
+export function listUserRepos(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+): Array<{ repo: string; role: RepoRole }> {
+  const clean = normalizeEmail(email);
+  if (!clean) return [];
+  if (isSiteSuperuser(env, state, clean)) {
+    return [{ repo: "*", role: "admin" }];
+  }
+  const merged = new Map<string, RepoRole>();
+  if (canEditPlatform(env, state, clean)) {
+    merged.set("*", "write");
+  }
+  const repoMap = state.repos || {};
+  for (const [repoKey, members] of Object.entries(repoMap)) {
+    const perm = members?.[clean];
+    if (!perm) continue;
+    const prev = merged.get(repoKey) ?? null;
+    const next = maxRepoRole(prev, perm.role);
+    if (next) merged.set(repoKey, next);
+  }
+  return Array.from(merged.entries())
+    .sort(([a], [b]) => (a === "*" ? -1 : b === "*" ? 1 : a.localeCompare(b)))
+    .map(([repo, role]) => ({ repo, role }));
+}
+
+export function hasAnyRepoAccess(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+): boolean {
+  return listUserRepos(env, state, email).length > 0;
+}
+
 export async function isEmailAllowedForHostViaRbac(
   env: RbacEnv,
   host: string,
@@ -292,10 +468,12 @@ export async function isEmailAllowedForHostViaRbac(
   if (h === "metal.dialtone.earth") {
     return canViewChannel(env, state, clean, "metal");
   }
-  // On dialtone.earth (or localhost), any user explicitly added to /dialtone/admin or any /<channel>/admin can sign in.
+  // On dialtone.earth (or localhost), any user explicitly added to /dialtone/admin,
+  // any /<channel>/admin, or granted access to any hosted repo/plugin can sign in.
   for (const ch of Object.values(state.channels)) {
     if (ch.members?.[clean]) return true;
   }
+  if (hasAnyRepoAccess(env, state, clean)) return true;
   return false;
 }
 

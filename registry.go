@@ -226,7 +226,7 @@ func runCodeList(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -276,7 +276,7 @@ func runCodeStatus(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -422,7 +422,7 @@ func runCodePush(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -459,7 +459,7 @@ func runCodePull(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -496,22 +496,35 @@ func runCodePull(args []string, stdout, stderr io.Writer) error {
 func runCodeClone(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("code clone", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", "", "Repository slug (optional; can also be passed positionally)")
 	baseURL := fs.String("url", defaultLiveSiteURL, "Registry base URL")
-	tokenFile := fs.String("token-file", "", "Path to LIVE_CONTROL_TOKEN file")
+	tokenFile := fs.String("token-file", "", "Path to CLI or LIVE_CONTROL_TOKEN file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: dialtone-earth code clone <repo> [dir]")
+	repo := strings.TrimSpace(*repoFlag)
+	var targetDir string
+	if repo != "" {
+		if fs.NArg() > 1 {
+			return errors.New("usage: dialtone-earth code clone [--repo <repo>] [dir]")
+		}
+		targetDir = repo
+		if fs.NArg() == 1 {
+			targetDir = fs.Arg(0)
+		}
+	} else {
+		if fs.NArg() < 1 || fs.NArg() > 2 {
+			return errors.New("usage: dialtone-earth code clone <repo> [dir]")
+		}
+		repo = fs.Arg(0)
+		targetDir = repo
+		if fs.NArg() == 2 {
+			targetDir = fs.Arg(1)
+		}
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
-	}
-	repo := fs.Arg(0)
-	targetDir := repo
-	if fs.NArg() == 2 {
-		targetDir = fs.Arg(1)
 	}
 	endpoint := strings.TrimRight(*baseURL, "/") + "/api/code/" + url.PathEscape(repo) + "/bundle"
 	raw, respHeaders, err := registryHTTPDo(http.MethodGet, endpoint, token, nil, nil)
@@ -667,7 +680,7 @@ func runReleaseTag(args []string, stdout, stderr io.Writer) error {
 	if tag == "" {
 		return errors.New("usage: dialtone-earth release tag <vX.Y.Z> [--notes ...] [--build] [--live [--target prod|test]]")
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -831,7 +844,7 @@ func runReleaseChannel(args []string, stdout, stderr io.Writer) error {
 		if len(pos) != 2 {
 			return errors.New("usage: dialtone-earth release channel set <channel> <vX.Y.Z> [--repo dialtone]")
 		}
-		token, err := loadLiveControlToken(*tokenFile)
+		token, err := loadPlatformAuthToken(*tokenFile)
 		if err != nil {
 			return err
 		}
@@ -862,7 +875,7 @@ func runReleaseChannel(args []string, stdout, stderr io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		token, err := loadLiveControlToken(*tokenFile)
+		token, err := loadPlatformAuthToken(*tokenFile)
 		if err != nil {
 			return err
 		}
@@ -927,7 +940,7 @@ func promoteTestReleaseChannelToLatest(baseURL, tokenFile string, stdout io.Writ
 		fmt.Fprintf(stdout, "promote: dialtone auto-update channel 'latest' is already at %s\n", latestTag)
 		return latestTag
 	}
-	token, err := loadLiveControlToken(tokenFile)
+	token, err := loadPlatformAuthToken(tokenFile)
 	if err != nil {
 		fmt.Fprintf(stdout, "promote: skipped dialtone channel promote (%v)\n", err)
 		return ""
@@ -1102,7 +1115,7 @@ func runPluginsPublish(args []string, stdout, stderr io.Writer) error {
 	if name == "" {
 		return errors.New("usage: dialtone-earth plugins publish <name> [--from-local] [--version ...] [--file ...]")
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}

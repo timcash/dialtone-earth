@@ -1,6 +1,16 @@
 import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
-import { authorizeOwnerRequest, isPublicLiveHost } from "./live.ts";
-import { verifyCliBearerToken } from "./rbac.ts";
+import { verifySessionCookie } from "./auth.ts";
+import { isPublicLiveHost } from "./live.ts";
+import {
+  canReadRepo,
+  canWriteRepo,
+  getRepoRole,
+  hasAnyRepoAccess,
+  isSiteSuperuser,
+  loadRbacState,
+  normalizeEmail,
+  verifyCliBearerToken,
+} from "./rbac.ts";
 
 export interface R2ObjectBodyLike {
   text?: () => Promise<string>;
@@ -109,9 +119,9 @@ const SHA_RE = /^[0-9a-f]{7,64}$/i;
 const PLUGIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const CHANNEL_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
-const CODE_INDEX_KEY = "registry:code:index";
-const PLUGINS_INDEX_KEY = "registry:plugins:index";
-const codeRepoKey = (repo: string) => `registry:code:repo:${repo}`;
+export const CODE_INDEX_KEY = "registry:code:index";
+export const PLUGINS_INDEX_KEY = "registry:plugins:index";
+export const codeRepoKey = (repo: string) => `registry:code:repo:${repo}`;
 const releasesIndexKey = (repo: string) => `registry:releases:index:${repo}`;
 const releaseRecordKey = (repo: string, tag: string) =>
   `registry:releases:item:${repo}:${tag}`;
@@ -120,6 +130,41 @@ const releaseChannelsIndexKey = (repo: string) =>
 const releaseChannelKey = (repo: string, channel: string) =>
   `registry:releases:channel:${repo}:${channel}`;
 const pluginRecordKey = (name: string) => `registry:plugins:item:${name}`;
+
+export async function listHostedCodeRepos(
+  kv: KvNamespaceBinding | undefined,
+): Promise<StoredRepoRecord[]> {
+  if (!kv) return [];
+  const nameSet = new Set<string>((await readJsonKv<string[]>(kv, CODE_INDEX_KEY)) ?? []);
+  if (typeof kv.list === "function") {
+    const listed = await kv.list({ prefix: "registry:code:repo:" });
+    for (const k of listed.keys || []) {
+      const repoName = k.name.slice("registry:code:repo:".length);
+      if (repoName) nameSet.add(repoName);
+    }
+  }
+  const records = await Promise.all(
+    Array.from(nameSet).map((name) => readJsonKv<StoredRepoRecord>(kv, codeRepoKey(name))),
+  );
+  return records
+    .filter((r): r is StoredRepoRecord => Boolean(r))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function listHostedPluginNames(
+  kv: KvNamespaceBinding | undefined,
+): Promise<string[]> {
+  if (!kv) return [];
+  const nameSet = new Set<string>((await readJsonKv<string[]>(kv, PLUGINS_INDEX_KEY)) ?? []);
+  if (typeof kv.list === "function") {
+    const listed = await kv.list({ prefix: "registry:plugins:item:" });
+    for (const k of listed.keys || []) {
+      const pluginName = k.name.slice("registry:plugins:item:".length);
+      if (pluginName) nameSet.add(pluginName);
+    }
+  }
+  return Array.from(nameSet).sort();
+}
 
 export interface ReleaseChannelRecord {
   repo: string;
@@ -246,24 +291,22 @@ function formatCodeBytes(bytes: number): string {
 export async function renderOwnerCodePortal(
   env: RegistryEnv,
   host: string,
-  ownerEmail: string,
+  actorEmail: string,
   securityHeaders: Record<string, string>,
 ): Promise<Response> {
   const kv = env.DIALTONE_AUTH_TOKENS;
-  const names = kv ? ((await readJsonKv<string[]>(kv, CODE_INDEX_KEY)) ?? []) : [];
-  const records = kv
-    ? (
-        await Promise.all(
-          names.map((name) => readJsonKv<StoredRepoRecord>(kv, codeRepoKey(name))),
-        )
-      ).filter((r): r is StoredRepoRecord => Boolean(r))
-    : [];
+  const rbac = await loadRbacState(env);
+  const isSuper = isSiteSuperuser(env, rbac, actorEmail);
+  const allRecords = await listHostedCodeRepos(kv);
+  const records = allRecords.filter((r) => canReadRepo(env, rbac, actorEmail, r.name));
 
   const repoCards =
     records.length === 0
-      ? `<section class="panel"><p class="muted">No private repositories pushed to Cloudflare R2 yet. Push with <code>dialtone-earth code push --repo dialtone-earth</code>.</p></section>`
+      ? `<section class="panel"><p class="muted">No hosted repositories visible for <code>${escapeCodeHtml(actorEmail)}</code> yet.${isSuper ? ' Push with <code>dialtone-earth code push --repo dialtone</code> or grant access in <a class="chip" href="/dialtone/admin">/dialtone/admin</a>.' : " Ask the site superuser to grant repository access in /dialtone/admin."}</p></section>`
       : records
           .map((repo) => {
+            const myRole = getRepoRole(env, rbac, actorEmail, repo.name) || "read";
+            const canPush = myRole === "write" || myRole === "admin";
             const branches = Object.values(repo.branches || {});
             const archives = Object.values(repo.archives || {});
             const history = (repo.history || []).slice(0, 8);
@@ -293,19 +336,23 @@ export async function renderOwnerCodePortal(
                     <code>${escapeCodeHtml((h.sha || "").slice(0, 10))}</code>
                     <span class="tag">${escapeCodeHtml(h.branch)}</span>
                     <span>${escapeCodeHtml(h.subject || "")}</span>
-                    <span class="muted">${escapeCodeHtml(h.pushed_at || "")}</span>
+                    <span class="muted">${escapeCodeHtml(h.author || "")} · ${escapeCodeHtml(h.pushed_at || "")}</span>
                   </li>`,
               )
               .join("");
+            const pushLine = canPush
+              ? `\ndialtone-earth code push --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}`
+              : "";
 
             return `
               <section class="panel">
                 <div class="panel-head">
                   <div>
-                    <span class="kicker">PRIVATE R2 REPO</span>
+                    <span class="kicker">DIALTONE.EARTH HOSTED REPO</span>
                     <h2>${escapeCodeHtml(repo.name)}</h2>
                   </div>
                   <div class="meta-right">
+                    <span class="pill-ok">ACCESS ${escapeCodeHtml(myRole.toUpperCase())}</span>
                     <span class="pill-ok">HEAD ${escapeCodeHtml((repo.head_sha || "").slice(0, 10))}</span>
                     <span class="muted">branch: ${escapeCodeHtml(repo.default_branch || "main")}</span>
                   </div>
@@ -316,9 +363,10 @@ export async function renderOwnerCodePortal(
                   ${archiveLinks}
                   <a class="chip" href="/api/code/${encodeURIComponent(repo.name)}" target="_blank" rel="noreferrer">json ↗</a>
                 </div>
-                <pre class="cmd"><code># Clone or pull directly from Cloudflare R2 (owner Bearer token required)
-dialtone-earth code pull --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}
-dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
+                <pre class="cmd"><code># Sign in once via 1-tap email (zero GitHub required)
+dialtone-earth auth login ${escapeCodeHtml(actorEmail)}
+dialtone-earth code clone --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}
+dialtone-earth code pull --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}${pushLine}</code></pre>
                 ${
                   branchRows
                     ? `<table>
@@ -364,7 +412,7 @@ dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
       .panel-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
       .panel-head h2 { margin: 2px 0 0; font-size: 18px; }
       .kicker { font-size: 10px; letter-spacing: 0.08em; color: var(--muted); }
-      .meta-right { display: flex; align-items: center; gap: 10px; font-size: 11px; }
+      .meta-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11px; }
       .subject { margin: 10px 0 12px; color: #d6d6d6; font-size: 13px; }
       .muted { color: var(--muted); font-size: 11px; }
       .actions-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
@@ -382,12 +430,12 @@ dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
     <header class="topbar">
       <div class="brand">
         <span>DIALTONE // CODE</span>
-        <span class="pill-ok">R2 PRIVATE · ${escapeCodeHtml(ownerEmail)}</span>
+        <span class="pill-ok">${records.length} REPO${records.length === 1 ? "" : "S"} · ${escapeCodeHtml(actorEmail)}</span>
       </div>
       <nav class="nav">
-        <a class="chip" href="/">test dashboard</a>
-        <a class="chip is-hi" href="/code">code</a>
-        <a class="chip" href="/logs">logs</a>
+        <a class="chip" href="/">home</a>
+        ${isSuper ? '<a class="chip" href="/dialtone/admin">superuser admin</a>' : ""}
+        <a class="chip is-hi" href="/dialtone/code">code</a>
         <a class="chip" href="/api/code" target="_blank" rel="noreferrer">api/code ↗</a>
         <a class="chip" href="/auth/logout">sign out</a>
       </nav>
@@ -403,6 +451,34 @@ dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Robots-Tag", "noindex, nofollow");
   return new Response(html, { status: 200, headers });
+}
+
+interface RegistryActor {
+  authenticated: boolean;
+  email: string;
+  status: number;
+  error?: string;
+}
+
+async function resolveRegistryActor(
+  request: Request,
+  env: RegistryEnv,
+  host: string,
+  nowSec: number,
+): Promise<RegistryActor> {
+  const authHeader = (request.headers.get("Authorization") ?? "").trim();
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const cli = await verifyCliBearerToken(request, env);
+    if (cli.valid && cli.email) {
+      return { authenticated: true, email: normalizeEmail(cli.email), status: 200 };
+    }
+    return { authenticated: false, email: "", status: 401, error: "Invalid Bearer token" };
+  }
+  const session = await verifySessionCookie(request, env, host, nowSec);
+  if (session.valid && session.subject) {
+    return { authenticated: true, email: normalizeEmail(session.subject), status: 200 };
+  }
+  return { authenticated: false, email: "", status: 401, error: "Sign-in required" };
 }
 
 export async function handleRegistryRoute(
@@ -437,54 +513,87 @@ export async function handleRegistryRoute(
   const nowIso = new Date(nowSec * 1000).toISOString();
   const host = url.hostname.toLowerCase();
 
-  const requireOwnerAuth = async (needKv = true): Promise<Response | null> => {
-    const auth = await authorizeOwnerRequest(request, env, host, nowSec);
-    if (!auth.ok) {
-      const cli = await verifyCliBearerToken(request, env);
-      if (cli.valid && (cli.isSuperuser || cli.role === "editor")) {
-        // Authorized via scoped PKCE CLI token (zero GitHub / zero shared static token required).
-      } else if (cli.valid) {
-        return jsonResp(
-          { error: "Forbidden: /dialtone/admin editor or admin role required" },
+  let cachedActor: RegistryActor | null = null;
+  const getActor = async (): Promise<RegistryActor> => {
+    if (!cachedActor) {
+      cachedActor = await resolveRegistryActor(request, env, host, nowSec);
+    }
+    return cachedActor;
+  };
+
+  let cachedRbac: Awaited<ReturnType<typeof loadRbacState>> | null = null;
+  const getRbac = async () => {
+    if (!cachedRbac) {
+      cachedRbac = await loadRbacState(env);
+    }
+    return cachedRbac;
+  };
+
+  const requireRepoAuth = async (
+    repo: string,
+    access: "read" | "write",
+    needKv = true,
+  ): Promise<{ denied: Response | null; actorEmail: string }> => {
+    const actor = await getActor();
+    if (!actor.authenticated) {
+      return {
+        denied: jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders),
+        actorEmail: "",
+      };
+    }
+    const rbac = await getRbac();
+    const allowed =
+      access === "write"
+        ? canWriteRepo(env, rbac, actor.email, repo)
+        : canReadRepo(env, rbac, actor.email, repo);
+    if (!allowed) {
+      return {
+        denied: jsonResp(
+          {
+            error: `Forbidden: ${access} permission on '${repo}' required (ask a superuser in /dialtone/admin)`,
+          },
           403,
           securityHeaders,
-        );
-      } else {
-        return jsonResp(
-          { error: auth.error || "Owner authentication required" },
-          auth.status,
-          securityHeaders,
-        );
-      }
+        ),
+        actorEmail: actor.email,
+      };
     }
     if (needKv && !kv) {
-      return jsonResp(
-        { error: "DIALTONE_AUTH_TOKENS KV binding is not configured" },
-        503,
-        securityHeaders,
-      );
+      return {
+        denied: jsonResp(
+          { error: "DIALTONE_AUTH_TOKENS KV binding is not configured" },
+          503,
+          securityHeaders,
+        ),
+        actorEmail: actor.email,
+      };
     }
-    return null;
+    return { denied: null, actorEmail: actor.email };
   };
 
   // ===========================================================================
-  // 1. PRIVATE OWNER-ONLY CODE / GIT REPOSITORY STORAGE (/api/code/*)
-  //    Only the owner (timcash@gmail.com session or owner Bearer token) may
-  //    list, inspect, clone, pull, archive, or push git repositories.
+  // 1. HOSTED CODE / GIT REPOSITORY STORAGE (/api/code/*)
+  //    Superuser (timcash@gmail.com) has admin access to all repos; invited
+  //    collaborators have per-repo/plugin read, write, or admin permissions
+  //    managed from /dialtone/admin.
   // ===========================================================================
-  if (isCode) {
-    const denied = await requireOwnerAuth(false);
-    if (denied) return denied;
-  }
-
   if (path === "/api/code" && request.method === "GET") {
+    const actor = await getActor();
+    if (!actor.authenticated) {
+      return jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders);
+    }
+    const rbac = await getRbac();
+    if (!hasAnyRepoAccess(env, rbac, actor.email)) {
+      return jsonResp(
+        { error: "Forbidden: no repository access granted via /dialtone/admin" },
+        403,
+        securityHeaders,
+      );
+    }
     if (!kv) return jsonResp({ repos: [] }, 200, securityHeaders);
-    const names = (await readJsonKv<string[]>(kv, CODE_INDEX_KEY)) ?? [];
-    const records = await Promise.all(
-      names.map((name) => readJsonKv<StoredRepoRecord>(kv, codeRepoKey(name))),
-    );
+    const records = await listHostedCodeRepos(kv);
     const repos = records
-      .filter((r): r is StoredRepoRecord => Boolean(r))
+      .filter((r) => canReadRepo(env, rbac, actor.email, r.name))
       .map((r) => ({
         name: r.name,
         default_branch: r.default_branch,
@@ -492,6 +601,7 @@ export async function handleRegistryRoute(
         head_subject: r.head_subject,
         updated_at: r.updated_at,
         tags: r.tags,
+        my_role: getRepoRole(env, rbac, actor.email, r.name),
         bundle_url: `${url.origin}/api/code/${r.name}/bundle`,
       }));
     return jsonResp({ repos }, 200, securityHeaders);
@@ -504,12 +614,16 @@ export async function handleRegistryRoute(
     if (!REPO_RE.test(repo)) {
       return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
+    const { denied, actorEmail } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
     if (!kv) return jsonResp({ error: "Repo not found" }, 404, securityHeaders);
     const rec = await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo));
     if (!rec) return jsonResp({ error: "Repo not found" }, 404, securityHeaders);
+    const rbac = await getRbac();
     return jsonResp(
       {
         ...rec,
+        my_role: getRepoRole(env, rbac, actorEmail, repo),
         bundle_url: `${url.origin}/api/code/${repo}/bundle`,
       },
       200,
@@ -520,7 +634,11 @@ export async function handleRegistryRoute(
   // PUT /api/code/<repo>/push
   const codePushMatch = /^\/api\/code\/([^/]+)\/push$/.exec(path);
   if (codePushMatch && request.method === "PUT") {
-    const denied = await requireOwnerAuth(true);
+    const repo = codePushMatch[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
     if (denied) return denied;
     if (!r2) {
       return jsonResp(
@@ -528,10 +646,6 @@ export async function handleRegistryRoute(
         503,
         securityHeaders,
       );
-    }
-    const repo = codePushMatch[1];
-    if (!REPO_RE.test(repo)) {
-      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
     const branch = cleanText(
       request.headers.get("X-Dialtone-Branch") || "main",
@@ -553,7 +667,7 @@ export async function handleRegistryRoute(
       200,
     );
     const author = cleanText(
-      request.headers.get("X-Dialtone-Author") || "dialtone-cli",
+      request.headers.get("X-Dialtone-Author") || actorEmail || "dialtone-cli",
       80,
     );
     const tag = cleanText(request.headers.get("X-Dialtone-Tag") || "", 64);
@@ -570,7 +684,14 @@ export async function handleRegistryRoute(
     const bundleKey = `code/${repo}/bundles/${sha}.bundle`;
     await r2.put(bundleKey, buf, {
       httpMetadata: { contentType: "application/octet-stream" },
-      customMetadata: { repo, branch, sha, sha256: bundleSha256, ...(shallow ? { shallow } : {}) },
+      customMetadata: {
+        repo,
+        branch,
+        sha,
+        sha256: bundleSha256,
+        pushed_by: actorEmail,
+        ...(shallow ? { shallow } : {}),
+      },
     });
 
     const existing = (await readJsonKv<StoredRepoRecord>(kv!, codeRepoKey(repo))) ?? {
@@ -618,6 +739,7 @@ export async function handleRegistryRoute(
         repo,
         branch,
         sha,
+        pushed_by: actorEmail,
         bundle_bytes: buf.byteLength,
         bundle_sha256: bundleSha256,
         bundle_url: `${url.origin}/api/code/${repo}/bundle?branch=${encodeURIComponent(branch)}`,
@@ -634,6 +756,8 @@ export async function handleRegistryRoute(
     if (!REPO_RE.test(repo)) {
       return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
+    const { denied } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
     if (!kv || !r2) {
       return jsonResp({ error: "Registry storage unavailable" }, 503, securityHeaders);
     }
@@ -679,7 +803,7 @@ export async function handleRegistryRoute(
       return jsonResp({ error: "Invalid repo or archive filename" }, 400, securityHeaders);
     }
     if (request.method === "PUT") {
-      const denied = await requireOwnerAuth(true);
+      const { denied } = await requireRepoAuth(repo, "write", true);
       if (denied) return denied;
       if (!r2) {
         return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
@@ -733,6 +857,8 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "GET") {
+      const { denied } = await requireRepoAuth(repo, "read", false);
+      if (denied) return denied;
       if (!r2) return jsonResp({ error: "R2 binding unavailable" }, 503, securityHeaders);
       const key = `code/${repo}/archives/${filename}`;
       const obj = await r2.get(key);
@@ -748,6 +874,13 @@ export async function handleRegistryRoute(
         securityHeaders,
       );
     }
+  }
+  if (isCode) {
+    const actor = await getActor();
+    if (!actor.authenticated) {
+      return jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders);
+    }
+    return jsonResp({ error: "Not found" }, 404, securityHeaders);
   }
 
   // ===========================================================================
@@ -892,7 +1025,7 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "POST" || request.method === "PUT") {
-      const denied = await requireOwnerAuth(true);
+      const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
       if (denied) return denied;
       let body: Record<string, unknown> = {};
       try {
@@ -936,7 +1069,7 @@ export async function handleRegistryRoute(
         tag: targetTag,
         sha: rel.sha || "",
         updated_at: nowIso,
-        promoted_by: cleanText(body.promoted_by || (fromChannel ? `promote:${fromChannel}` : "owner"), 80),
+        promoted_by: cleanText(body.promoted_by || (fromChannel ? `promote:${fromChannel}` : actorEmail || "owner"), 80),
       };
       await kv!.put(releaseChannelKey(repo, channel), JSON.stringify(rec));
       await addToIndex(kv!, releaseChannelsIndexKey(repo), channel);
@@ -996,7 +1129,7 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "POST" || request.method === "PUT") {
-      const denied = await requireOwnerAuth(true);
+      const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
       if (denied) return denied;
       let body: Record<string, unknown> = {};
       try {
@@ -1010,7 +1143,7 @@ export async function handleRegistryRoute(
       );
       const sha = cleanText(body.sha || existing?.sha || "", 64).toLowerCase();
       const notes = cleanText(body.notes ?? existing?.notes ?? "", 2000);
-      const publishedBy = cleanText(body.published_by || "dialtone-cli", 80);
+      const publishedBy = cleanText(body.published_by || actorEmail || "dialtone-cli", 80);
       const record: StoredReleaseRecord = {
         repo,
         tag,
@@ -1046,16 +1179,16 @@ export async function handleRegistryRoute(
   const relAssetUploadMatch =
     /^\/api\/releases\/([^/]+)\/([^/]+)\/assets\/([^/]+)$/.exec(path);
   if (relAssetUploadMatch && request.method === "PUT") {
-    const denied = await requireOwnerAuth(true);
-    if (denied) return denied;
-    if (!r2) {
-      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
-    }
     const repo = relAssetUploadMatch[1];
     const tag = relAssetUploadMatch[2];
     const asset = relAssetUploadMatch[3];
     if (!REPO_RE.test(repo) || !TAG_RE.test(tag) || !ASSET_RE.test(asset)) {
       return jsonResp({ error: "Invalid repo, tag, or asset name" }, 400, securityHeaders);
+    }
+    const { denied } = await requireRepoAuth(repo, "write", true);
+    if (denied) return denied;
+    if (!r2) {
+      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
     }
     const buf = await request.arrayBuffer();
     if (buf.byteLength === 0) {
@@ -1280,7 +1413,7 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "PUT" || request.method === "POST") {
-      const denied = await requireOwnerAuth(true);
+      const { denied } = await requireRepoAuth(name, "write", true);
       if (denied) return denied;
       let body: Record<string, unknown>;
       try {
@@ -1289,6 +1422,11 @@ export async function handleRegistryRoute(
         return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
       }
       const existing = await readJsonKv<PublicPluginRecord>(kv!, pluginRecordKey(name));
+      const declaredRepo = cleanText(body.repo || existing?.repo || name, 80);
+      if (declaredRepo && declaredRepo !== name) {
+        const repoCheck = await requireRepoAuth(declaredRepo, "write", true);
+        if (repoCheck.denied) return repoCheck.denied;
+      }
       const protocols = Array.isArray(body.protocols)
         ? body.protocols
             .map((p) => cleanText(p, 80))
@@ -1301,7 +1439,7 @@ export async function handleRegistryRoute(
         description: cleanText(body.description ?? existing?.description ?? "", 280),
         kind: cleanText(body.kind || existing?.kind || "blob-binary", 40),
         protocols,
-        repo: cleanText(body.repo || existing?.repo || name, 80),
+        repo: declaredRepo,
         iroh_ticket: cleanText(body.iroh_ticket ?? existing?.iroh_ticket ?? "", 1024),
         blake3_hash: cleanText(body.blake3_hash ?? existing?.blake3_hash ?? "", 128),
         blob_digest: cleanText(body.blob_digest ?? existing?.blob_digest ?? "", 128),
@@ -1330,15 +1468,15 @@ export async function handleRegistryRoute(
   const pluginAssetUploadMatch =
     /^\/api\/plugins\/([^/]+)\/assets\/([^/]+)$/.exec(path);
   if (pluginAssetUploadMatch && request.method === "PUT") {
-    const denied = await requireOwnerAuth(true);
-    if (denied) return denied;
-    if (!r2) {
-      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
-    }
     const name = pluginAssetUploadMatch[1].toLowerCase();
     const asset = pluginAssetUploadMatch[2];
     if (!PLUGIN_RE.test(name) || !ASSET_RE.test(asset)) {
       return jsonResp({ error: "Invalid plugin or asset name" }, 400, securityHeaders);
+    }
+    const { denied } = await requireRepoAuth(name, "write", true);
+    if (denied) return denied;
+    if (!r2) {
+      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
     }
     const buf = await request.arrayBuffer();
     if (buf.byteLength === 0) {
