@@ -805,15 +805,16 @@ test("GET /join + channel_join requested_keys sends Email + iOS pending approval
     },
   };
 
-  // 1. GET /join returns valid POSIX shell script with zero secrets
+  // 1. GET /join returns valid POSIX shell script with zero secrets and handles pretty-printed JSON
   const joinRes = await handleGatewayRequest(new Request("https://dialtone.earth/join"), env, deps);
   assert.equal(joinRes.status, 200);
   const script = await joinRes.text();
   assert.match(script, /^#!\/usr\/bin\/env sh/);
-  assert.match(script, /v0\.6\.10/);
-  assert.match(script, /\/api\/grants\/request/);
-  assert.match(script, /\/api\/grants\/poll/);
-  assert.doesNotMatch(script, /dialtone-invite-v2:/);
+  assert.match(script, /v0\.6\.11/);
+  assert.match(script, /json_get\(\)/);
+  assert.match(script, /is_channel_active_with_peers\(\)/);
+  assert.match(script, /dialtone-invite-v2:\*/);
+  assert.doesNotMatch(script, /dialtone-invite-v2:ey/);
   // Syntax check with /bin/sh -n
   execFileSync("sh", ["-n"], { input: script });
 

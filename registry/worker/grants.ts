@@ -1494,9 +1494,10 @@ KEYS_CSV="metal-invite"
 REASON="Cloud VM join request"
 NOTIFY="both"
 TTL_SEC="3600"
-TIMEOUT_SEC="600"
-VERSION="\${DIALTONE_VERSION:-v0.6.10}"
+TIMEOUT_SEC="900"
+VERSION="\${DIALTONE_VERSION:-v0.6.11}"
 LISTEN="\${DIALTONE_LISTEN:-127.0.0.1:8788}"
+FORCE_JOIN="0"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -1510,8 +1511,9 @@ while [ "$#" -gt 0 ]; do
     --version) VERSION="$2"; shift 2 ;;
     --listen) LISTEN="$2"; shift 2 ;;
     --hub) HUB="$2"; shift 2 ;;
+    --force) FORCE_JOIN="1"; shift 1 ;;
     -h|--help)
-      echo "Usage: curl -fsSL ${safeOrigin}/join | sh -s -- [--node NAME] [--channel metal] [--keys k1,k2] [--notify both|app|email] [--reason TEXT]"
+      echo "Usage: curl -fsSL ${safeOrigin}/join | sh -s -- [--node NAME] [--channel metal] [--keys k1,k2] [--notify both|app|email] [--reason TEXT] [--force]"
       exit 0
       ;;
     *) shift ;;
@@ -1526,6 +1528,49 @@ rand_hex() {
     openssl rand -hex "$n"
   else
     od -An -N "$n" -tx1 /dev/urandom | tr -d ' \\n'
+  fi
+}
+
+# Extract a top-level string field from compact OR pretty-printed JSON.
+json_get() {
+  key="$1"
+  payload="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$payload" | python3 -c '
+import json, sys
+k = sys.argv[1]
+try:
+    obj = json.load(sys.stdin)
+    v = obj.get(k, "")
+    if isinstance(v, str):
+        print(v)
+except Exception:
+    pass
+' "$key"
+  else
+    printf '%s\\n' "$payload" | sed -n 's/.*"'"$key"'"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1
+  fi
+}
+
+# Check whether channel is genuinely ACTIVE with at least 1 peer (never falsely skip inactive/orphan channels).
+is_channel_active_with_peers() {
+  ch_json="$1"
+  ch_name="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$ch_json" | python3 -c '
+import json, sys
+want = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+    for c in d.get("channels", []):
+        if c.get("name") == want and c.get("active") is True and int(c.get("peers") or 0) > 0:
+            sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+' "$ch_name"
+  else
+    return 1
   fi
 }
 
@@ -1584,11 +1629,14 @@ if [ "$NEED_INSTALL" = "1" ]; then
   fi
 fi
 
-# Check if already running on target channel
-if curl -fsS "http://\${LISTEN}/api/channels" 2>/dev/null | grep -q "\\"\${CHANNEL}\\""; then
-  echo "[dialtone-join] Node is already active on channel #\${CHANNEL}."
-  "$BIN" status || true
-  exit 0
+# Check if already actively connected on target channel with peers (unless --force)
+if [ "$FORCE_JOIN" != "1" ]; then
+  CH_JSON="$(curl -fsS "http://\${LISTEN}/api/channels" 2>/dev/null || true)"
+  if [ -n "$CH_JSON" ] && is_channel_active_with_peers "$CH_JSON" "$CHANNEL"; then
+    echo "[dialtone-join] Node is already active on channel #\${CHANNEL} with peers (use --force to rejoin)."
+    "$BIN" status --listen "$LISTEN" || true
+    exit 0
+  fi
 fi
 
 # Generate PKCE verifier + SHA-256 base64url challenge + node_id
@@ -1637,7 +1685,7 @@ else
 fi
 
 RESP="$(curl -fsS -X POST "\${HUB}/api/grants/request" -H "Content-Type: application/json" -d "$REQ_JSON")"
-GRANT_ID="$(printf '%s' "$RESP" | sed -n 's/.*"grant_id":"\\([^"]*\\)".*/\\1/p')"
+GRANT_ID="$(json_get "grant_id" "$RESP")"
 if [ -z "$GRANT_ID" ]; then
   echo "[dialtone-join] Failed to submit approval request: $RESP" >&2
   exit 1
@@ -1661,22 +1709,27 @@ while :; do
   fi
   POLL_BODY="{\\"grant_id\\":\\"\${GRANT_ID}\\",\\"code_verifier\\":\\"\${CODE_VERIFIER}\\"}"
   POLL_RESP="$(curl -sS -X POST "\${HUB}/api/grants/poll" -H "Content-Type: application/json" -d "$POLL_BODY" || true)"
-  STATUS="$(printf '%s' "$POLL_RESP" | sed -n 's/.*"status":"\\([^"]*\\)".*/\\1/p')"
+  STATUS="$(json_get "status" "$POLL_RESP")"
   case "$STATUS" in
     approved)
-      INVITE="$(printf '%s' "$POLL_RESP" | sed -n 's/.*"join_invite":"\\([^"]*\\)".*/\\1/p')"
-      if [ -z "$INVITE" ]; then
-        echo "[dialtone-join] Approved, but no join_invite was returned (check METAL_ORIGIN on \${HUB})." >&2
-        exit 1
-      fi
+      INVITE="$(json_get "join_invite" "$POLL_RESP")"
+      case "$INVITE" in
+        dialtone-invite-v2:*) ;;
+        *)
+          echo "[dialtone-join] Approved, but join_invite was missing or invalid (must start with dialtone-invite-v2:)." >&2
+          exit 1
+          ;;
+      esac
       printf '%s\\n' "$INVITE" > "$INV_FILE"
       chmod 600 "$INV_FILE"
       unset INVITE POLL_RESP
       echo "[dialtone-join] Approved! Joining #\${CHANNEL} as \${NODE_NAME}..."
       "$BIN" join "$(cat "$INV_FILE")" --node "$NODE_NAME" --listen "$LISTEN"
       rm -f "$INV_FILE"
-      echo "[dialtone-join] Joined #\${CHANNEL} successfully. Running status check:"
+      echo "[dialtone-join] Joined #\${CHANNEL}. Verifying channel ID and peers:"
       sleep 3
+      curl -fsS "http://\${LISTEN}/api/channels" 2>/dev/null || true
+      echo ""
       "$BIN" status --listen "$LISTEN" || true
       exit 0
       ;;
