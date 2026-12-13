@@ -134,6 +134,18 @@ export async function handleIosOtaRoute(opts: {
   const isSuper = Boolean(email && rbac) && isSiteSuperuser(env, rbac!, email);
   const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString();
 
+  // Helper to read latest OTA record
+  const loadLatest = async (): Promise<IosOtaRecord | null> => {
+    if (!kv) return null;
+    const raw = await kv.get(OTA_LATEST_KV_KEY);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as IosOtaRecord;
+    } catch {
+      return null;
+    }
+  };
+
   // 1. PUT /api/ios/ota/upload — Superuser uploads signed Ad-Hoc Dialtone.ipa to Cloudflare R2
   if (path === "/api/ios/ota/upload" && request.method === "PUT") {
     if (!isSuper) {
@@ -168,7 +180,9 @@ export async function handleIosOtaRoute(opts: {
       },
     });
 
-    const downloadToken = randomTokenHex(24);
+    const prev = await loadLatest();
+    const rotate = (request.headers.get("X-Dialtone-Rotate-Token") || "").trim() === "1";
+    const downloadToken = !rotate && prev?.download_token ? prev.download_token : randomTokenHex(24);
     const record: IosOtaRecord = {
       build_number: buildNum,
       version,
@@ -203,18 +217,6 @@ export async function handleIosOtaRoute(opts: {
       securityHeaders,
     );
   }
-
-  // Helper to read latest OTA record
-  const loadLatest = async (): Promise<IosOtaRecord | null> => {
-    if (!kv) return null;
-    const raw = await kv.get(OTA_LATEST_KV_KEY);
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw) as IosOtaRecord;
-    } catch {
-      return null;
-    }
-  };
 
   // 2. GET /api/ios/ota/latest — Authenticated Dialtone user checks for newer OTA build
   if (path === "/api/ios/ota/latest" && (request.method === "GET" || request.method === "HEAD")) {
