@@ -172,7 +172,7 @@ export async function handleGatewayRequest(
 
   if (
     url.pathname === "/api/admin/llm-invite" ||
-    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/loops$/.test(url.pathname)
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/loops(\/coordinate)?$/.test(url.pathname)
   ) {
     const loopInviteResp = await handleLoopsAndInviteRoute({
       request,

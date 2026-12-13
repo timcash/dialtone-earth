@@ -1065,6 +1065,33 @@ test("plan, test, and work roles enforce per-repo read-all + strict test-vs-code
     planTok,
   );
   assert.match((await coordResource.json()).result.contents[0].text, /Locked shell verifier/);
+
+  // Symmetrical HTTP GET & POST /api/channels/metal/loops/coordinate work end-to-end through gateway
+  const httpCoordPost = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/loops/coordinate", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${planTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        goal_id: "shell-fast",
+        kind: "plan",
+        status: "ready_for_exec",
+        title: "HTTP plan entry",
+        summary: "Plan submitted via REST API",
+      }),
+    }),
+    env,
+  );
+  assert.equal(httpCoordPost.status, 201);
+
+  const httpCoordGet = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/loops/coordinate?limit=5", {
+      headers: { Authorization: `Bearer ${planTok}` },
+    }),
+    env,
+  );
+  assert.equal(httpCoordGet.status, 200);
+  const httpCoordJson = await httpCoordGet.json();
+  assert.equal(httpCoordJson.entries.some((e) => e.title === "HTTP plan entry"), true);
 });
 
 
