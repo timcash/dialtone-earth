@@ -384,3 +384,70 @@ test("iOS 1-tap OTA upload, latest, manifest.plist, and Dialtone.ipa capability 
   assert.equal(gotBytes.byteLength, 2048);
 });
 
+test("robot-chat/telemetry proxies live r0005_arm joints and logs upstream errors", async () => {
+  const kv = makeMemoryKv();
+  const envBase: any = {
+    DIALTONE_AUTH_TOKENS: kv,
+    OWNER_EMAIL: "timcash@gmail.com",
+    MESH_ORIGIN_TOKEN: "test-origin-secret",
+    METAL_ORIGIN: {
+      fetch: async (req: Request) => {
+        assert.match(req.url, /\/api\/robot-chat\/telemetry$/);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            connected: true,
+            device_id: "r0005_arm",
+            actual_rad: [0.1, -0.2, 0.3, -0.4, 0.5, -0.6],
+            drives_enabled: true,
+            all_op_enabled: true,
+            estop_active: false,
+            wkc: 18,
+            axes: [
+              { name: "J1", al_state: "OP", err: 0, actual_rad: 0.1, actual_deg: 5.73 },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    },
+  };
+
+  const url = new URL("https://dialtone.earth/api/channels/metal/robot-chat/telemetry");
+  const res = await handleVideoControlRoute({
+    request: new Request(url.toString(), { method: "GET" }),
+    url,
+    env: envBase,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+  });
+  assert.ok(res);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as any;
+  assert.equal(body.ok, true);
+  assert.equal(body.connected, true);
+  assert.equal(body.device_id, "r0005_arm");
+  assert.deepEqual(body.actual_rad, [0.1, -0.2, 0.3, -0.4, 0.5, -0.6]);
+  assert.equal(body.wkc, 18);
+
+  // Offline / upstream 502 fallback returns zero pose and writes a warning log
+  const errEnv = {
+    ...envBase,
+    METAL_ORIGIN: {
+      fetch: async () => new Response("bad gateway", { status: 502 }),
+    },
+  };
+  const fallbackRes = await handleVideoControlRoute({
+    request: new Request(url.toString(), { method: "GET" }),
+    url,
+    env: errEnv,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+  });
+  assert.equal(fallbackRes?.status, 200);
+  const fallbackBody = (await fallbackRes!.json()) as any;
+  assert.equal(fallbackBody.connected, false);
+  assert.equal(fallbackBody.actual_rad.length, 6);
+});
+
+

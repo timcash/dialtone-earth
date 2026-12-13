@@ -436,7 +436,11 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Live Claude + MHS robot-chat backend proxy (build-1:5174).
+	// Live Claude + MHS robot-chat backend proxy (build-1:5174) & MHS telemetry (build-1:9720).
+	if path == "/api/robot-chat/telemetry" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		s.proxyRobotTelemetry(w, r)
+		return
+	}
 	if path == "/api/robot-chat/history" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		s.proxyRobotChatHistory(w, r)
 		return
@@ -473,6 +477,80 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Route not allowlisted"})
+}
+
+func (s *cloudOriginServer) proxyRobotTelemetry(w http.ResponseWriter, r *http.Request) {
+	const cacheKey = "__robot_telemetry__"
+	s.videoMu.Lock()
+	cached, hit := s.videoCache[cacheKey]
+	s.videoMu.Unlock()
+	if hit && time.Since(cached.fetchedAt) <= 200*time.Millisecond {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Dialtone-Telemetry-Cache", "hit")
+		w.WriteHeader(cached.status)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(cached.body)
+		}
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9720/telemetry", nil)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid robot telemetry URL"})
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Robot gateway 127.0.0.1:9720 unreachable"})
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Failed reading robot telemetry"})
+		return
+	}
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) != nil || parsed == nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid JSON from robot telemetry"})
+		return
+	}
+	// Slim response down to live pose & safety fields needed for 3D simulation.
+	slim := map[string]any{
+		"ok":             true,
+		"connected":      true,
+		"device_id":      "r0005_arm",
+		"actual_rad":     parsed["actual_rad"],
+		"drives_enabled": parsed["drives_enabled"],
+		"all_op_enabled": parsed["all_op_enabled"],
+		"estop_active":   parsed["estop_active"],
+		"read_only":      parsed["read_only"],
+		"fault_count":    parsed["fault_count"],
+		"wkc":            parsed["wkc"],
+		"version":        parsed["version"],
+		"axes":           parsed["axes"],
+	}
+	encoded, _ := json.Marshal(slim)
+	s.videoMu.Lock()
+	s.videoCache[cacheKey] = cachedVideoResponse{
+		status:      http.StatusOK,
+		contentType: "application/json; charset=utf-8",
+		body:        encoded,
+		fetchedAt:   time.Now(),
+	}
+	s.videoMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Dialtone-Telemetry-Cache", "miss")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(encoded)
+	}
 }
 
 func (s *cloudOriginServer) proxyRobotChatHistory(w http.ResponseWriter, r *http.Request) {

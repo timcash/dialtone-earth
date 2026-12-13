@@ -656,7 +656,7 @@ export async function handleVideoControlRoute(opts: {
   const { request, url, env, securityHeaders } = opts;
   const path = url.pathname;
   const match =
-    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
+    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop|telemetry)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
       path,
     );
   if (!match) return null;
@@ -1627,6 +1627,119 @@ export async function handleVideoControlRoute(opts: {
         return null;
       }
     };
+
+    interface MetalRobotTelemetryResponse {
+      ok?: boolean;
+      connected?: boolean;
+      device_id?: string;
+      actual_rad?: number[];
+      drives_enabled?: boolean;
+      all_op_enabled?: boolean;
+      estop_active?: boolean;
+      read_only?: boolean;
+      fault_count?: number;
+      wkc?: number;
+      version?: string;
+      axes?: Array<{
+        name: string;
+        al_state?: string;
+        err?: number;
+        trq?: number;
+        actual_rad: number;
+        actual_deg: number;
+        actual_vel_deg_s?: number;
+        target_rad?: number;
+      }>;
+      error?: string;
+    }
+
+    const fetchMetalRobotTelemetry = async (): Promise<MetalRobotTelemetryResponse | null> => {
+      if (!canProxyMetalMhs || !env.METAL_ORIGIN) return null;
+      try {
+        const res = await env.METAL_ORIGIN.fetch(
+          new Request(`${metalOriginBase}/api/robot-chat/telemetry`, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${env.MESH_ORIGIN_TOKEN!.trim()}`,
+              Accept: "application/json",
+            },
+          }),
+        );
+        if (!res.ok) {
+          await appendChannelLogs([
+            {
+              level: "warn",
+              source: "worker",
+              component: "robot-telemetry",
+              message: `Origin robot-chat/telemetry returned HTTP ${res.status}`,
+              http_status: res.status,
+              detail: metalOriginBase,
+            },
+          ]);
+          return null;
+        }
+        const parsed = (await res.json().catch(() => null)) as MetalRobotTelemetryResponse | null;
+        if (!parsed || !Array.isArray(parsed.actual_rad)) return null;
+        return parsed;
+      } catch (err) {
+        await appendChannelLogs([
+          {
+            level: "error",
+            source: "worker",
+            component: "robot-telemetry",
+            message: `Origin robot-chat/telemetry fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+            detail: metalOriginBase,
+          },
+        ]);
+        return null;
+      }
+    };
+
+    if (subroute === "robot-chat/telemetry" && request.method === "GET") {
+      const snap = await fetchMetalRobotTelemetry();
+      if (snap) {
+        return jsonResp(
+          {
+            ok: true,
+            channel,
+            connected: snap.connected !== false,
+            device_id: snap.device_id || "r0005_arm",
+            actual_rad: snap.actual_rad || [0, 0, 0, 0, 0, 0],
+            drives_enabled: Boolean(snap.drives_enabled),
+            all_op_enabled: Boolean(snap.all_op_enabled),
+            estop_active: Boolean(snap.estop_active) || estopActive,
+            read_only: Boolean(snap.read_only),
+            fault_count: Number(snap.fault_count || 0),
+            wkc: Number(snap.wkc || 0),
+            version: snap.version || "",
+            axes: Array.isArray(snap.axes) ? snap.axes : [],
+            timestamp: nowIso,
+          },
+          200,
+          securityHeaders,
+        );
+      }
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          connected: false,
+          device_id: "r0005_arm",
+          actual_rad: [0, 0, 0, 0, 0, 0],
+          drives_enabled: false,
+          all_op_enabled: false,
+          estop_active: estopActive,
+          read_only: true,
+          fault_count: 0,
+          wkc: 0,
+          version: "",
+          axes: [],
+          timestamp: nowIso,
+        },
+        200,
+        securityHeaders,
+      );
+    }
 
     if (subroute === "robot-chat/state" && request.method === "GET") {
       const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
