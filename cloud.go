@@ -697,29 +697,95 @@ func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Req
 	if ttl == "" {
 		ttl = "24h"
 	}
+	var ttlSecs int64 = 86400
 	switch ttl {
-	case "15m", "30m", "1h", "2h", "6h", "12h", "24h", "48h", "72h":
+	case "15m":
+		ttlSecs = 900
+	case "30m":
+		ttlSecs = 1800
+	case "1h":
+		ttlSecs = 3600
+	case "2h":
+		ttlSecs = 7200
+	case "6h":
+		ttlSecs = 21600
+	case "12h":
+		ttlSecs = 43200
+	case "24h":
+		ttlSecs = 86400
+	case "48h":
+		ttlSecs = 172800
+	case "72h":
+		ttlSecs = 259200
 	default:
 		ttl = "24h"
+		ttlSecs = 86400
 	}
+
+	originBase := strings.TrimRight(strings.TrimSpace(s.cfg.MeshOrigin), "/")
+	if originBase == "" {
+		originBase = "http://127.0.0.1:8788"
+	}
+	if !strings.HasPrefix(originBase, "http://") && !strings.HasPrefix(originBase, "https://") {
+		originBase = "http://" + originBase
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+
+	// Primary path: call local dialtone HTTP API directly (works cleanly on Windows & Unix without spawning a subprocess).
+	var apiToken string
+	if home, err := os.UserHomeDir(); err == nil {
+		if rawTok, readErr := os.ReadFile(filepath.Join(home, ".dialtone", "api-token")); readErr == nil {
+			apiToken = strings.TrimSpace(string(rawTok))
+		}
+	}
+	if apiToken != "" {
+		reqBody, _ := json.Marshal(map[string]any{
+			"channel":  channel,
+			"ttl_secs": ttlSecs,
+		})
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, originBase+"/api/invites", strings.NewReader(string(reqBody)))
+		if reqErr == nil {
+			req.Header.Set("Authorization", "Bearer "+apiToken)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			resp, doErr := s.httpClient.Do(req)
+			if doErr == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+				resp.Body.Close()
+				var parsed map[string]any
+				if resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &parsed) == nil && parsed != nil {
+					invStr, _ := parsed["invite"].(string)
+					if strings.HasPrefix(strings.TrimSpace(invStr), "dialtone-invite-v2:") {
+						parsed["ok"] = true
+						parsed["channel"] = channel
+						parsed["ttl"] = ttl
+						writeCloudJSON(w, http.StatusOK, parsed)
+						return
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback path: invoke dialtone CLI (supporting both dialtone.exe on Windows and dialtone on Unix).
 	bin := strings.TrimSpace(s.cfg.DialtoneBin)
 	if bin == "" {
 		if home, err := os.UserHomeDir(); err == nil {
-			cand := filepath.Join(home, ".dialtone", "bin", "dialtone")
-			if _, statErr := os.Stat(cand); statErr == nil {
-				bin = cand
+			for _, name := range []string{"dialtone.exe", "dialtone"} {
+				cand := filepath.Join(home, ".dialtone", "bin", name)
+				if _, statErr := os.Stat(cand); statErr == nil {
+					bin = cand
+					break
+				}
 			}
 		}
 	}
 	if bin == "" {
 		bin = "dialtone"
 	}
-	listenAddr := strings.TrimPrefix(strings.TrimPrefix(s.cfg.MeshOrigin, "http://"), "https://")
-	if listenAddr == "" {
-		listenAddr = "127.0.0.1:8788"
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
+	listenAddr := strings.TrimPrefix(strings.TrimPrefix(originBase, "http://"), "https://")
 	cmd := exec.CommandContext(ctx, bin, "invite", "--listen", listenAddr, "--channel", channel, "--ttl", ttl, "--json")
 	out, err := cmd.Output()
 	if err != nil {

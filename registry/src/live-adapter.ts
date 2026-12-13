@@ -136,9 +136,12 @@ export function adaptLiveMeshToNetwork(input: LiveMeshPayloads): MeshNetwork {
       asNumber(rawPresence.first_seen_unix) !== null
         ? {
             first_seen_unix: asNumber(rawPresence.first_seen_unix) ?? 0,
-            last_heartbeat_unix: asNumber(rawPresence.last_heartbeat_unix) ?? 0,
-            heartbeat_count: asNumber(rawPresence.heartbeat_count) ?? 0,
-            missed_heartbeats: asNumber(rawPresence.missed_heartbeats) ?? 0,
+            last_heartbeat_unix:
+              asNumber(rawPresence.last_beat_unix) ?? asNumber(rawPresence.last_heartbeat_unix) ?? 0,
+            heartbeat_count:
+              asNumber(rawPresence.beat_count) ?? asNumber(rawPresence.heartbeat_count) ?? 0,
+            missed_heartbeats:
+              asNumber(rawPresence.missed_beats) ?? asNumber(rawPresence.missed_heartbeats) ?? 0,
             status: asString(rawPresence.status) || (online ? "online" : "offline"),
           }
         : null;

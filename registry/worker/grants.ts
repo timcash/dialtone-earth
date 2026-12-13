@@ -183,7 +183,7 @@ const VAULT_META_PREFIX = "vault:meta:";
 const VAULT_SERVICE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const MAX_VAULT_BLOB_BYTES = 512 * 1024;
 
-const PENDING_TTL_SEC = 600; // 10 min to approve email
+const PENDING_TTL_SEC = 900; // 15 min to approve (matches /join TIMEOUT_SEC=900)
 const PICKUP_TTL_SEC = 90; // 90s max window for VM to pick up sealed payload
 const MIN_LEASE_TTL_SEC = 60;
 const MAX_LEASE_TTL_SEC = 3600;
@@ -1468,30 +1468,48 @@ async function commitGrantDecision(opts: {
         `${originBase}/api/origin/invite?channel=${encodeURIComponent(rec.channel)}&ttl=${encodeURIComponent(ttlParam)}`,
         { method: "GET", headers },
       );
-      if (invRes.ok) {
-        const invData = (await invRes.json()) as { invite?: string; token?: string; expires_at_unix?: number };
-        const inviteStr = String(invData.invite || invData.token || "").trim();
-        if (inviteStr.startsWith("dialtone-invite-v2:")) {
-          if (rec.x25519_pubkey) {
-            const sealed = await sealAuthBox1(
-              rec.x25519_pubkey,
-              new TextEncoder().encode(
-                JSON.stringify({
-                  channel: rec.channel,
-                  invite: inviteStr,
-                  expires_at_unix: invData.expires_at_unix ?? null,
-                  requested_keys: rec.requested_keys ?? [],
-                }),
-              ),
-            );
-            rec.sealed_payload_b64 = b64Encode(sealed);
-          } else {
-            rec.join_invite = inviteStr;
-          }
-        }
+      if (!invRes.ok) {
+        const errBody = await invRes.text().catch(() => "");
+        await addPendingGrantId(kv, rec.grant_id);
+        return {
+          ok: false,
+          statusCode: 502,
+          error: `Origin invite mint failed (HTTP ${invRes.status}): ${errBody.slice(0, 180) || "no details"}`,
+        };
       }
-    } catch {
-      // Non-fatal: signed lease still delivered even if origin invite bridge is temporarily unreachable.
+      const invData = (await invRes.json()) as { invite?: string; token?: string; expires_at_unix?: number };
+      const inviteStr = String(invData.invite || invData.token || "").trim();
+      if (!inviteStr.startsWith("dialtone-invite-v2:")) {
+        await addPendingGrantId(kv, rec.grant_id);
+        return {
+          ok: false,
+          statusCode: 502,
+          error: "Origin invite mint returned an invalid invite payload (missing dialtone-invite-v2: prefix)",
+        };
+      }
+      if (rec.x25519_pubkey) {
+        const sealed = await sealAuthBox1(
+          rec.x25519_pubkey,
+          new TextEncoder().encode(
+            JSON.stringify({
+              channel: rec.channel,
+              invite: inviteStr,
+              expires_at_unix: invData.expires_at_unix ?? null,
+              requested_keys: rec.requested_keys ?? [],
+            }),
+          ),
+        );
+        rec.sealed_payload_b64 = b64Encode(sealed);
+      } else {
+        rec.join_invite = inviteStr;
+      }
+    } catch (err) {
+      await addPendingGrantId(kv, rec.grant_id);
+      return {
+        ok: false,
+        statusCode: 502,
+        error: `Origin invite bridge unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 
@@ -1564,7 +1582,10 @@ while [ "$#" -gt 0 ]; do
       echo "Usage: curl -fsSL ${safeOrigin}/join | sh -s -- [--node NAME] [--channel metal] [--keys k1,k2] [--notify both|app|email] [--reason TEXT] [--force]"
       exit 0
       ;;
-    *) shift ;;
+    *)
+      echo "[dialtone-join] Unknown argument: $1 (use --help for valid flags)" >&2
+      exit 2
+      ;;
   esac
 done
 
@@ -1597,6 +1618,31 @@ except Exception:
 ' "$key"
   else
     printf '%s\\n' "$payload" | sed -n 's/.*"'"$key"'"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1
+  fi
+}
+
+# Print safe, secret-redacted diagnostic summary (keys + types + status/error only).
+json_redacted_summary() {
+  payload="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$payload" | python3 -c '
+import json, sys
+try:
+    obj = json.load(sys.stdin)
+    if isinstance(obj, dict):
+        shape = {k: type(v).__name__ for k, v in obj.items()}
+        safe = {"fields": shape}
+        for k in ("status", "error", "grant_id", "channel"):
+            if k in obj and isinstance(obj[k], str):
+                safe[k] = obj[k]
+        print(json.dumps(safe))
+    else:
+        print(f"non-object JSON ({type(obj).__name__})")
+except Exception as e:
+    print(f"unparseable response ({e})")
+'
+  else
+    echo "status=$(json_get status "$payload") error=$(json_get error "$payload")"
   fi
 }
 
@@ -1668,6 +1714,23 @@ if [ "$NEED_INSTALL" = "1" ]; then
   echo "[dialtone-join] Installing dialtone \${VERSION} (\${ASSET})..."
   TMP_BIN="$BIN.tmp.$$"
   if curl -fsSL "$DL_URL" -o "$TMP_BIN"; then
+    # Verify SHA-256 checksum when published alongside the release asset.
+    EXP_SHA="$(curl -fsSL "\${DL_URL}.sha256" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
+    if [ -n "$EXP_SHA" ] && [ "\${#EXP_SHA}" -eq 64 ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        GOT_SHA="$(sha256sum "$TMP_BIN" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+      elif command -v shasum >/dev/null 2>&1; then
+        GOT_SHA="$(shasum -a 256 "$TMP_BIN" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+      else
+        GOT_SHA=""
+      fi
+      if [ -n "$GOT_SHA" ] && [ "$GOT_SHA" != "$EXP_SHA" ]; then
+        rm -f "$TMP_BIN"
+        echo "[dialtone-join] SHA-256 mismatch for \${ASSET}: expected \${EXP_SHA}, got \${GOT_SHA}" >&2
+        exit 1
+      fi
+      [ -n "$GOT_SHA" ] && echo "[dialtone-join] Verified SHA-256: \${GOT_SHA}"
+    fi
     chmod +x "$TMP_BIN"
     mv "$TMP_BIN" "$BIN"
   else
@@ -1735,13 +1798,13 @@ fi
 RESP="$(curl -fsS -X POST "\${HUB}/api/grants/request" -H "Content-Type: application/json" -d "$REQ_JSON")"
 GRANT_ID="$(json_get "grant_id" "$RESP")"
 if [ -z "$GRANT_ID" ]; then
-  echo "[dialtone-join] Failed to submit approval request: $RESP" >&2
+  echo "[dialtone-join] Failed to submit approval request: $(json_redacted_summary "$RESP")" >&2
   exit 1
 fi
 
 echo "[dialtone-join] Approval requested (grant_id=\${GRANT_ID}, node=\${NODE_NAME}, channel=#\${CHANNEL})"
 echo "[dialtone-join] Requested keys: \${KEYS_CSV}"
-echo "[dialtone-join] Notification sent via \${NOTIFY} (Email + Dialtone iOS App). Waiting for 1-tap approval..."
+echo "[dialtone-join] Notification sent via \${NOTIFY} (Email + Dialtone iOS App). Waiting up to \${TIMEOUT_SEC}s for 1-tap approval..."
 
 umask 077
 INV_FILE="$(mktemp "\${TMPDIR:-/tmp}/dialtone-join.XXXXXX")"
@@ -1765,6 +1828,7 @@ while :; do
         dialtone-invite-v2:*) ;;
         *)
           echo "[dialtone-join] Approved, but join_invite was missing or invalid (must start with dialtone-invite-v2:)." >&2
+          echo "[dialtone-join] Redacted poll diagnostics: $(json_redacted_summary "$POLL_RESP")" >&2
           exit 1
           ;;
       esac
@@ -1772,7 +1836,17 @@ while :; do
       chmod 600 "$INV_FILE"
       unset INVITE POLL_RESP
       echo "[dialtone-join] Approved! Joining #\${CHANNEL} as \${NODE_NAME}..."
-      "$BIN" join "$(cat "$INV_FILE")" --node "$NODE_NAME" --listen "$LISTEN"
+      if "$BIN" join --help 2>&1 | grep -q -- "--invite-file"; then
+        if ! "$BIN" join --invite-file "$INV_FILE" --node "$NODE_NAME" --listen "$LISTEN"; then
+          echo "[dialtone-join] dialtone join failed." >&2
+          exit 1
+        fi
+      else
+        if ! "$BIN" join "$(cat "$INV_FILE")" --node "$NODE_NAME" --listen "$LISTEN"; then
+          echo "[dialtone-join] dialtone join failed." >&2
+          exit 1
+        fi
+      fi
       rm -f "$INV_FILE"
       echo "[dialtone-join] Joined #\${CHANNEL}. Verifying channel ID and peers:"
       sleep 3
@@ -1782,7 +1856,7 @@ while :; do
       exit 0
       ;;
     denied|revoked|expired)
-      echo "[dialtone-join] Approval \${STATUS}." >&2
+      echo "[dialtone-join] Approval \${STATUS}: $(json_redacted_summary "$POLL_RESP")" >&2
       exit 1
       ;;
     *)

@@ -924,5 +924,124 @@ test("GET /join + channel_join requested_keys sends Email + iOS pending approval
   assert.equal(poll2.status, 404);
 });
 
+test("channel_join approval fails closed (HTTP 502, stays pending) if METAL_ORIGIN cannot mint a valid invite, and /join script enforces strict flags + checksum + --invite-file", async () => {
+  const kv = makeKv();
+  const leaseSeed = crypto.randomBytes(32);
+  let originShouldFail = true;
+  const fakeInvite = "dialtone-invite-v2:eyJjaGFubmVsIjoibWV0YWwiLCJub25jZSI6InJlY292ZXJlZCJ9";
+
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-secret-token-12345678",
+    DIALTONE_AUTH_TOKENS: kv,
+    LEASE_SIGNING_KEY: `ed25519sec_${b64u(leaseSeed)}`,
+    METAL_ORIGIN: {
+      async fetch() {
+        if (originShouldFail) {
+          return new Response(JSON.stringify({ error: "origin dialtone unreachable" }), { status: 502 });
+        }
+        return new Response(JSON.stringify({ ok: true, channel: "metal", invite: fakeInvite }), { status: 200 });
+      },
+    },
+    MESH_ORIGIN_TOKEN: "mesh-origin-secret-token-9999",
+  };
+  const deps = {
+    sendEmail: async () => {},
+    nowSec: () => 1797200000,
+  };
+
+  // Verify hardened /join script content
+  const joinRes = await handleGatewayRequest(new Request("https://dialtone.earth/join"), env, deps);
+  assert.equal(joinRes.status, 200);
+  const joinScript = await joinRes.text();
+  assert.match(joinScript, /Unknown argument/);
+  assert.match(joinScript, /--invite-file/);
+  assert.match(joinScript, /sha256/);
+  assert.match(joinScript, /json_redacted_summary/);
+
+  const verifier = crypto.randomBytes(32).toString("hex");
+  const challenge = sha256B64u(verifier);
+  const reqRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: "c".repeat(64),
+        node_name: "grok-bot-metal",
+        channel: "metal",
+        grant_type: "channel_join",
+        scope: "channel:metal",
+        requested_keys: ["metal-invite"],
+        ttl_sec: 86400,
+        code_challenge: challenge,
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(reqRes.status, 200);
+  const reqData = await reqRes.json();
+  // Pending TTL matches /join's 15-minute window (900s)
+  assert.equal(reqData.expires_in_sec, 900);
+
+  // First approve attempt while origin is failing -> must fail with 502 and keep grant pending!
+  const failDecide = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: reqData.grant_id, decision: "approve" }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(failDecide.status, 502);
+
+  // Poll must still see pending (never "approved" without join_invite!)
+  const stillPending = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: reqData.grant_id, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(stillPending.status, 200);
+  assert.equal((await stillPending.json()).status, "pending");
+
+  // Once origin recovers, retrying approve succeeds and delivers join_invite
+  originShouldFail = false;
+  const okDecide = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: reqData.grant_id, decision: "approve" }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(okDecide.status, 200);
+
+  const pollOk = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: reqData.grant_id, code_verifier: verifier }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(pollOk.status, 200);
+  const pollJson = await pollOk.json();
+  assert.equal(pollJson.status, "approved");
+  assert.equal(pollJson.join_invite, fakeInvite);
+});
+
 
 
