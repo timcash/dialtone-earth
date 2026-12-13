@@ -5,10 +5,12 @@ import {
   actorVisibleChannels,
   deriveHumanScopes,
   handleAgentAuthRoute,
-  isPlanningOnlyActor,
+  isPlanOnlyActor,
   listAgentSessions,
   listRevocations,
+  resolveAgentLoopRole,
   resolveUnifiedActor,
+  type AgentLoopRole,
   type UnifiedActor,
 } from "./agent-auth.ts";
 import type { MagicLinkDeps } from "./auth.ts";
@@ -26,11 +28,17 @@ import {
   listVaultKeyServices,
 } from "./grants.ts";
 import {
+  actorCanCoordinateLoop,
   computeParetoFrontier,
   createLlmInviteFlow,
+  filterLoopCoordination,
   getDialtoneLoopPrompt,
+  isStageAllowedForRole,
   loadChannelLoops,
+  normalizeStage,
+  recordChannelLoopCoordination,
   recordChannelLoopUpdate,
+  type LoopCoordinationInput,
   type LoopMutationInput,
 } from "./loops.ts";
 import {
@@ -61,7 +69,7 @@ import {
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MCP_SERVER_INFO = {
   name: "dialtone-earth-mcp",
-  version: "1.1.0",
+  version: "1.2.0",
 };
 
 interface McpToolDef {
@@ -87,7 +95,9 @@ export const MCP_TOOL_CLI_PARITY_MAP: Record<
   query_logs: { cli: "dialtone-earth logs", http: "GET /api/channels/<ch>/logs", tier: "base" },
   emit_log: { cli: "dialtone-earth logs (POST)", http: "POST /api/channels/<ch>/logs", tier: "base" },
   loop_status: { cli: "dialtone loop archive --pareto", http: "GET /api/channels/<ch>/loops", tier: "base" },
-  loop_record_run: { cli: "dialtone loop init|adapt|simplify|speed|research|compare", http: "POST /api/channels/<ch>/loops", tier: "base" },
+  loop_coordination_feed: { cli: "dialtone loop plans", http: "GET /api/channels/<ch>/loops/coordinate", tier: "base" },
+  loop_coordinate: { cli: "dialtone loop plan", http: "POST /api/channels/<ch>/loops/coordinate", tier: "base" },
+  loop_record_run: { cli: "dialtone loop init|plan|adapt|simplify|speed|research|compare", http: "POST /api/channels/<ch>/loops", tier: "base" },
   list_repos: { cli: "dialtone-earth code list", http: "GET /api/code", tier: "base" },
   code_tree: { cli: "dialtone-earth agent code tree <repo>", http: "GET /api/code/<repo>/tree", tier: "base" },
   code_read: { cli: "dialtone-earth agent code read <repo> <path>", http: "GET /api/code/<repo>/file/<path>", tier: "base" },
@@ -110,7 +120,7 @@ const BASE_TOOLS: McpToolDef[] = [
   {
     name: "whoami",
     description:
-      "Inspect your verified dialtone.earth identity, principal kind (human or agent), superuser status, visible channels, administered channels, and effective RBAC scopes.",
+      "Inspect your verified dialtone.earth identity, principal kind (human or agent), access level (superuser, execute, or plan), tags, visible channels, administered channels, and effective RBAC scopes.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -131,13 +141,13 @@ const BASE_TOOLS: McpToolDef[] = [
   {
     name: "loop_prompt",
     description:
-      "Return the mandatory 6-stage Dialtone Loop (init -> adapt -> simplify -> speed -> research -> compare/promote) system prompt and anti-reward-hacking rules shared across CLI and MCP.",
+      "Return the mandatory 6-stage Dialtone Loop (init/plan -> adapt -> simplify -> speed -> research -> compare/promote) system prompt and anti-reward-hacking rules shared across CLI and MCP.",
     inputSchema: {
       type: "object",
       properties: {
         stage: {
           type: "string",
-          enum: ["all", "init", "adapt", "simplify", "speed", "research", "compare", "promote"],
+          enum: ["all", "init", "plan", "adapt", "simplify", "speed", "research", "compare", "promote"],
           description: "Optional specific loop stage (default: all)",
         },
       },
@@ -224,7 +234,7 @@ const BASE_TOOLS: McpToolDef[] = [
   {
     name: "loop_status",
     description:
-      "Inspect active 6-stage Dialtone Loop goals, locked verifier_sha256, candidate runs, and the computed Pareto frontier on an authorized channel (shared between CLI and MCP).",
+      "Inspect active 6-stage Dialtone Loop goals, locked verifier_sha256, candidate runs, recent loop coordination entries, and the computed Pareto frontier on an authorized channel (shared between CLI and MCP).",
     inputSchema: {
       type: "object",
       properties: {
@@ -235,9 +245,75 @@ const BASE_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: "loop_coordination_feed",
+    description:
+      "Read structured plans, proposals, research specs, reviews, task claims, and handoffs from the shared Dialtone Loop Coordination System (mirrors `dialtone loop plans` / `GET /api/channels/<ch>/loops/coordinate`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (default: metal or first visible channel)" },
+        goal_id: { type: "string", description: "Optional loop goal ID filter" },
+        kind: {
+          type: "string",
+          enum: ["plan", "proposal", "research", "review", "claim", "handoff", "note"],
+          description: "Optional coordination entry type filter",
+        },
+        status: {
+          type: "string",
+          enum: ["open", "claimed", "ready_for_exec", "superseded", "done"],
+          description: "Optional status filter",
+        },
+        actor: { type: "string", description: "Optional author/principal substring filter" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "Max entries to return (default: 50)" },
+      },
+    },
+  },
+  {
+    name: "loop_coordinate",
+    description:
+      "Write a structured plan, proposal, research hypothesis, code review, task claim, or execution handoff into the shared Dialtone Loop Coordination System (mirrors `dialtone loop plan` / `POST /api/channels/<ch>/loops/coordinate`). This is the primary write target for 'plan'-access agents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Target channel slug (e.g. metal)" },
+        goal_id: { type: "string", description: "Optional associated loop goal slug" },
+        kind: {
+          type: "string",
+          enum: ["plan", "proposal", "research", "review", "claim", "handoff", "note"],
+          description: "Coordination entry kind (default: plan)",
+        },
+        status: {
+          type: "string",
+          enum: ["open", "claimed", "ready_for_exec", "superseded", "done"],
+          description: "Lifecycle status (default: open)",
+        },
+        title: { type: "string", description: "Concise plan/proposal title" },
+        summary: { type: "string", description: "Detailed plan, findings, or handoff notes" },
+        steps: {
+          type: "array",
+          items: { type: "string" },
+          description: "Ordered concrete steps for execution or review",
+        },
+        target_repos: {
+          type: "array",
+          items: { type: "string" },
+          description: "Target repository slugs affected by this plan",
+        },
+        references: {
+          type: "array",
+          items: { type: "string" },
+          description: "File paths, commit SHAs, log IDs, or URLs cited by this plan",
+        },
+        parent_id: { type: "string", description: "Optional parent coord_... entry ID when replying/superseding" },
+        host: { type: "string", description: "Originating host or agent node name" },
+      },
+      required: ["channel", "title", "summary"],
+    },
+  },
+  {
     name: "loop_record_run",
     description:
-      "Initialize a locked 6-stage Dialtone Loop goal (action='init') or record a verified candidate run (action='record') to the shared channel loop store & Pareto frontier. Rejects any mismatched verifier_sha256.",
+      "Initialize a locked Dialtone Loop goal (action='init') or record a candidate run (action='record') to the shared channel loop store & Pareto frontier. Rejects mismatched verifier_sha256. Agents with 'plan' access may only record stages 'init', 'plan', 'research', or 'compare' (never adapt/simplify/speed/promote).",
     inputSchema: {
       type: "object",
       properties: {
@@ -251,8 +327,8 @@ const BASE_TOOLS: McpToolDef[] = [
         verifier_files: { type: "array", items: { type: "string" }, description: "Locked verifier file paths" },
         stage: {
           type: "string",
-          enum: ["init", "adapt", "simplify", "speed", "research", "compare", "promote"],
-          description: "Current 6-stage loop phase",
+          enum: ["init", "plan", "adapt", "simplify", "speed", "research", "compare", "promote"],
+          description: "Current loop phase ('plan' access allows init, plan, research, compare)",
         },
         candidate_id: { type: "string", description: "Optional candidate identifier" },
         host: { type: "string", description: "Node/host where verification ran" },
@@ -399,23 +475,32 @@ const ADMIN_TOOLS: McpToolDef[] = [
   {
     name: "create_llm_invite",
     description:
-      "Superuser or channel-admin: mint a single-use scoped dtinv_... invite, email the recipient a ready-to-paste LLM onboarding prompt (pointing to https://dialtone.earth/mcp with auto-transport selection & 6-stage Dialtone Loop instructions), and return the prompt.",
+      "Superuser or channel-admin: mint a single-use scoped dtinv_... invite with role 'plan' (read + loop coordination only), 'test' (read all code + modify tests only + loop coordination), or 'work' (read all code + modify production code only + loop coordination) scoped to repos[], email the recipient, and return the onboarding prompt.",
     inputSchema: {
       type: "object",
       properties: {
         email: { type: "string", description: "Recipient email address (optional; if set and send_email!=false, emails the invite prompt)" },
-        agent_name: { type: "string", description: "Agent identifier (e.g. partner-codex, julian-llm)" },
+        agent_name: { type: "string", description: "Agent identifier (e.g. partner-codex, qa-agent, work-agent)" },
         channel: { type: "string", description: "Channel slug to grant (default: metal)" },
+        role: {
+          type: "string",
+          enum: ["plan", "test", "work"],
+          description: "Scoped loop role: 'plan' (default: read + loop coordination only), 'test' (read all code + modify tests only + loop coordination), or 'work' (read all code + modify production code only + loop coordination)",
+        },
         bundles: {
           type: "array",
           items: { type: "string" },
-          description: "Optional capability bundles (e.g. bundle:plugin-dev@robot-chat, bundle:robot-chat@build-1, bundle:agent-ops@build-1)",
+          description: "Optional capability bundles (e.g. bundle:plan@metal, bundle:test@metal, bundle:work@metal, bundle:plugin-dev@robot-chat)",
         },
         scopes: { type: "array", items: { type: "string" }, description: "Optional explicit scopes" },
-        repos: { type: "array", items: { type: "string" }, description: "Optional repo slugs to grant access on" },
-        repo_role: { type: "string", enum: ["read", "write"], description: "Permission level for repos[] when planning_only=false (default: read when planning_only=true)" },
-        tags: { type: "array", items: { type: "string" }, description: "Role tags (default: ['planning'] — planning-only, execution disabled)" },
-        planning_only: { type: "boolean", description: "Lock invited LLM to planning/research only with zero execution tools (default: true)" },
+        repos: {
+          type: "array",
+          items: { type: "string" },
+          description: "System/repo slugs this agent gets access to (e.g. ['dialtone-earth', 'dialtone', 'dialtone-shell', 'dialtone-agent'])",
+        },
+        repo_role: { type: "string", enum: ["read", "write"], description: "Legacy permission level when role is unset and planning_only=false" },
+        tags: { type: "array", items: { type: "string" }, description: "Role tags (default: ['plan'])" },
+        planning_only: { type: "boolean", description: "Legacy shortcut for role='plan' (default: true unless role='test'|'work' or planning_only=false)" },
         ttl_sec: { type: "integer", description: "Session TTL in seconds after exchange (default: 86400)" },
         invite_ttl_sec: { type: "integer", description: "Invite expiration TTL in seconds (default: 172800 / 48h)" },
         goal: { type: "string", description: "Optional initial task or quantifiable Dialtone Loop goal to include in the prompt" },
@@ -474,15 +559,21 @@ const ADMIN_TOOLS: McpToolDef[] = [
   {
     name: "tag_session",
     description:
-      "Update role tags on a live or pending agent session (e.g. tags=['planning'] to strip execution scopes and lock the agent to planning-only mode without revoking its token).",
+      "Update role ('plan', 'test', or 'work'), repos[], and tags on a live or pending agent session without revoking its token.",
     inputSchema: {
       type: "object",
       properties: {
         session_id: { type: "string", description: "Session ID (ag_...)" },
-        tags: { type: "array", items: { type: "string" }, description: "Role tags (e.g. ['planning'])" },
+        role: { type: "string", enum: ["plan", "test", "work"], description: "Loop role to assign ('plan', 'test', or 'work')" },
+        repos: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional repo/system allowlist (e.g. ['dialtone-earth', 'dialtone', 'dialtone-shell', 'dialtone-agent'])",
+        },
+        tags: { type: "array", items: { type: "string" }, description: "Role tags (e.g. ['plan'], ['test'], or ['work'])" },
         reason: { type: "string", description: "Optional audit reason" },
       },
-      required: ["session_id", "tags"],
+      required: ["session_id"],
     },
   },
 ];
@@ -644,14 +735,21 @@ async function unwrapSubResponse(resp: Response | null, fallbackErr: string) {
   return toolOk(text);
 }
 
-const PLANNING_BLOCKED_TOOLS = new Set(["code_commit", "control_agent", "robot_chat_send"]);
+const PLAN_ROLE_BLOCKED_TOOLS = new Set(["code_commit", "control_agent", "robot_chat_send", "emit_log"]);
+const TEST_OR_WORK_ROLE_BLOCKED_TOOLS = new Set(["control_agent", "robot_chat_send", "emit_log"]);
+
+function isToolBlockedForRole(role: AgentLoopRole | null, toolName: string): boolean {
+  if (!role) return false;
+  if (role === "plan") return PLAN_ROLE_BLOCKED_TOOLS.has(toolName);
+  return TEST_OR_WORK_ROLE_BLOCKED_TOOLS.has(toolName);
+}
 
 function visibleToolsForContext(ctx: AuthorizedMcpContext): McpToolDef[] {
-  const planningOnly = isPlanningOnlyActor(ctx.actor);
-  const tools = planningOnly
-    ? BASE_TOOLS.filter((t) => !PLANNING_BLOCKED_TOOLS.has(t.name))
+  const role = resolveAgentLoopRole(ctx.actor);
+  const tools = role
+    ? BASE_TOOLS.filter((t) => !isToolBlockedForRole(role, t.name))
     : [...BASE_TOOLS];
-  if (!planningOnly && (ctx.actor.isSuperuser || ctx.adminChannels.length > 0)) {
+  if (!role && (ctx.actor.isSuperuser || ctx.adminChannels.length > 0)) {
     tools.push(...ADMIN_TOOLS);
   }
   if (ctx.actor.isSuperuser) {
@@ -698,6 +796,12 @@ function visibleResourcesForContext(ctx: AuthorizedMcpContext) {
         uri: `dialtone://channels/${ch}/loops`,
         name: `#${ch} Dialtone Loop goals & Pareto frontier`,
         description: `Active 6-stage Dialtone Loop goals and Pareto-optimal runs on #${ch}.`,
+        mimeType: "application/json",
+      },
+      {
+        uri: `dialtone://channels/${ch}/coordination`,
+        name: `#${ch} Dialtone Loop Coordination Feed`,
+        description: `Structured plans, proposals, claims, test specs, and handoffs on #${ch}.`,
         mimeType: "application/json",
       },
     );
@@ -1033,9 +1137,10 @@ async function executeMcpTool(
     return unwrapSubResponse(resp, `Channel route failed: ${subPath}`);
   };
 
-  if (isPlanningOnlyActor(ctx.actor) && PLANNING_BLOCKED_TOOLS.has(name)) {
+  const actorLoopRole = resolveAgentLoopRole(ctx.actor);
+  if (isToolBlockedForRole(actorLoopRole, name)) {
     return toolErr(
-      `Forbidden: session '${ctx.actor.principal}' is tagged 'planning' (planning-only; execution tool '${name}' is disabled). Publish plans or proposals via emit_log or loop_record_run instead.`,
+      `Forbidden: session '${ctx.actor.principal}' has role '${actorLoopRole}' — tool '${name}' is disabled. Use 'loop_coordinate' and allowed 'loop_record_run' stages${actorLoopRole === "test" ? " (plus 'code_commit' on test/verifier files only)" : actorLoopRole === "work" ? " (plus 'code_commit' on non-test production code only)" : ""} instead.`,
     );
   }
 
@@ -1047,7 +1152,8 @@ async function executeMcpTool(
         kind: ctx.actor.kind,
         via: ctx.actor.via,
         is_superuser: ctx.actor.isSuperuser,
-        planning_only: isPlanningOnlyActor(ctx.actor),
+        role: actorLoopRole || (ctx.actor.isSuperuser ? "superuser" : "execute"),
+        planning_only: isPlanOnlyActor(ctx.actor),
         tags: ctx.actor.tags || [],
         visible_channels: ctx.visibleChannels,
         admin_channels: ctx.adminChannels,
@@ -1229,7 +1335,80 @@ async function executeMcpTool(
             ...(paretoOnly ? { candidates: pareto } : {}),
           };
         });
-      return toolOk({ ok: true, schema: "dialtone.loops.v1", channel, count: goals.length, goals });
+      const recentCoord = filterLoopCoordination(store.coordination, {
+        goal_id: goalFilter || undefined,
+        limit: 15,
+      });
+      return toolOk({
+        ok: true,
+        schema: "dialtone.loops.v1",
+        channel,
+        count: goals.length,
+        goals,
+        coordination_count: store.coordination.length,
+        recent_coordination: recentCoord,
+      });
+    }
+
+    case "loop_coordination_feed": {
+      const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) {
+        return toolErr("No valid accessible channel specified.");
+      }
+      if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(channel)) {
+        return toolErr(`Forbidden: you do not have access to loop coordination on channel '${channel}'.`);
+      }
+      const store = await loadChannelLoops(kv, channel);
+      const entries = filterLoopCoordination(store.coordination, {
+        goal_id: typeof args.goal_id === "string" ? args.goal_id : undefined,
+        kind: typeof args.kind === "string" ? args.kind : undefined,
+        status: typeof args.status === "string" ? args.status : undefined,
+        actor: typeof args.actor === "string" ? args.actor : undefined,
+        limit: typeof args.limit === "number" ? args.limit : 50,
+      });
+      return toolOk({
+        ok: true,
+        schema: "dialtone.loops.coordination.v1",
+        channel,
+        total: store.coordination.length,
+        count: entries.length,
+        entries,
+      });
+    }
+
+    case "loop_coordinate": {
+      const channel = String(args.channel || "").trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) {
+        return toolErr("Valid channel slug is required.");
+      }
+      const perm = actorCanCoordinateLoop(env, ctx.rbac, ctx.actor, ctx.visibleChannels, channel);
+      if (!perm.allowed) {
+        return toolErr(perm.reason || `Forbidden on channel '${channel}'.`);
+      }
+      const input: LoopCoordinationInput = {
+        goal_id: typeof args.goal_id === "string" ? args.goal_id : undefined,
+        kind: typeof args.kind === "string" ? args.kind : "plan",
+        status: typeof args.status === "string" ? args.status : "open",
+        title: typeof args.title === "string" ? args.title : undefined,
+        summary: typeof args.summary === "string" ? args.summary : undefined,
+        steps: Array.isArray(args.steps) ? args.steps.map(String) : undefined,
+        target_repos: Array.isArray(args.target_repos) ? args.target_repos.map(String) : undefined,
+        references: Array.isArray(args.references) ? args.references.map(String) : undefined,
+        parent_id: typeof args.parent_id === "string" ? args.parent_id : undefined,
+        host: typeof args.host === "string" ? args.host : ctx.actor.agent_name || "mcp-client",
+        transport: "mcp",
+      };
+      const res = await recordChannelLoopCoordination({
+        kv,
+        channel,
+        actor: ctx.actor,
+        input,
+        nowIso,
+      });
+      if (!res.ok) {
+        return toolErr(res.error || `Failed to write loop coordination (${res.status})`);
+      }
+      return toolOk(res);
     }
 
     case "loop_record_run": {
@@ -1237,12 +1416,15 @@ async function executeMcpTool(
       if (!channel || !isValidChannelSlug(channel)) {
         return toolErr("Valid channel slug is required.");
       }
-      const perm = actorCanEmitLog(env, ctx, channel);
+      const perm = actorCanCoordinateLoop(env, ctx.rbac, ctx.actor, ctx.visibleChannels, channel);
       if (!perm.allowed) {
         return toolErr(perm.reason || `Forbidden on channel '${channel}'.`);
       }
-      if (isPlanningOnlyActor(ctx.actor) && (args.promoted === true || String(args.stage || "").toLowerCase() === "promote")) {
-        return toolErr("Forbidden: planning-only sessions cannot promote loop candidates.");
+      const requestedStage = normalizeStage(args.stage || (args.action === "init" ? "init" : "adapt"));
+      if (actorLoopRole && !isStageAllowedForRole(actorLoopRole, requestedStage, args.promoted === true)) {
+        return toolErr(
+          `Forbidden: session '${ctx.actor.principal}' has role '${actorLoopRole}' — stage '${requestedStage}'${args.promoted === true ? " (promoted=true)" : ""} is not allowed for role '${actorLoopRole}'.`,
+        );
       }
       const input: LoopMutationInput = {
         action: args.action === "init" ? "init" : "record",
@@ -1289,10 +1471,19 @@ async function executeMcpTool(
       const enriched = await Promise.all(
         allowed.map(async (r) => {
           const latest = await readLatestReleaseForRepo(kv, r.name).catch(() => null);
+          const canWrite = actorCanWriteRepo(env, ctx.rbac, ctx.actor, r.name);
+          const writeMode = !canWrite
+            ? "read_only"
+            : actorLoopRole === "test"
+              ? "tests_only"
+              : actorLoopRole === "work"
+                ? "code_only"
+                : "full";
           return {
             name: r.name,
             default_branch: r.default_branch,
-            can_write: actorCanWriteRepo(env, ctx.rbac, ctx.actor, r.name),
+            can_write: canWrite,
+            write_mode: writeMode,
             updated_at: r.updated_at,
             latest_release: latest ? { tag: latest.tag, sha: latest.sha, created_at: latest.created_at } : null,
             bundle_url: `${ctx.origin}/api/code/${encodeURIComponent(r.name)}/bundle?branch=${encodeURIComponent(r.default_branch || "main")}`,
@@ -1450,6 +1641,7 @@ async function executeMcpTool(
           email: typeof args.email === "string" ? args.email : undefined,
           agent_name: typeof args.agent_name === "string" ? args.agent_name : undefined,
           channel: typeof args.channel === "string" ? args.channel : ctx.adminChannels[0] || "metal",
+          role: typeof args.role === "string" ? args.role : undefined,
           bundles: Array.isArray(args.bundles) ? args.bundles.map(String) : undefined,
           scopes: Array.isArray(args.scopes) ? args.scopes.map(String) : undefined,
           repos: Array.isArray(args.repos) ? args.repos.map(String) : undefined,
@@ -1487,6 +1679,8 @@ async function executeMcpTool(
       if (typeof args.reason === "string" && args.reason.trim()) bodyPayload.reason = args.reason.trim();
       if (action === "tag") {
         bodyPayload.tags = Array.isArray(args.tags) ? args.tags.map(String) : [];
+        if (typeof args.role === "string" && args.role.trim()) bodyPayload.role = args.role.trim();
+        if (Array.isArray(args.repos)) bodyPayload.repos = args.repos.map(String);
       }
       const req = new Request(`${ctx.origin}/api/agent/tokens/${sessionId}/${action}`, {
         method: "POST",
@@ -1676,9 +1870,15 @@ export async function handleMcpRoute(opts: {
   }
 
   if (method === "initialize") {
-    const planningNotice = isPlanningOnlyActor(ctx.actor)
-      ? "ROLE TAG: PLANNING-ONLY (NO EXECUTION). Execution tools (code_commit, control_agent, robot_chat_send, loop promote) are disabled. Focus strictly on read-only audits, research, architecture plans, test specs, and coordination notes via query_logs, emit_log, code_tree, code_read, and loop_status."
-      : "Edit code with 'code_tree'/'code_read'/'code_commit' (or direct Dialtone CLI over Iroh if available) and record verified runs with 'loop_record_run' + 'emit_log'.";
+    const loopRole = resolveAgentLoopRole(ctx.actor);
+    const roleNotice =
+      loopRole === "plan"
+        ? "ROLE: PLAN (READ ALL CODE & TELEMETRY, WRITE ONLY INTO LOOP COORDINATION). Code/test commits, agent control, robot chat, and raw channel log writes are disabled. Coordinate strictly via 'loop_coordinate', 'loop_coordination_feed', and planning-stage 'loop_record_run' (init|plan|research|compare)."
+        : loopRole === "test"
+          ? "ROLE: TEST (READ ALL CODE, MODIFY TEST/VERIFIER FILES ONLY + LOOP COORDINATION). Use 'code_commit' ONLY on test/verifier files (*_test.go, selftest.go, *.test.ts, tests/*, etc.) — production code edits are blocked. Coordinate via 'loop_coordinate' and 'loop_record_run' (init|plan|research|compare)."
+          : loopRole === "work"
+            ? "ROLE: WORK (READ ALL CODE, MODIFY PRODUCTION CODE ONLY + LOOP COORDINATION). Use 'code_commit' ONLY on non-test production code — modifying or weakening any test/verifier file is blocked. Coordinate via 'loop_coordinate' and 'loop_record_run' (plan|adapt|simplify|speed|research|compare)."
+            : "Edit code with 'code_tree'/'code_read'/'code_commit' (or direct Dialtone CLI over Iroh if available) and coordinate via 'loop_coordinate' + 'loop_record_run' + 'emit_log'.";
     return rpcResult(
       rpcId,
       {
@@ -1689,11 +1889,11 @@ export async function handleMcpRoute(opts: {
         },
         serverInfo: MCP_SERVER_INFO,
         instructions: [
-          `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : ctx.actor.kind}${ctx.actor.tags?.length ? `, tags=${ctx.actor.tags.join(",")}` : ""}).`,
+          `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : loopRole || ctx.actor.kind}${ctx.actor.tags?.length ? `, tags=${ctx.actor.tags.join(",")}` : ""}).`,
           `Visible channels: ${ctx.visibleChannels.join(", ") || "none"}.`,
-          `MANDATORY WORKFLOW: Operate inside the 6-stage Dialtone Loop (init -> adapt -> simplify -> speed -> research -> compare/promote).`,
-          planningNotice,
-          `RECURRING CHECK-IN: On recurring ticks, call query_logs + loop_status first, claim unclaimed work via emit_log without colliding, and report concise empirical findings.`,
+          `MANDATORY WORKFLOW: Operate inside the Dialtone Loop (init/plan -> adapt -> simplify -> speed -> research -> compare/promote).`,
+          roleNotice,
+          `RECURRING CHECK-IN: On recurring ticks, call loop_coordination_feed + loop_status + query_logs first, claim unclaimed work via loop_coordinate without colliding, and report concise empirical findings.`,
         ].join(" "),
       },
       securityHeaders,
@@ -1775,6 +1975,32 @@ export async function handleMcpRoute(opts: {
         securityHeaders,
       );
     }
+    const chCoordMatch = uri.match(/^dialtone:\/\/channels\/([a-z0-9][a-z0-9-]{0,31})\/coordination$/);
+    if (chCoordMatch) {
+      const ch = chCoordMatch[1];
+      if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(ch)) {
+        return rpcError(rpcId, -32003, `Forbidden: no access to channel '${ch}'`, securityHeaders, 403);
+      }
+      const store = await loadChannelLoops(env.DIALTONE_AUTH_TOKENS, ch);
+      const entries = filterLoopCoordination(store.coordination, { limit: 50 });
+      return rpcResult(
+        rpcId,
+        {
+          contents: [
+            {
+              uri,
+              mimeType: "application/json",
+              text: JSON.stringify(
+                { ok: true, schema: "dialtone.loops.coordination.v1", channel: ch, total: store.coordination.length, count: entries.length, entries },
+                null,
+                2,
+              ),
+            },
+          ],
+        },
+        securityHeaders,
+      );
+    }
     const chLoopsMatch = uri.match(/^dialtone:\/\/channels\/([a-z0-9][a-z0-9-]{0,31})\/loops$/);
     if (chLoopsMatch) {
       const ch = chLoopsMatch[1];
@@ -1793,7 +2019,18 @@ export async function handleMcpRoute(opts: {
             {
               uri,
               mimeType: "application/json",
-              text: JSON.stringify({ ok: true, channel: ch, count: goals.length, goals }, null, 2),
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  channel: ch,
+                  count: goals.length,
+                  goals,
+                  coordination_count: store.coordination.length,
+                  recent_coordination: filterLoopCoordination(store.coordination, { limit: 15 }),
+                },
+                null,
+                2,
+              ),
             },
           ],
         },

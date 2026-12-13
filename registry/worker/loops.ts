@@ -2,7 +2,11 @@ import {
   actorHasScope,
   actorVisibleChannels,
   handleAgentAuthRoute,
+  normalizeLoopRole,
+  resolveAgentLoopRole,
   resolveUnifiedActor,
+  roleFromTags,
+  type AgentLoopRole,
   type UnifiedActor,
 } from "./agent-auth.ts";
 import type { KvNamespaceBinding, MagicLinkDeps, SendEmailPayload } from "./auth.ts";
@@ -17,7 +21,64 @@ import {
   type RbacState,
 } from "./rbac.ts";
 
-export type LoopStage = "init" | "adapt" | "simplify" | "speed" | "research" | "compare" | "promote";
+export type LoopStage = "init" | "plan" | "adapt" | "simplify" | "speed" | "research" | "compare" | "promote";
+
+export const PLAN_ALLOWED_STAGES = new Set<LoopStage>(["init", "plan", "research", "compare"]);
+export const TEST_ALLOWED_STAGES = new Set<LoopStage>(["init", "plan", "research", "compare"]);
+export const WORK_ALLOWED_STAGES = new Set<LoopStage>(["plan", "adapt", "simplify", "speed", "research", "compare"]);
+
+export function isStageAllowedForPlanActor(stage: LoopStage, promoted?: boolean): boolean {
+  if (promoted) return false;
+  return PLAN_ALLOWED_STAGES.has(stage);
+}
+
+export function isStageAllowedForRole(
+  role: AgentLoopRole | null,
+  stage: LoopStage,
+  promoted?: boolean,
+): boolean {
+  if (!role) return true;
+  if (promoted || stage === "promote") return false;
+  if (role === "plan") return PLAN_ALLOWED_STAGES.has(stage);
+  if (role === "test") return TEST_ALLOWED_STAGES.has(stage);
+  if (role === "work") return WORK_ALLOWED_STAGES.has(stage);
+  return false;
+}
+
+export type LoopCoordinationKind =
+  | "plan"
+  | "proposal"
+  | "research"
+  | "review"
+  | "claim"
+  | "handoff"
+  | "note";
+
+export type LoopCoordinationStatus =
+  | "open"
+  | "claimed"
+  | "ready_for_exec"
+  | "superseded"
+  | "done";
+
+export interface LoopCoordinationEntry {
+  id: string;
+  ts: string;
+  channel: string;
+  goal_id?: string;
+  kind: LoopCoordinationKind;
+  status: LoopCoordinationStatus;
+  title: string;
+  summary: string;
+  steps?: string[];
+  target_repos?: string[];
+  references?: string[];
+  parent_id?: string;
+  actor: string;
+  role: "plan" | "test" | "work" | "execute" | "human";
+  host: string;
+  transport: "cli" | "mcp" | "http";
+}
 
 export interface LoopCandidateRecord {
   id: string;
@@ -60,12 +121,14 @@ export interface ChannelLoopStore {
   channel: string;
   updated_at: string;
   goals: Record<string, LoopGoalRecord>;
+  coordination: LoopCoordinationEntry[];
 }
 
 const CHANNEL_LOOPS_PREFIX = "channel:loops:v1:";
 const GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const MAX_CANDIDATES_PER_GOAL = 100;
 const MAX_GOALS_PER_CHANNEL = 50;
+const MAX_COORDINATION_PER_CHANNEL = 200;
 
 export const DIALTONE_LOOP_SYSTEM_PROMPT = `You are an autonomous engineering agent operating inside the Dialtone 6-stage recursive self-improvement (RSI) loop. Your job is to improve software and hardware-coupled systems strictly through quantifiable tests, Dialtone plugins, and empirical verification across CLI, MCP, and HTTP.
 
@@ -75,10 +138,13 @@ export const DIALTONE_LOOP_SYSTEM_PROMPT = `You are an autonomous engineering ag
 2. Test via dialtone <plugin> test: Every piece of code you touch must be testable through dialtone <plugin> test --json (dialtone.plugin.test.v1) and Go/TS tests.
 3. Choose the best available Dialtone transport:
    - Tier 1 (Best): Direct Dialtone CLI over Iroh QUIC (dialtone exec, shell, blob, link, plugin, probe, agent, logs, template, loop, browser, assembler). Never use SSH, Tailscale, SCP, or tmux.
-   - Tier 2 (Cloud / IDE / Scheduled LLMs): Native MCP at https://dialtone.earth/mcp (code_tree, code_read, code_commit, loop_status, loop_record_run, query_logs, emit_log, list_agents, control_agent, list_cameras, robot_chat_send).
+   - Tier 2 (Cloud / IDE / Scheduled LLMs): Native MCP at https://dialtone.earth/mcp (code_tree, code_read, loop_status, loop_coordination_feed, loop_coordinate, loop_record_run, query_logs, list_agents, list_cameras — plus code_commit, control_agent, robot_chat_send, emit_log for execution-authorized agents).
    - Tier 3 (HTTP Fallback): Symmetrical REST API at https://dialtone.earth/api/* with the exact same Bearer token.
-4. Keep MCP and CLI in sync: Record loop baselines and candidate runs to the shared dialtone.earth loop store (POST /api/channels/<ch>/loops or MCP loop_record_run) so local CLI loops and remote MCP agents share one Pareto frontier.
-5. Minimum fastest test set: Prefer the smallest, fastest test suite that honestly validates the stated goal.
+4. Respect "plan" vs execution access:
+   - Agents with "plan" access (bundle:plan / tag "plan") can READ EVERYTHING across channels, code, mesh, logs, agents, cameras, and loops, and can ONLY WRITE BACK into the loop coordination system (loop_coordinate / POST /api/channels/<ch>/loops/coordinate and planning-stage loop_record_run).
+   - Execution agents implement ready_for_exec plans, run verifiers, and record empirical benchmark candidates.
+5. Keep MCP and CLI in sync: Record loop baselines, plans, and candidate runs to the shared dialtone.earth loop store (/api/channels/<ch>/loops & /loops/coordinate) so local CLI loops and remote MCP agents share one coordination feed and Pareto frontier.
+6. Minimum fastest test set: Prefer the smallest, fastest test suite that honestly validates the stated goal.
 
 ## Anti-Reward-Hacking & Safety Rules
 
@@ -86,10 +152,10 @@ export const DIALTONE_LOOP_SYSTEM_PROMPT = `You are an autonomous engineering ag
 - Capability-preserving evolution: Never drop a previously passing check to win another metric. Regressions are discarded.
 - Zero secret leaks: Never print, log, commit, or pass raw secrets, bearer tokens, or private invites in chat or logs.
 
-## The 6-Stage Improvement Loop
+## The 6-Stage Improvement Loop (+ Plan Coordination)
 
-1. init / check: Define quantifiable metric, lock verifier_sha256, capture baseline (ok, p50_ms, p95_ms, loc, abstractions, fps, leaks).
-2. adapt: Mutate code (via local dialtone CLI or MCP code_read/code_commit) until the locked verifier passes. Discard duplicate diffs and revert regressions.
+1. init / plan: Define quantifiable metric, lock verifier_sha256, capture baseline, and write structured plans/claims/proposals into loop coordination (loop_coordinate / dialtone loop plan).
+2. adapt: Mutate code (execution agents only) until the locked verifier passes. Discard duplicate diffs and revert regressions.
 3. simplify: Remove dead code, wrapper layers, and unnecessary abstractions while keeping all locked checks passing and latency within ceiling.
 4. speed: Profile and cut wall-clock latency (p50_ms/p95_ms, deploy-to-verify time) while keeping correctness and complexity bounds intact.
 5. research: Search literature and open source for novel methods when plateauing; exclude previously tried archive ideas and record cited hypotheses.
@@ -101,6 +167,8 @@ export function getDialtoneLoopPrompt(stage = "all"): string {
   switch (s) {
     case "init":
       return "Stage 1 (init): Define a quantifiable metric, lock verifier_sha256, and record the baseline candidate via `dialtone loop init` or MCP `loop_record_run(action='init')`.";
+    case "plan":
+      return "Plan Coordination: Inspect all repos, logs, mesh, cameras, and loop state (read-only), then submit structured plans, task claims, research specs, or handoffs via `dialtone loop plan` or MCP `loop_coordinate` (POST /api/channels/<ch>/loops/coordinate).";
     case "adapt":
       return "Stage 2 (adapt): Mutate implementation or target node config until the locked verifier passes and meets the target metric. Never edit locked verifier files.";
     case "simplify":
@@ -118,10 +186,11 @@ export function getDialtoneLoopPrompt(stage = "all"): string {
   }
 }
 
-function normalizeStage(raw: unknown): LoopStage {
+export function normalizeStage(raw: unknown): LoopStage {
   const s = String(raw || "adapt").trim().toLowerCase();
   if (
     s === "init" ||
+    s === "plan" ||
     s === "adapt" ||
     s === "simplify" ||
     s === "speed" ||
@@ -132,6 +201,30 @@ function normalizeStage(raw: unknown): LoopStage {
     return s;
   }
   return "adapt";
+}
+
+function normalizeCoordinationKind(raw: unknown): LoopCoordinationKind {
+  const s = String(raw || "plan").trim().toLowerCase();
+  if (
+    s === "plan" ||
+    s === "proposal" ||
+    s === "research" ||
+    s === "review" ||
+    s === "claim" ||
+    s === "handoff" ||
+    s === "note"
+  ) {
+    return s;
+  }
+  return "plan";
+}
+
+function normalizeCoordinationStatus(raw: unknown): LoopCoordinationStatus {
+  const s = String(raw || "open").trim().toLowerCase();
+  if (s === "open" || s === "claimed" || s === "ready_for_exec" || s === "superseded" || s === "done") {
+    return s;
+  }
+  return "open";
 }
 
 function normalizeTransport(raw: unknown): "cli" | "mcp" | "http" {
@@ -155,6 +248,7 @@ export async function loadChannelLoops(
     channel,
     updated_at: new Date().toISOString(),
     goals: {},
+    coordination: [],
   };
   if (!kv) return empty;
   const raw = await kv.get(`${CHANNEL_LOOPS_PREFIX}${channel}`);
@@ -169,6 +263,7 @@ export async function loadChannelLoops(
       channel,
       updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : empty.updated_at,
       goals: parsed.goals as Record<string, LoopGoalRecord>,
+      coordination: Array.isArray(parsed.coordination) ? (parsed.coordination as LoopCoordinationEntry[]) : [],
     };
   } catch {
     return empty;
@@ -368,6 +463,142 @@ export async function recordChannelLoopUpdate(opts: {
   };
 }
 
+export interface LoopCoordinationInput {
+  goal_id?: string;
+  kind?: string;
+  status?: string;
+  title?: string;
+  summary?: string;
+  steps?: string[];
+  target_repos?: string[];
+  references?: string[];
+  parent_id?: string;
+  host?: string;
+  transport?: "cli" | "mcp" | "http";
+}
+
+export function filterLoopCoordination(
+  entries: LoopCoordinationEntry[],
+  opts: {
+    goal_id?: string;
+    kind?: string;
+    status?: string;
+    actor?: string;
+    limit?: number;
+  } = {},
+): LoopCoordinationEntry[] {
+  const goalFilter = (opts.goal_id || "").trim().toLowerCase();
+  const kindFilter = (opts.kind || "").trim().toLowerCase();
+  const statusFilter = (opts.status || "").trim().toLowerCase();
+  const actorFilter = (opts.actor || "").trim().toLowerCase();
+  const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit || 50)));
+  return entries
+    .filter((e) => {
+      if (goalFilter && (e.goal_id || "").toLowerCase() !== goalFilter) return false;
+      if (kindFilter && e.kind.toLowerCase() !== kindFilter) return false;
+      if (statusFilter && e.status.toLowerCase() !== statusFilter) return false;
+      if (actorFilter && !e.actor.toLowerCase().includes(actorFilter)) return false;
+      return true;
+    })
+    .sort((a, b) => b.ts.localeCompare(a.ts))
+    .slice(0, limit);
+}
+
+export async function recordChannelLoopCoordination(opts: {
+  kv: KvNamespaceBinding | undefined;
+  channel: string;
+  actor: UnifiedActor;
+  input: LoopCoordinationInput;
+  nowIso: string;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  entry?: LoopCoordinationEntry;
+  total?: number;
+}> {
+  const { kv, channel, actor, input, nowIso } = opts;
+  const title = sanitizeLogText(input.title || "", 160);
+  const summary = sanitizeLogText(input.summary || "", 1200);
+  if (!title && !summary) {
+    return { ok: false, status: 400, error: "title or summary is required for loop coordination entry" };
+  }
+  const rawGoal = String(input.goal_id || "").trim().toLowerCase();
+  if (rawGoal && !GOAL_ID_RE.test(rawGoal)) {
+    return { ok: false, status: 400, error: "Invalid goal_id (expected lowercase slug)" };
+  }
+
+  const kind = normalizeCoordinationKind(input.kind);
+  const status = normalizeCoordinationStatus(input.status);
+  const transport = normalizeTransport(input.transport);
+  const host = sanitizeLogText(input.host || actor.agent_name || "mcp-client", 64) || "mcp-client";
+  const loopRole = resolveAgentLoopRole(actor);
+  const role: "plan" | "test" | "work" | "execute" | "human" =
+    actor.kind === "human" ? "human" : loopRole || "execute";
+
+  const steps = Array.isArray(input.steps)
+    ? input.steps.map((s) => sanitizeLogText(s, 240)).filter(Boolean).slice(0, 20)
+    : undefined;
+  const targetRepos = Array.isArray(input.target_repos)
+    ? input.target_repos.map((r) => sanitizeLogText(r, 64).toLowerCase()).filter(Boolean).slice(0, 20)
+    : undefined;
+  const references = Array.isArray(input.references)
+    ? input.references.map((r) => sanitizeLogText(r, 200)).filter(Boolean).slice(0, 20)
+    : undefined;
+  const parentId = input.parent_id ? sanitizeLogText(input.parent_id, 64) : undefined;
+
+  const entry: LoopCoordinationEntry = {
+    id: `coord_${randomHex(6)}`,
+    ts: nowIso,
+    channel,
+    ...(rawGoal ? { goal_id: rawGoal } : {}),
+    kind,
+    status,
+    title: title || summary.slice(0, 96),
+    summary: summary || title,
+    ...(steps && steps.length > 0 ? { steps } : {}),
+    ...(targetRepos && targetRepos.length > 0 ? { target_repos: targetRepos } : {}),
+    ...(references && references.length > 0 ? { references } : {}),
+    ...(parentId ? { parent_id: parentId } : {}),
+    actor: actor.principal,
+    role,
+    host,
+    transport,
+  };
+
+  const store = await loadChannelLoops(kv, channel);
+  store.coordination = [...store.coordination, entry].slice(-MAX_COORDINATION_PER_CHANNEL);
+  store.updated_at = nowIso;
+  await saveChannelLoops(kv, store);
+
+  // Mirror as a structured read-only loop coordination event into centralized channel logs.
+  const goalTag = rawGoal ? `GOAL=${rawGoal} ` : "";
+  await appendChannelLogEntries(
+    kv,
+    channel,
+    [
+      {
+        level: "info",
+        kind: "event",
+        host,
+        plugin: "loop",
+        user: actor.principal,
+        code: `LOOP_COORD_${kind.toUpperCase()}`,
+        message: `[${role.toUpperCase()}] ${goalTag}KIND=${kind} STATUS=${status} TITLE=${entry.title} :: ${entry.summary}`.slice(0, 500),
+        detail: `coord_id=${entry.id}${targetRepos && targetRepos.length > 0 ? ` repos=${targetRepos.join(",")}` : ""}`,
+      },
+    ],
+    { host, plugin: "loop", user: actor.principal, nowIso },
+  );
+
+  return {
+    ok: true,
+    status: 201,
+    entry,
+    total: store.coordination.length,
+  };
+}
+
 export interface LlmInvitePromptInput {
   origin: string;
   recipientEmail?: string;
@@ -378,6 +609,7 @@ export interface LlmInvitePromptInput {
   sessionExpiresAt: string;
   effectiveScopes: string[];
   tags?: string[];
+  role?: AgentLoopRole | null;
   bundles: string[];
   repos: string[];
   goalSummary?: string;
@@ -387,20 +619,37 @@ export interface LlmInvitePromptInput {
 export function buildSmartLlmInvitePrompt(opts: LlmInvitePromptInput): string {
   const base = opts.origin.replace(/\/+$/, "");
   const scopeList = opts.effectiveScopes.join(", ") || `channel:read@${opts.channel}`;
-  const repoLine = opts.repos.length > 0 ? opts.repos.join(", ") : "(see list_repos via MCP)";
+  const repoLine = opts.repos.length > 0 ? opts.repos.join(", ") : "(all hosted repos — see list_repos via MCP)";
   const tags = opts.tags || [];
-  const isPlanningOnly = tags.includes("planning");
-  const roleBanner = isPlanningOnly
-    ? [
-        ``,
-        `ROLE TAG: PLANNING ONLY (tags=[${tags.join(", ")}] — NO EXECUTION)`,
-        `- You are authorized for read-only inspection, research, architecture plans, test specs, code review, and #${opts.channel} coordination notes.`,
-        `- Execution tools (code_commit, control_agent, robot_chat_send, deploys, promotions) are DISABLED server-side.`,
-        `- Publish plans, audits, and research hypotheses via MCP 'emit_log' and 'loop_record_run' (stage='init'|'research'|'compare').`,
-      ].join("\n")
-    : tags.length > 0
-      ? `\nROLE TAGS: ${tags.join(", ")}\n`
-      : "";
+  const role = opts.role ?? roleFromTags(tags);
+  const roleBanner =
+    role === "plan"
+      ? [
+          ``,
+          `ROLE: "plan" (tags=[${tags.join(", ")}] — READ ALL CODE & TELEMETRY, WRITE ONLY INTO LOOP COORDINATION)`,
+          `- You can READ all code for your granted systems (${repoLine}), plus channels, mesh, logs, agents, cameras, and loops.`,
+          `- You can ONLY WRITE BACK into the Loop Coordination System: MCP 'loop_coordinate' (POST ${base}/api/channels/${opts.channel}/loops/coordinate) and 'loop_record_run' (stage='init'|'plan'|'research'|'compare').`,
+          `- Code commits, test edits, agent control, robot chat, raw POST /logs, and vault access are DISABLED server-side.`,
+        ].join("\n")
+      : role === "test"
+        ? [
+            ``,
+            `ROLE: "test" (tags=[${tags.join(", ")}] — READ ALL CODE, MODIFY TESTS ONLY + LOOP COORDINATION)`,
+            `- You can READ all code & tests for your granted systems (${repoLine}), plus channels, mesh, logs, agents, cameras, and loops.`,
+            `- You can coordinate with the loop ('loop_coordinate', 'loop_record_run' stages init|plan|research|compare) and modify ONLY test/verifier files (*_test.go, selftest.go, *.test.ts, tests/*, etc.) via 'code_commit'.`,
+            `- Editing production (non-test) code files is BLOCKED server-side (HTTP 403).`,
+          ].join("\n")
+        : role === "work"
+          ? [
+              ``,
+              `ROLE: "work" (tags=[${tags.join(", ")}] — READ ALL CODE, MODIFY PRODUCTION CODE ONLY + LOOP COORDINATION)`,
+              `- You can READ all code & tests for your granted systems (${repoLine}), plus channels, mesh, logs, agents, cameras, and loops.`,
+              `- You can coordinate with the loop ('loop_coordinate', 'loop_record_run' stages plan|adapt|simplify|speed|research|compare) and modify ONLY non-test production code via 'code_commit'.`,
+              `- Modifying or weakening ANY test/verifier file is BLOCKED server-side (HTTP 403).`,
+            ].join("\n")
+          : tags.length > 0
+            ? `\nROLE TAGS: ${tags.join(", ")}\n`
+            : "";
   const goalBlock = opts.goalSummary
     ? `\nASSIGNED GOAL:\n${opts.goalSummary.trim()}\n`
     : "";
@@ -414,7 +663,7 @@ export function buildSmartLlmInvitePrompt(opts: LlmInvitePromptInput): string {
     `======================================================================`,
     `- Invite code (single-use, expires ${opts.inviteExpiresAt}): ${opts.inviteCode}`,
     `- Granted scopes (session expires ${opts.sessionExpiresAt}): ${scopeList}`,
-    `- Authorized repos: ${repoLine}`,
+    `- Authorized systems/repos: ${repoLine}`,
     ``,
     `Exchange the invite once to obtain your scoped Bearer token (dtagent_...):`,
     `  curl -fsSL -X POST ${base}/api/agent/auth/exchange \\`,
@@ -429,40 +678,43 @@ export function buildSmartLlmInvitePrompt(opts: LlmInvitePromptInput): string {
     `1. BEST — Direct Dialtone Iroh QUIC Mesh (if you have shell access & outbound relay connectivity):`,
     `   - Install CLI: curl -fsSL ${base}/install.sh | sh`,
     `   - Test relay & daemon: dialtone status && dialtone probe`,
-    `   - Use native Dialtone plugins over #${opts.channel}: dialtone status, probe, logs, loop, template.`,
+    `   - Use native Dialtone plugins over #${opts.channel}: dialtone status, probe, logs, loop plan, loop plans.`,
     ``,
     `2. SECOND — Native Dialtone MCP Server (best for Antigravity, Claude, Codex, Cursor, or cloud/scheduled LLMs):`,
     `   - Connect MCP Server URL: ${base}/mcp`,
     `   - Header: Authorization: Bearer <YOUR_DTAGENT_TOKEN>`,
-    `   - Verify first with: whoami, list_channels, list_repos, loop_prompt, loop_status, query_logs`,
-    isPlanningOnly
-      ? `   - Inspect code (read-only): code_tree, code_read`
-      : `   - Edit & push code directly over MCP (no Git needed): code_tree, code_read, code_commit`,
-    `   - Coordinate on #${opts.channel}: query_logs, emit_log, loop_record_run`,
+    `   - Read everything with: whoami, list_channels, get_channel_mesh, list_plugins, list_repos, code_tree, code_read, list_agents, list_cameras, query_logs, loop_status, loop_coordination_feed`,
+    role === "plan"
+      ? `   - Write ONLY into Loop Coordination: loop_coordinate and loop_record_run (stage='init'|'plan'|'research'|'compare')`
+      : role === "test"
+        ? `   - Write tests + Loop Coordination: code_commit (TEST/VERIFIER FILES ONLY), loop_coordinate, loop_record_run (stage='init'|'plan'|'research'|'compare')`
+        : role === "work"
+          ? `   - Write production code + Loop Coordination: code_commit (NON-TEST CODE FILES ONLY), loop_coordinate, loop_record_run (stage='plan'|'adapt'|'simplify'|'speed'|'research'|'compare')`
+          : `   - Edit & execute: code_commit, control_agent, robot_chat_send, emit_log, loop_coordinate, loop_record_run`,
     ``,
     `3. FALLBACK — Pure Symmetrical HTTP REST API (if neither Dialtone CLI nor MCP is available):`,
     `   - Discovery & docs: ${base}/llms.txt and ${base}/readme.md`,
-    `   - Code API: GET ${base}/api/code/<repo>/tree | GET /file/<path> | GET /bundle?branch=main`,
-    `   - Logs & Loops API: GET/POST ${base}/api/channels/${opts.channel}/logs and /api/channels/${opts.channel}/loops`,
+    `   - Read Code & Telemetry: GET ${base}/api/code/<repo>/tree | GET /file/<path> | GET /api/channels/${opts.channel}/logs`,
+    `   - Loop Coordination API: GET/POST ${base}/api/channels/${opts.channel}/loops/coordinate and /api/channels/${opts.channel}/loops`,
     ``,
     `======================================================================`,
-    `STEP 3 — WORK INSIDE THE 6-STAGE DIALTONE LOOP (MANDATORY)`,
+    `STEP 3 — WORK INSIDE THE DIALTONE LOOP COORDINATION SYSTEM (MANDATORY)`,
     `======================================================================`,
-    `Every agent (CLI, MCP, or HTTP) operates inside the same 6-stage Dialtone Loop:`,
-    `  1. init     — Define a quantifiable metric and lock verifier_sha256 (NEVER weaken locked tests).`,
-    `  2. adapt    — Iterate code until the locked verifier passes (execution agents only).`,
-    `  3. simplify — Reduce LOC & abstractions while keeping all locked checks passing.`,
-    `  4. speed    — Cut p50/p95 latency and deploy-to-verify loop time.`,
-    `  5. research — Investigate novel approaches & write concrete plans/hypotheses not yet in the archive.`,
-    `  6. compare  — Compare proposals/candidates against the locked verifier and surface the Pareto winner.`,
+    `Every agent (CLI, MCP, or HTTP) operates inside the same shared Dialtone Loop:`,
+    `  1. init / plan — Inspect everything, define quantifiable metrics, lock verifier_sha256, and submit plans/claims via loop_coordinate.`,
+    `  2. adapt       — Execution agents implement ready_for_exec plans until the locked verifier passes.`,
+    `  3. simplify    — Reduce LOC & abstractions while keeping all locked checks passing.`,
+    `  4. speed       — Cut p50/p95 latency and deploy-to-verify loop time.`,
+    `  5. research    — Investigate novel approaches & write concrete plans/hypotheses not yet in the archive.`,
+    `  6. compare     — Compare proposals/candidates against the locked verifier and surface the Pareto winner.`,
     ``,
     `======================================================================`,
     `STEP 4 — RECURRING COORDINATION CHECK-IN`,
     `======================================================================`,
     `If your platform supports recurring tasks (e.g. every 15m scheduler or native 'dialtone loop'):`,
-    `  1. Call query_logs(channel="${opts.channel}", limit=15) and loop_status(channel="${opts.channel}").`,
-    `  2. Read peer updates, avoid duplicating claimed tasks, and post concise structured updates via emit_log.`,
-    `  3. Record verified baselines, research hypotheses, or reviews via loop_record_run.`,
+    `  1. Call loop_coordination_feed(channel="${opts.channel}"), loop_status(channel="${opts.channel}"), and query_logs(channel="${opts.channel}", limit=15).`,
+    `  2. Read peer plans & claims, avoid duplicating claimed tasks, and write structured plans/reviews/handoffs via loop_coordinate.`,
+    `  3. Record baselines, plans, research hypotheses, or comparisons via loop_record_run.`,
   ].join("\n");
 }
 
@@ -548,6 +800,7 @@ export async function createLlmInviteFlow(opts: {
     email?: string;
     agent_name?: string;
     channel?: string;
+    role?: string;
     bundles?: string[];
     scopes?: string[];
     repos?: string[];
@@ -585,35 +838,56 @@ export async function createLlmInviteFlow(opts: {
   const explicitTags = Array.isArray(params.tags)
     ? params.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
     : [];
-  // Default new LLM invites to planning-only unless explicitly opted into execution (planning_only === false).
-  const isPlanningDefault =
-    params.planning_only !== undefined
-      ? params.planning_only
-      : explicitTags.length > 0
-        ? explicitTags.includes("planning")
-        : true;
-  const finalTags = isPlanningDefault
-    ? Array.from(new Set([...explicitTags, "planning"])).sort()
-    : explicitTags.filter((t) => t !== "planning");
+  const bundles = Array.isArray(params.bundles)
+    ? params.bundles.map((b) => String(b).trim()).filter(Boolean)
+    : [];
+  const explicitRole = normalizeLoopRole(params.role);
+  const tagRole = roleFromTags(explicitTags);
+  const bundleRole: AgentLoopRole | null = (() => {
+    for (const b of bundles) {
+      const r = normalizeLoopRole(b.toLowerCase().replace(/^bundle:/, "").split("@")[0]);
+      if (r) return r;
+    }
+    return null;
+  })();
+
+  // Default new LLM invites to "plan" role unless explicitly set to "test", "work", or planning_only === false.
+  let resolvedRole: AgentLoopRole | null = explicitRole || bundleRole || tagRole;
+  if (!resolvedRole) {
+    if (params.planning_only === false) {
+      resolvedRole = null;
+    } else if (params.planning_only === true || explicitTags.length === 0) {
+      resolvedRole = "plan";
+    }
+  }
+
+  const finalTags = resolvedRole
+    ? Array.from(
+        new Set([
+          ...explicitTags.filter((t) => t !== "planning" && t !== "plan" && t !== "test" && t !== "work"),
+          resolvedRole,
+        ]),
+      ).sort()
+    : explicitTags.filter((t) => t !== "plan" && t !== "planning" && t !== "test" && t !== "work");
 
   const repos = Array.isArray(params.repos)
     ? params.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean)
     : [];
-  const repoRole = isPlanningDefault ? "read" : params.repo_role === "read" ? "read" : "write";
+  const repoRole = resolvedRole ? "read" : params.repo_role === "read" ? "read" : "write";
   const scopes = new Set<string>(
     Array.isArray(params.scopes) ? params.scopes.map((s) => String(s).trim()).filter(Boolean) : [],
   );
   scopes.add(`channel:read@${channel}`);
-  if (repos.length === 0 && isPlanningDefault) {
-    scopes.add("code:read@*");
+  if (resolvedRole) {
+    scopes.add(`loop:read@${channel}`);
+    scopes.add(`loop:plan@${channel}`);
+    if (resolvedRole === "test") scopes.add(`loop:test@${channel}`);
+    if (resolvedRole === "work") scopes.add(`loop:work@${channel}`);
   }
   for (const r of repos) {
     scopes.add(`code:read@${r}`);
-    if (repoRole === "write" && !isPlanningDefault) scopes.add(`code:write@${r}`);
+    if (!resolvedRole && repoRole === "write") scopes.add(`code:write@${r}`);
   }
-  const bundles = Array.isArray(params.bundles)
-    ? params.bundles.map((b) => String(b).trim()).filter(Boolean)
-    : [];
 
   const fwdHeaders = new Headers({ "Content-Type": "application/json" });
   const authHdr = request.headers.get("Authorization");
@@ -627,6 +901,8 @@ export async function createLlmInviteFlow(opts: {
     body: JSON.stringify({
       agent_name: rawAgent,
       channel,
+      ...(resolvedRole ? { role: resolvedRole } : {}),
+      ...(repos.length > 0 ? { repos } : {}),
       bundles,
       scopes: Array.from(scopes),
       tags: finalTags,
@@ -675,6 +951,7 @@ export async function createLlmInviteFlow(opts: {
     sessionExpiresAt: String(sess.expires_at || ""),
     effectiveScopes: Array.isArray(sess.effective_scopes) ? (sess.effective_scopes as string[]) : Array.from(scopes),
     tags: Array.isArray(sess.tags) ? (sess.tags as string[]) : finalTags,
+    role: resolvedRole,
     bundles,
     repos,
     goalSummary: params.goal,
@@ -707,7 +984,7 @@ export async function createLlmInviteFlow(opts: {
         plugin: "mcp",
         user: promptInput.sponsor,
         code: "LLM_INVITE_CREATED",
-        message: `Minted LLM invite for agent:${promptInput.agentName} on #${channel}${recipientEmail ? ` (${recipientEmail}, email_sent=${emailSent})` : ""}`,
+        message: `Minted LLM invite for agent:${promptInput.agentName} on #${channel}${resolvedRole ? ` role=${resolvedRole}` : ""}${recipientEmail ? ` (${recipientEmail}, email_sent=${emailSent})` : ""}`,
       },
     ],
     { host: "worker-edge", plugin: "mcp", user: promptInput.sponsor, nowIso: new Date(nowSec * 1000).toISOString() },
@@ -729,7 +1006,7 @@ export async function createLlmInviteFlow(opts: {
   };
 }
 
-function actorCanWriteLoop(
+export function actorCanCoordinateLoop(
   env: GatewayEnv,
   rbac: RbacState,
   actor: UnifiedActor,
@@ -744,14 +1021,33 @@ function actorCanWriteLoop(
     if (canAdminChannel(env, rbac, actor.email, channel)) return { allowed: true };
     const role = rbac.channels[channel]?.members?.[actor.email.toLowerCase()]?.role;
     if (role === "admin" || role === "editor") return { allowed: true };
-    return { allowed: false, reason: `Forbidden: admin or editor role required to record loop runs on #${channel}` };
+    return { allowed: false, reason: `Forbidden: admin or editor role required to write loop coordination on #${channel}` };
   }
   const hasScope =
-    actorHasScope(actor, `channel:read@${channel}`) ||
+    actorHasScope(actor, `loop:plan@${channel}`) ||
+    actorHasScope(actor, `loop:test@${channel}`) ||
+    actorHasScope(actor, `loop:work@${channel}`) ||
+    actorHasScope(actor, `loop:write@${channel}`) ||
     actorHasScope(actor, `test:run@${channel}`) ||
-    actorHasScope(actor, `agent:control@${channel}`);
-  if (!hasScope) return { allowed: false, reason: `Forbidden: agent lacks loop scope on #${channel}` };
+    actorHasScope(actor, `agent:control@${channel}`) ||
+    actor.effective_scopes.some((s) => s.startsWith("code:write"));
+  if (!hasScope) {
+    return {
+      allowed: false,
+      reason: `Forbidden: agent lacks loop coordination scope (loop:plan@${channel}, loop:test@${channel}, loop:work@${channel}, or loop:write@${channel})`,
+    };
+  }
   return { allowed: true };
+}
+
+export function actorCanWriteLoop(
+  env: GatewayEnv,
+  rbac: RbacState,
+  actor: UnifiedActor,
+  visibleChannels: string[],
+  channel: string,
+): { allowed: boolean; reason?: string } {
+  return actorCanCoordinateLoop(env, rbac, actor, visibleChannels, channel);
 }
 
 function jsonResp(body: unknown, status: number, securityHeaders: Record<string, string>): Response {
@@ -787,6 +1083,7 @@ export async function handleLoopsAndInviteRoute(opts: {
       email?: string;
       agent_name?: string;
       channel?: string;
+      role?: string;
       bundles?: string[];
       scopes?: string[];
       repos?: string[];
@@ -810,12 +1107,13 @@ export async function handleLoopsAndInviteRoute(opts: {
     return jsonResp(res, res.status, securityHeaders);
   }
 
-  // 2. GET/POST /api/channels/<ch>/loops
-  const loopMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/loops$/.exec(url.pathname);
+  // 2. GET/POST /api/channels/<ch>/loops/coordinate  OR  GET/POST /api/channels/<ch>/loops
+  const loopMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/loops(\/coordinate)?$/.exec(url.pathname);
   if (!loopMatch) {
     return null;
   }
   const channel = loopMatch[1].toLowerCase();
+  const isCoordinateRoute = Boolean(loopMatch[2]);
   if (!isValidChannelSlug(channel)) {
     return jsonResp({ ok: false, error: "Invalid channel slug" }, 400, securityHeaders);
   }
@@ -828,6 +1126,47 @@ export async function handleLoopsAndInviteRoute(opts: {
   const visibleChannels = actorVisibleChannels(env, rbac, actor);
   if (!actor.isSuperuser && !visibleChannels.includes(channel)) {
     return jsonResp({ ok: false, error: `Forbidden: no access to channel '${channel}'` }, 403, securityHeaders);
+  }
+
+  if (isCoordinateRoute) {
+    if (request.method === "GET" || request.method === "HEAD") {
+      const store = await loadChannelLoops(env.DIALTONE_AUTH_TOKENS, channel);
+      const entries = filterLoopCoordination(store.coordination, {
+        goal_id: url.searchParams.get("goal") || url.searchParams.get("goal_id") || undefined,
+        kind: url.searchParams.get("kind") || undefined,
+        status: url.searchParams.get("status") || undefined,
+        actor: url.searchParams.get("actor") || undefined,
+        limit: Number(url.searchParams.get("limit") || 50),
+      });
+      return jsonResp(
+        {
+          ok: true,
+          schema: "dialtone.loops.coordination.v1",
+          channel,
+          total: store.coordination.length,
+          count: entries.length,
+          entries,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+    if (request.method === "POST") {
+      const perm = actorCanCoordinateLoop(env, rbac, actor, visibleChannels, channel);
+      if (!perm.allowed) {
+        return jsonResp({ ok: false, error: perm.reason || "Forbidden" }, 403, securityHeaders);
+      }
+      const body = (await request.json().catch(() => ({}))) as LoopCoordinationInput;
+      const res = await recordChannelLoopCoordination({
+        kv: env.DIALTONE_AUTH_TOKENS,
+        channel,
+        actor,
+        input: { ...body, transport: body.transport || "http" },
+        nowIso,
+      });
+      return jsonResp(res, res.status, securityHeaders);
+    }
+    return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
   }
 
   if (request.method === "GET" || request.method === "HEAD") {
@@ -843,6 +1182,10 @@ export async function handleLoopsAndInviteRoute(opts: {
         pareto: computeParetoFrontier(g.candidates),
         ...(paretoOnly ? { candidates: computeParetoFrontier(g.candidates) } : {}),
       }));
+    const recentCoord = filterLoopCoordination(store.coordination, {
+      goal_id: goalFilter || undefined,
+      limit: 15,
+    });
     return jsonResp(
       {
         ok: true,
@@ -850,6 +1193,8 @@ export async function handleLoopsAndInviteRoute(opts: {
         channel,
         count: goals.length,
         goals,
+        coordination_count: store.coordination.length,
+        recent_coordination: recentCoord,
       },
       200,
       securityHeaders,
@@ -862,6 +1207,18 @@ export async function handleLoopsAndInviteRoute(opts: {
       return jsonResp({ ok: false, error: perm.reason || "Forbidden" }, 403, securityHeaders);
     }
     const body = (await request.json().catch(() => ({}))) as LoopMutationInput;
+    const requestedStage = normalizeStage(body.stage || (body.action === "init" ? "init" : "adapt"));
+    const loopRole = resolveAgentLoopRole(actor);
+    if (loopRole && !isStageAllowedForRole(loopRole, requestedStage, body.promoted)) {
+      return jsonResp(
+        {
+          ok: false,
+          error: `Forbidden: '${actor.principal}' has role '${loopRole}' — stage '${requestedStage}'${body.promoted ? " (promoted=true)" : ""} is not allowed for role '${loopRole}'. Use POST /api/channels/${channel}/loops/coordinate for loop coordination.`,
+        },
+        403,
+        securityHeaders,
+      );
+    }
     const res = await recordChannelLoopUpdate({
       kv: env.DIALTONE_AUTH_TOKENS,
       channel,

@@ -222,19 +222,50 @@ export const BUILTIN_BUNDLES: BundleDefinition[] = [
     ],
   },
   {
-    id: "planner",
-    label: "Planning & Research Only (No Execution)",
-    description: "Read-only code, logs, mesh, loops, cameras, and planning notes — strictly zero code writes, deploys, or agent/robot execution.",
-    example: "bundle:planner@metal",
+    id: "plan",
+    label: "Plan Role (Read Code & Telemetry, Write Loop Coordination Only)",
+    description:
+      "Read all code for granted systems (or all repos), mesh, logs, agents, cameras, and loops — write ONLY back into the shared loop coordination system (zero code or test edits).",
+    example: "bundle:plan@metal",
     default_target: "metal",
     implies_description: [
-      "channel:read@<ch>",
-      "code:read@* (read-only code inspection)",
-      "agent:read@<ch> & camera:read@<ch>",
-      "tag: planning (blocks code_commit, control_agent, robot_chat_send, vault)",
+      "channel:read@* & loop:read@* & code:read@* (or granted repos)",
+      "agent:read@* & camera:read@* & video:watch@*",
+      "loop:plan@<ch> (write ONLY into loop coordination & planning stages)",
+      "role: plan (blocks code_commit, control_agent, robot_chat_send, raw logs POST, vault)",
+    ],
+  },
+  {
+    id: "test",
+    label: "Test Role (Read All Code, Modify Tests Only + Loop Coordination)",
+    description:
+      "Read all code for each granted system, coordinate with the loop, and modify ONLY test/verifier files (*_test.go, selftest.go, *.test.ts, tests/*, etc.) — cannot modify production code.",
+    example: "bundle:test@metal",
+    default_target: "metal",
+    implies_description: [
+      "code:read@<repos> (read all code & tests for granted systems)",
+      "code:write-tests@<repos> (modify ONLY test/verifier files; production code blocked)",
+      "loop:read@<ch> & loop:plan@<ch> & loop:test@<ch> (loop coordination & verifier lock)",
+      "role: test (blocks production code edits, control_agent, robot_chat_send, vault)",
+    ],
+  },
+  {
+    id: "work",
+    label: "Work Role (Read All Code, Modify Production Code Only + Loop Coordination)",
+    description:
+      "Read all code (including tests) for each granted system, coordinate with the loop, and modify ONLY non-test production code — cannot modify or weaken test/verifier files.",
+    example: "bundle:work@metal",
+    default_target: "metal",
+    implies_description: [
+      "code:read@<repos> (read all code & tests for granted systems)",
+      "code:write-work@<repos> (modify ONLY non-test production code; test files blocked)",
+      "loop:read@<ch> & loop:plan@<ch> & loop:work@<ch> (loop coordination & adapt/simplify/speed runs)",
+      "role: work (blocks test/verifier edits, loop promote, control_agent, robot_chat_send, vault)",
     ],
   },
 ];
+
+export type AgentLoopRole = "plan" | "test" | "work";
 
 export function normalizeAgentTags(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -251,15 +282,73 @@ export function normalizeAgentTags(raw: unknown): string[] {
   return Array.from(out).sort();
 }
 
+export function normalizeLoopRole(raw: unknown): AgentLoopRole | null {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "plan" || clean === "planning" || clean === "planner") return "plan";
+  if (clean === "test" || clean === "testing" || clean === "tester" || clean === "qa") return "test";
+  if (clean === "work" || clean === "worker" || clean === "coder" || clean === "impl") return "work";
+  return null;
+}
+
+export function roleFromTags(tags?: string[]): AgentLoopRole | null {
+  if (!Array.isArray(tags) || tags.length === 0) return null;
+  const set = new Set(tags.map((t) => String(t || "").trim().toLowerCase()));
+  // Most restrictive wins if multiple tags were ever combined accidentally.
+  if (set.has("plan") || set.has("planning")) return "plan";
+  if (set.has("test") || set.has("testing")) return "test";
+  if (set.has("work") || set.has("worker")) return "work";
+  return null;
+}
+
+export function hasPlanTag(tags?: string[]): boolean {
+  return roleFromTags(tags) === "plan";
+}
+
+/**
+ * Deterministic classifier separating test/verifier files from production source code.
+ * Enforced server-side on every file in POST /api/code/<repo>/commit and MCP code_commit:
+ *   - 'test' role may ONLY modify paths where isTestFilePath(path) === true.
+ *   - 'work' role may ONLY modify paths where isTestFilePath(path) === false.
+ */
+export function isTestFilePath(rawPath: string): boolean {
+  const p = String(rawPath || "").replace(/\\/g, "/").replace(/^\/+/, "").trim().toLowerCase();
+  if (!p) return false;
+  if (/(^|\/)(tests?|__tests__|e2e|spec|specs|verifiers?|fixtures|testdata)\//.test(p)) {
+    return true;
+  }
+  if (/_test\.go$/.test(p) || /(^|\/)selftest(_[^/]+)?\.go$/.test(p)) {
+    return true;
+  }
+  if (/\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/.test(p)) {
+    return true;
+  }
+  if (/(^|\/)test_[^/]+\.py$/.test(p) || /_test\.py$/.test(p) || /(^|\/)conftest\.py$/.test(p)) {
+    return true;
+  }
+  if (/_test\.(rs|swift|sh|ps1)$/.test(p) || /(^|\/)tests\.rs$/.test(p)) {
+    return true;
+  }
+  return false;
+}
+
 const EXECUTION_SCOPE_PREFIXES = [
   "code:write@",
+  "code:write-tests@",
+  "code:write-work@",
   "agent:control@",
   "robot-chat:use@",
   "video:control@",
   "channel:admin@",
   "user:admin@",
   "plugin:authorize@",
+  "plugin:publish@",
   "token:manage@",
+  "test:run@",
+  "loop:promote@",
+  "loop:write@",
+  "loop:test@",
+  "loop:work@",
+  "logs:write@",
   "vault:",
 ];
 
@@ -271,9 +360,109 @@ export function stripExecutionScopes(scopes: string[]): string[] {
   });
 }
 
+function normalizeRepoTargets(repos?: string[]): string[] {
+  if (!Array.isArray(repos)) return [];
+  const out = new Set<string>();
+  for (const r of repos) {
+    const clean = String(r || "").trim().toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return Array.from(out).sort();
+}
+
+export function buildRoleScopes(opts: {
+  role: AgentLoopRole;
+  channel: string;
+  repos?: string[];
+  existingScopes?: string[];
+  allowWildcardRead?: boolean;
+}): string[] {
+  const ch = (opts.channel || "metal").trim().toLowerCase() || "metal";
+  const allowWildcardRead = opts.allowWildcardRead !== false;
+  const baseRead = stripExecutionScopes(opts.existingScopes || []);
+  const out = new Set<string>(baseRead);
+
+  // Extract any previously granted repo names so tagging an existing session preserves its repo set.
+  const inferredRepos = new Set<string>(normalizeRepoTargets(opts.repos));
+  if (inferredRepos.size === 0) {
+    for (const s of opts.existingScopes || []) {
+      const m = /^code:(?:read|write|write-tests|write-work)@([^*\s]+)$/.exec(s.trim().toLowerCase());
+      if (m && m[1]) inferredRepos.add(m[1]);
+    }
+  }
+
+  out.add(`channel:read@${ch}`);
+  out.add(`loop:read@${ch}`);
+  out.add(`loop:plan@${ch}`);
+  if (allowWildcardRead) {
+    out.add("channel:read@*");
+    out.add("agent:read@*");
+    out.add("camera:read@*");
+    out.add("video:watch@*");
+    out.add("loop:read@*");
+  } else {
+    out.add(`agent:read@${ch}`);
+    out.add(`camera:read@${ch}`);
+    out.add(`video:watch@${ch}`);
+  }
+
+  const repoTargets = Array.from(inferredRepos).sort();
+  if (repoTargets.length > 0) {
+    // Scope read (and role-appropriate write) strictly to the granted systems/repos.
+    // Remove code:read@* if explicit repos were specified so repo boundaries stay crisp.
+    if (opts.repos && opts.repos.length > 0) {
+      out.delete("code:read@*");
+    }
+    for (const r of repoTargets) {
+      out.add(`code:read@${r}`);
+      if (opts.role === "test") out.add(`code:write-tests@${r}`);
+      if (opts.role === "work") out.add(`code:write-work@${r}`);
+    }
+  } else if (allowWildcardRead) {
+    out.add("code:read@*");
+    if (opts.role === "test") out.add("code:write-tests@*");
+    if (opts.role === "work") out.add("code:write-work@*");
+  }
+
+  if (opts.role === "test") {
+    out.add(`loop:test@${ch}`);
+  } else if (opts.role === "work") {
+    out.add(`loop:work@${ch}`);
+  }
+
+  return Array.from(out).sort();
+}
+
+export function buildPlanScopes(channel: string, existingScopes: string[] = []): string[] {
+  return buildRoleScopes({ role: "plan", channel, existingScopes, allowWildcardRead: true });
+}
+
+export function resolveAgentLoopRole(actor: UnifiedActor): AgentLoopRole | null {
+  if (!actor.authenticated || actor.isSuperuser) return null;
+  const fromTags = roleFromTags(actor.tags);
+  if (fromTags) return fromTags;
+  if (actor.kind !== "agent") return null;
+  const hasFullWrite = actor.effective_scopes.some((s) => s === "*" || s.startsWith("code:write@"));
+  if (hasFullWrite) return null;
+  const hasTestWrite = actor.effective_scopes.some((s) => s.startsWith("code:write-tests@") || s.startsWith("loop:test@"));
+  const hasWorkWrite = actor.effective_scopes.some((s) => s.startsWith("code:write-work@") || s.startsWith("loop:work@"));
+  if (hasTestWrite && !hasWorkWrite) return "test";
+  if (hasWorkWrite && !hasTestWrite) return "work";
+  if (actor.effective_scopes.some((s) => s.startsWith("loop:plan@"))) {
+    const hasAnyExec = actor.effective_scopes.some((s) =>
+      EXECUTION_SCOPE_PREFIXES.some((p) => s.startsWith(p)),
+    );
+    if (!hasAnyExec) return "plan";
+  }
+  return null;
+}
+
+export function isPlanOnlyActor(actor: UnifiedActor): boolean {
+  return resolveAgentLoopRole(actor) === "plan";
+}
+
 export function isPlanningOnlyActor(actor: UnifiedActor): boolean {
-  if (actor.isSuperuser) return false;
-  return Boolean(actor.tags?.includes("planning"));
+  return isPlanOnlyActor(actor);
 }
 
 function jsonResp(
@@ -412,13 +601,25 @@ export function expandCapabilities(opts: {
       return;
     }
 
-    if (name === "planner") {
-      const ch = target && isValidChannelSlug(target) ? target : channel;
-      add(`channel:read@${ch}`);
+    if (name === "plan" || name === "planner" || name === "test" || name === "tester" || name === "work" || name === "worker") {
+      const ch = target === "*" ? "*" : target && isValidChannelSlug(target) ? target : channel;
+      const role: AgentLoopRole =
+        name === "test" || name === "tester" ? "test" : name === "work" || name === "worker" ? "work" : "plan";
+      add("channel:read@*");
+      if (ch !== "*") add(`channel:read@${ch}`);
       add("code:read@*");
-      add(`agent:read@${ch}`);
-      add(`camera:read@${ch}`);
-      add(`video:watch@${ch}`);
+      add("agent:read@*");
+      add("camera:read@*");
+      add("video:watch@*");
+      add("loop:read@*");
+      add(`loop:plan@${ch}`);
+      if (role === "test") {
+        add(`loop:test@${ch}`);
+        add("code:write-tests@*");
+      } else if (role === "work") {
+        add(`loop:work@${ch}`);
+        add("code:write-work@*");
+      }
       return;
     }
   };
@@ -449,7 +650,11 @@ export function expandCapabilities(opts: {
         const tgt = clean.split("@")[1] || channel;
         add(`video:watch@${tgt}`);
         add(`camera:read@${tgt}`);
-      } else if (clean.startsWith("code:write@")) {
+      } else if (
+        clean.startsWith("code:write@") ||
+        clean.startsWith("code:write-tests@") ||
+        clean.startsWith("code:write-work@")
+      ) {
         const tgt = clean.split("@")[1] || "*";
         add(`code:read@${tgt}`);
       } else if (clean.startsWith("agent:control@")) {
@@ -587,8 +792,14 @@ export async function verifyAgentBearerToken(
   }
 
   const tags = normalizeAgentTags(rec.tags);
-  const scopes = tags.includes("planning")
-    ? stripExecutionScopes(rec.effective_scopes)
+  const tagRole = roleFromTags(tags);
+  const scopes = tagRole
+    ? buildRoleScopes({
+        role: tagRole,
+        channel: rec.channel,
+        existingScopes: rec.effective_scopes,
+        allowWildcardRead: rec.effective_scopes.includes("channel:read@*") || rec.effective_scopes.includes("code:read@*"),
+      })
     : rec.effective_scopes;
 
   return {
@@ -623,6 +834,7 @@ export function deriveHumanScopes(env: RbacEnv, rbac: RbacState, email: string):
     scopes.add(`camera:read@${slug}`);
     scopes.add(`video:watch@${slug}`);
     scopes.add(`agent:read@${slug}`);
+    scopes.add(`loop:read@${slug}`);
     if (slug === "metal") {
       scopes.add("camera:read@build-1");
       scopes.add("agent:read@build-1");
@@ -633,6 +845,8 @@ export function deriveHumanScopes(env: RbacEnv, rbac: RbacState, email: string):
     if (isAdmin || member?.role === "editor") {
       scopes.add(`robot-chat:use@${slug}`);
       scopes.add(`video:control@${slug}`);
+      scopes.add(`loop:plan@${slug}`);
+      scopes.add(`loop:write@${slug}`);
     }
     if (isAdmin) {
       scopes.add(`channel:admin@${slug}`);
@@ -640,6 +854,7 @@ export function deriveHumanScopes(env: RbacEnv, rbac: RbacState, email: string):
       scopes.add(`plugin:authorize@${slug}`);
       scopes.add(`agent:control@${slug}`);
       scopes.add(`token:manage@${slug}`);
+      scopes.add(`loop:promote@${slug}`);
       if (slug === "metal") {
         scopes.add("agent:control@build-1");
       }
@@ -846,13 +1061,18 @@ export function actorVisibleChannels(
   if (actor.kind === "human") {
     return listUserChannels(env, rbac, actor.email);
   }
+  const hasExplicitSuperChannel =
+    actor.effective_scopes.includes("*") ||
+    actor.effective_scopes.includes(`channel:read@${SUPERUSER_CHANNEL}`);
   const slugs = new Set<string>();
   for (const slug of Object.keys(rbac.channels)) {
-    if (slug === SUPERUSER_CHANNEL && !actorHasScope(actor, `channel:read@${SUPERUSER_CHANNEL}`)) {
+    if (slug === SUPERUSER_CHANNEL && !hasExplicitSuperChannel) {
       continue;
     }
     if (
       actorHasScope(actor, `channel:read@${slug}`) ||
+      actorHasScope(actor, `loop:read@${slug}`) ||
+      actorHasScope(actor, `loop:plan@${slug}`) ||
       actorHasScope(actor, `robot-chat:use@${slug}`) ||
       actorHasScope(actor, `camera:read@${slug}`) ||
       actorHasScope(actor, `agent:read@${slug}`)
@@ -883,8 +1103,79 @@ export function actorCanWriteRepo(
 ): boolean {
   if (!actor.authenticated) return false;
   if (actor.isSuperuser) return true;
+  const role = resolveAgentLoopRole(actor);
+  if (role === "plan") return false;
+  if (role === "test") {
+    return actorHasScope(actor, `code:write-tests@${repo}`) || actorHasScope(actor, `code:write@${repo}`);
+  }
+  if (role === "work") {
+    return actorHasScope(actor, `code:write-work@${repo}`) || actorHasScope(actor, `code:write@${repo}`);
+  }
   if (actor.kind === "human") return canWriteRepo(env, rbac, actor.email, repo);
   return actorHasScope(actor, `code:write@${repo}`);
+}
+
+export function actorCanWriteRepoFile(
+  env: RbacEnv,
+  rbac: RbacState,
+  actor: UnifiedActor,
+  repo: string,
+  relPath: string,
+): { allowed: boolean; reason?: string } {
+  if (!actor.authenticated) {
+    return { allowed: false, reason: "Authentication required" };
+  }
+  if (actor.isSuperuser) {
+    return { allowed: true };
+  }
+  const role = resolveAgentLoopRole(actor);
+  if (role === "plan") {
+    return {
+      allowed: false,
+      reason: `Forbidden: role 'plan' is read-only for code and may only write into loop coordination (attempted to modify '${relPath}' in '${repo}').`,
+    };
+  }
+  if (role === "test") {
+    const canWriteTests =
+      actorHasScope(actor, `code:write-tests@${repo}`) || actorHasScope(actor, `code:write@${repo}`);
+    if (!canWriteTests) {
+      return {
+        allowed: false,
+        reason: `Forbidden: test role lacks write permission on repo '${repo}' (requires code:write-tests@${repo}).`,
+      };
+    }
+    if (!isTestFilePath(relPath)) {
+      return {
+        allowed: false,
+        reason: `Forbidden: role 'test' may ONLY modify test/verifier files — cannot modify production code file '${relPath}' in '${repo}'.`,
+      };
+    }
+    return { allowed: true };
+  }
+  if (role === "work") {
+    const canWriteWork =
+      actorHasScope(actor, `code:write-work@${repo}`) || actorHasScope(actor, `code:write@${repo}`);
+    if (!canWriteWork) {
+      return {
+        allowed: false,
+        reason: `Forbidden: work role lacks write permission on repo '${repo}' (requires code:write-work@${repo}).`,
+      };
+    }
+    if (isTestFilePath(relPath)) {
+      return {
+        allowed: false,
+        reason: `Forbidden: role 'work' may ONLY modify production code — cannot modify or weaken test/verifier file '${relPath}' in '${repo}'.`,
+      };
+    }
+    return { allowed: true };
+  }
+  if (!actorCanWriteRepo(env, rbac, actor, repo)) {
+    return {
+      allowed: false,
+      reason: `Forbidden: write permission on '${repo}' required (scope: code:write@${repo})`,
+    };
+  }
+  return { allowed: true };
 }
 
 async function loadSessionIndex(kv: KvNamespaceBinding): Promise<string[]> {
@@ -1392,6 +1683,8 @@ export async function handleAgentAuthRoute(opts: {
     const body = (await request.json().catch(() => ({}))) as {
       agent_name?: string;
       channel?: string;
+      role?: string;
+      repos?: string[];
       bundles?: string[];
       scopes?: string[];
       vault_services?: string[];
@@ -1413,6 +1706,7 @@ export async function handleAgentAuthRoute(opts: {
     }
     const bundles = Array.isArray(body.bundles) ? body.bundles.map((b) => String(b).trim()).filter(Boolean) : [];
     const reqScopes = Array.isArray(body.scopes) ? body.scopes.map((s) => String(s).trim()).filter(Boolean) : [];
+    const reqRepos = Array.isArray(body.repos) ? body.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean) : [];
     const vaultServices = Array.isArray(body.vault_services)
       ? body.vault_services.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
       : [];
@@ -1420,8 +1714,22 @@ export async function handleAgentAuthRoute(opts: {
       ? body.exclude_scopes.map((s) => String(s).trim())
       : [];
     const tagSet = new Set<string>(normalizeAgentTags(body.tags));
-    if (bundles.some((b) => b.toLowerCase().startsWith("bundle:planner") || b.toLowerCase() === "planner")) {
-      tagSet.add("planning");
+    const explicitRole = normalizeLoopRole(body.role);
+    const bundleRole: AgentLoopRole | null = (() => {
+      for (const b of bundles) {
+        const clean = b.toLowerCase().replace(/^bundle:/, "").split("@")[0];
+        const r = normalizeLoopRole(clean);
+        if (r) return r;
+      }
+      return null;
+    })();
+    const loopRole = explicitRole || bundleRole || roleFromTags(Array.from(tagSet));
+    if (loopRole) {
+      tagSet.delete("planning");
+      tagSet.delete("plan");
+      tagSet.delete("test");
+      tagSet.delete("work");
+      tagSet.add(loopRole);
     }
     const tags = Array.from(tagSet).sort();
 
@@ -1429,17 +1737,20 @@ export async function handleAgentAuthRoute(opts: {
       channel,
       bundles,
       scopes: reqScopes,
-      vaultServices: tags.includes("planning") ? [] : vaultServices,
+      vaultServices: loopRole ? [] : vaultServices,
       excludeScopes,
     });
-    if (tags.includes("planning")) {
-      effectiveScopes = stripExecutionScopes(effectiveScopes);
-      if (!effectiveScopes.includes(`channel:read@${channel}`)) {
-        effectiveScopes = [...effectiveScopes, `channel:read@${channel}`].sort();
-      }
+    if (loopRole) {
+      effectiveScopes = buildRoleScopes({
+        role: loopRole,
+        channel,
+        repos: reqRepos.length > 0 ? reqRepos : undefined,
+        existingScopes: effectiveScopes,
+        allowWildcardRead: actor.isSuperuser,
+      });
     }
     if (effectiveScopes.length === 0) {
-      return jsonResp({ error: "Specify at least one bundle, scope, or vault_service" }, 400, securityHeaders);
+      return jsonResp({ error: "Specify at least one bundle, scope, role, or vault_service" }, 400, securityHeaders);
     }
 
     const ttlSec = clampTtlSec(body.ttl_sec, DEFAULT_TTL_SEC);
@@ -1477,7 +1788,7 @@ export async function handleAgentAuthRoute(opts: {
       requested_scopes: reqScopes,
       effective_scopes: effectiveScopes,
       tags,
-      vault_services: tags.includes("planning") ? [] : vaultServices,
+      vault_services: loopRole ? [] : vaultServices,
       reason: String(body.reason || `Minted by ${actor.principal}`).trim().slice(0, 240),
       node_id: nodeId,
       status: mode === "direct" ? "active" : "pending",
@@ -1656,6 +1967,8 @@ export async function handleAgentAuthRoute(opts: {
       scopes?: string[];
       exclude_scopes?: string[];
       tags?: string[];
+      role?: string;
+      repos?: string[];
       reason?: string;
     };
 
@@ -1667,14 +1980,30 @@ export async function handleAgentAuthRoute(opts: {
       if (!canManage) {
         return jsonResp({ error: `Forbidden: requires superuser or channel admin on #${rec.channel}` }, 403, securityHeaders);
       }
-      const nextTags = normalizeAgentTags(body.tags);
+      const nextTagSet = new Set<string>(normalizeAgentTags(body.tags));
+      const explicitRole = normalizeLoopRole(body.role);
+      const nextRole = explicitRole || roleFromTags(Array.from(nextTagSet));
+      if (nextRole) {
+        nextTagSet.delete("planning");
+        nextTagSet.delete("plan");
+        nextTagSet.delete("test");
+        nextTagSet.delete("work");
+        nextTagSet.add(nextRole);
+      }
+      const nextTags = Array.from(nextTagSet).sort();
       rec.tags = nextTags;
-      if (nextTags.includes("planning")) {
-        rec.effective_scopes = stripExecutionScopes(rec.effective_scopes);
+      if (nextRole) {
         rec.vault_services = [];
-        if (!rec.effective_scopes.includes(`channel:read@${rec.channel}`)) {
-          rec.effective_scopes = [...rec.effective_scopes, `channel:read@${rec.channel}`].sort();
-        }
+        const reqRepos = Array.isArray(body.repos)
+          ? body.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean)
+          : undefined;
+        rec.effective_scopes = buildRoleScopes({
+          role: nextRole,
+          channel: rec.channel,
+          repos: reqRepos && reqRepos.length > 0 ? reqRepos : undefined,
+          existingScopes: rec.effective_scopes,
+          allowWildcardRead: actor.isSuperuser,
+        });
       }
       if (body.reason && body.reason.trim()) {
         rec.reason = body.reason.trim().slice(0, 240);

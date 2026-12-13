@@ -1,6 +1,7 @@
 import {
   actorHasScope,
   listAgentSessions,
+  resolveAgentLoopRole,
   type UnifiedActor,
 } from "./agent-auth.ts";
 import type { KvNamespaceBinding } from "./auth.ts";
@@ -780,6 +781,17 @@ export async function handleVideoControlRoute(opts: {
       return jsonResp(result, 200, securityHeaders);
     }
     if (request.method === "POST") {
+      const loopRole = actor ? resolveAgentLoopRole(actor) : null;
+      if (loopRole && actor) {
+        return jsonResp(
+          {
+            ok: false,
+            error: `Forbidden: '${actor.principal}' has role '${loopRole}' — coordinate through the Loop Coordination System (POST /api/channels/${channel}/loops/coordinate or MCP loop_coordinate) rather than raw channel log writes.`,
+          },
+          403,
+          securityHeaders,
+        );
+      }
       const body = (await request.json().catch(() => ({}))) as ChannelLogInput & {
         entries?: ChannelLogInput[];
       };

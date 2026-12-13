@@ -470,7 +470,7 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   assert.equal(sentEmails.length, 1);
   assert.equal(sentEmails[0].to, "partner@example.com");
   assert.match(inviteData.llm_prompt, /https:\/\/dialtone\.earth\/mcp/);
-  assert.match(inviteData.llm_prompt, /6-STAGE DIALTONE LOOP/);
+  assert.match(inviteData.llm_prompt, /DIALTONE LOOP/);
   assert.match(inviteData.llm_prompt, /RECURRING COORDINATION CHECK-IN/);
   assert.match(inviteData.llm_prompt, /fps>=30 && leaks==0/);
 
@@ -491,11 +491,11 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   const sessionId = exJson.session_id;
   assert.match(sessionId, /^ag_/);
 
-  // 3. Remote LLM initializes MCP and gets 6-stage loop instructions
+  // 3. Remote LLM initializes MCP and gets Dialtone Loop instructions
   const initRes = await mcpPost(env, { jsonrpc: "2.0", id: 2, method: "initialize" }, agentToken);
   assert.equal(initRes.status, 200);
   const initJson = await initRes.json();
-  assert.match(initJson.result.instructions, /6-stage Dialtone Loop/);
+  assert.match(initJson.result.instructions, /Dialtone Loop/);
 
   // 4. Remote LLM edits code on authorized repo `dialtone-demo` via MCP (commit -> tree -> read)
   const commitRes = await mcpPost(
@@ -662,7 +662,7 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   const httpLoopsJson = await httpLoops.json();
   assert.equal(httpLoopsJson.goals[0].pareto[0].fps, 58);
 
-  // 5b. Superuser tags live session as planning-only -> execution tools hidden & blocked immediately without breaking token!
+  // 5b. Superuser tags live session as plan-only -> execution & raw log tools hidden & blocked immediately!
   const tagRes = await mcpPost(
     env,
     {
@@ -671,23 +671,27 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
       method: "tools/call",
       params: {
         name: "tag_session",
-        arguments: { session_id: sessionId, tags: ["planning"], reason: "planning only" },
+        arguments: { session_id: sessionId, tags: ["planning"], reason: "plan only" },
       },
     },
     env.LIVE_CONTROL_TOKEN,
   );
   const tagData = (await tagRes.json()).result.structuredContent;
   assert.equal(tagData.ok, true);
-  assert.deepEqual(tagData.session.tags, ["planning"]);
+  assert.deepEqual(tagData.session.tags, ["plan"]);
   assert.equal(tagData.session.effective_scopes.some((s) => s.startsWith("code:write@")), false);
+  assert.equal(tagData.session.effective_scopes.includes("loop:plan@metal"), true);
 
   const plannerTools = (
     await (await mcpPost(env, { jsonrpc: "2.0", id: 92, method: "tools/list" }, agentToken)).json()
   ).result.tools.map((t) => t.name);
   assert.equal(plannerTools.includes("code_commit"), false);
+  assert.equal(plannerTools.includes("emit_log"), false);
   assert.equal(plannerTools.includes("control_agent"), false);
   assert.equal(plannerTools.includes("robot_chat_send"), false);
   assert.equal(plannerTools.includes("code_read"), true);
+  assert.equal(plannerTools.includes("loop_coordinate"), true);
+  assert.equal(plannerTools.includes("loop_coordination_feed"), true);
 
   const blockedCommit = await mcpPost(
     env,
@@ -704,7 +708,54 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   );
   const blockedCommitJson = await blockedCommit.json();
   assert.equal(blockedCommitJson.result.isError, true);
-  assert.match(blockedCommitJson.result.content[0].text, /tagged 'planning'/);
+  assert.match(blockedCommitJson.result.content[0].text, /role 'plan'/);
+
+  // Plan role writes cleanly into loop coordination & reads back
+  const planCoord = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 931,
+      method: "tools/call",
+      params: {
+        name: "loop_coordinate",
+        arguments: {
+          channel: "metal",
+          goal_id: "amr-tools-fps",
+          kind: "plan",
+          status: "ready_for_exec",
+          title: "Add 30fps settle gate",
+          summary: "Wait for 5 consecutive rAF frames >=30fps before capture",
+          target_repos: ["dialtone-demo"],
+        },
+      },
+    },
+    agentToken,
+  );
+  const planCoordData = (await planCoord.json()).result.structuredContent;
+  assert.equal(planCoordData.ok, true);
+  assert.equal(planCoordData.entry.role, "plan");
+
+  // Plan role is blocked on raw HTTP POST /api/channels/metal/logs and POST /loops stage=adapt
+  const rawLogBlocked = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/logs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "raw log bypass attempt" }),
+    }),
+    env,
+  );
+  assert.equal(rawLogBlocked.status, 403);
+
+  const rawAdaptBlocked = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/loops", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ goal_id: "amr-tools-fps", stage: "adapt", summary: "should block" }),
+    }),
+    env,
+  );
+  assert.equal(rawAdaptBlocked.status, 403);
 
   // Read-only code inspection still works on the same active token
   const stillReads = await mcpPost(
@@ -719,7 +770,7 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   );
   assert.match((await stillReads.json()).result.content[0].text, /MinFPS = 30/);
 
-  // 5c. Default create_llm_invite defaults to planning-only with ROLE TAG banner
+  // 5c. Default create_llm_invite defaults to role 'plan' with ROLE banner
   const defaultPlanInvite = await mcpPost(
     env,
     {
@@ -734,8 +785,8 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
     env.LIVE_CONTROL_TOKEN,
   );
   const planInvData = (await defaultPlanInvite.json()).result.structuredContent;
-  assert.deepEqual(planInvData.session.tags, ["planning"]);
-  assert.match(planInvData.llm_prompt, /ROLE TAG: PLANNING ONLY/);
+  assert.deepEqual(planInvData.session.tags, ["plan"]);
+  assert.match(planInvData.llm_prompt, /ROLE: "plan"/);
 
   // 6. Superuser revokes session over MCP -> remote LLM immediately receives 401 on /mcp
   const revokeRes = await mcpPost(
@@ -753,4 +804,267 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   const afterRevoke = await mcpPost(env, { jsonrpc: "2.0", id: 11, method: "tools/list" }, agentToken);
   assert.equal(afterRevoke.status, 401);
 });
+
+test("plan, test, and work roles enforce per-repo read-all + strict test-vs-code write isolation", async () => {
+  const kv = makeKv();
+  const r2 = makeR2();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-999999",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+  };
+  const targetRepos = ["dialtone-earth", "dialtone", "dialtone-shell", "dialtone-agent"];
+
+  // Seed files across granted repos + one unlisted repo ("dialtone-ios")
+  for (const repo of [...targetRepos, "dialtone-ios"]) {
+    const seed = await mcpPost(
+      env,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "code_commit",
+          arguments: {
+            repo,
+            message: `seed ${repo}`,
+            files: [
+              { path: "cli.go", content: `package main // ${repo}\n` },
+              { path: "cli_test.go", content: `package main // test ${repo}\n` },
+              { path: "selftest.go", content: `package main // selftest ${repo}\n` },
+            ],
+          },
+        },
+      },
+      env.LIVE_CONTROL_TOKEN,
+    );
+    assert.equal((await seed.json()).result.structuredContent.ok, true);
+  }
+
+  async function mintRoleToken(agentName, role, repos) {
+    const invRes = await mcpPost(
+      env,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "create_llm_invite",
+          arguments: { agent_name: agentName, channel: "metal", role, repos, send_email: false },
+        },
+      },
+      env.LIVE_CONTROL_TOKEN,
+    );
+    const inv = (await invRes.json()).result.structuredContent;
+    assert.equal(inv.ok, true);
+    assert.deepEqual(inv.session.tags, [role]);
+    const ex = await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: inv.invite_code }),
+      }),
+      env,
+    );
+    assert.equal(ex.status, 200);
+    return (await ex.json()).token;
+  }
+
+  const planTok = await mintRoleToken("arch-planner", "plan", targetRepos);
+  const testTok = await mintRoleToken("qa-tester", "test", targetRepos);
+  const workTok = await mintRoleToken("core-worker", "work", targetRepos);
+
+  // 1. All 3 roles can read ALL code (prod + test) in granted repos, and CANNOT read unlisted dialtone-ios
+  for (const [label, tok, expectedWriteMode] of [
+    ["plan", planTok, "read_only"],
+    ["test", testTok, "tests_only"],
+    ["work", workTok, "code_only"],
+  ]) {
+    const reposRes = (await (await mcpPost(env, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_repos", arguments: {} } }, tok)).json()).result.structuredContent;
+    const names = reposRes.repos.map((r) => r.name).sort();
+    assert.deepEqual(names, [...targetRepos].sort(), `${label} sees exact granted repos`);
+    assert.ok(reposRes.repos.every((r) => r.write_mode === expectedWriteMode), `${label} write_mode=${expectedWriteMode}`);
+
+    const readProd = await mcpPost(env, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "code_read", arguments: { repo: "dialtone-shell", path: "cli.go" } } }, tok);
+    assert.match((await readProd.json()).result.content[0].text, /package main \/\/ dialtone-shell/);
+
+    const readTest = await mcpPost(env, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "code_read", arguments: { repo: "dialtone-shell", path: "cli_test.go" } } }, tok);
+    assert.match((await readTest.json()).result.content[0].text, /test dialtone-shell/);
+
+    const readUnlisted = await mcpPost(env, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "code_read", arguments: { repo: "dialtone-ios", path: "cli.go" } } }, tok);
+    assert.equal((await readUnlisted.json()).result.isError, true, `${label} blocked from unlisted repo`);
+  }
+
+  // 2. TEST role: CAN write test/verifier files, CANNOT write production code (even in mixed commit) or push raw bundles!
+  const testWriteOk = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: {
+          repo: "dialtone-shell",
+          message: "test: add shell smoke verifier",
+          files: [
+            { path: "cli_test.go", content: "package main // updated test\n" },
+            { path: "registry/tests/shell.test.mjs", content: "// new verifier\n" },
+          ],
+        },
+      },
+    },
+    testTok,
+  );
+  assert.equal((await testWriteOk.json()).result.structuredContent.ok, true);
+
+  const testWriteProdBlocked = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: {
+          repo: "dialtone-shell",
+          message: "should fail: touching prod code",
+          files: [
+            { path: "cli_test.go", content: "package main // ok\n" },
+            { path: "cli.go", content: "package main // FORBIDDEN\n" },
+          ],
+        },
+      },
+    },
+    testTok,
+  );
+  const testProdJson = await testWriteProdBlocked.json();
+  assert.equal(testProdJson.result.isError, true);
+  assert.match(testProdJson.result.content[0].text, /role 'test' may ONLY modify test\/verifier files/);
+
+  // Test role can coordinate with loop
+  const testCoord = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: {
+        name: "loop_coordinate",
+        arguments: { channel: "metal", goal_id: "shell-fast", kind: "review", status: "open", title: "Locked shell verifier", summary: "cli_test.go locked" },
+      },
+    },
+    testTok,
+  );
+  assert.equal((await testCoord.json()).result.structuredContent.entry.role, "test");
+
+  // 3. WORK role: CAN write production code + adapt loop, CANNOT modify ANY test/verifier file or promote!
+  const workWriteOk = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: {
+          repo: "dialtone-shell",
+          message: "feat: speed up shell dispatch",
+          files: [{ path: "cli.go", content: "package main // fast impl\n" }],
+        },
+      },
+    },
+    workTok,
+  );
+  assert.equal((await workWriteOk.json()).result.structuredContent.ok, true);
+
+  for (const forbiddenTestFile of ["cli_test.go", "selftest.go", "tests/e2e.ts", "registry/worker/mcp.spec.ts"]) {
+    const workBlocked = await mcpPost(
+      env,
+      {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "code_commit",
+          arguments: {
+            repo: "dialtone-shell",
+            message: "should fail: weakening tests",
+            files: [{ path: forbiddenTestFile, content: "// tampered\n" }],
+          },
+        },
+      },
+      workTok,
+    );
+    const wbJson = await workBlocked.json();
+    assert.equal(wbJson.result.isError, true, `work role must be blocked on ${forbiddenTestFile}`);
+    assert.match(wbJson.result.content[0].text, /role 'work' may ONLY modify production code/);
+  }
+
+  // Work role can record adapt stage and coordinate with loop, but cannot promote
+  const workAdapt = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 22,
+      method: "tools/call",
+      params: {
+        name: "loop_record_run",
+        arguments: { channel: "metal", goal_id: "shell-fast", stage: "adapt", ok: true, p95_ms: 18, summary: "fast shell" },
+      },
+    },
+    workTok,
+  );
+  assert.equal((await workAdapt.json()).result.structuredContent.ok, true);
+
+  const workPromoteBlocked = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 23,
+      method: "tools/call",
+      params: {
+        name: "loop_record_run",
+        arguments: { channel: "metal", goal_id: "shell-fast", stage: "promote", promoted: true },
+      },
+    },
+    workTok,
+  );
+  assert.equal((await workPromoteBlocked.json()).result.isError, true);
+
+  // Raw git bundle push MUST be blocked for test and work roles (forces per-file commit guard)
+  for (const tok of [testTok, workTok]) {
+    const pushRes = await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/code/dialtone-shell/push", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${tok}`,
+          "X-Dialtone-Sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+      env,
+    );
+    assert.equal(pushRes.status, 403);
+  }
+
+  // Loop coordination feed shows entries from test role cleanly via MCP & resource URI
+  const feedRes = await mcpPost(
+    env,
+    { jsonrpc: "2.0", id: 30, method: "tools/call", params: { name: "loop_coordination_feed", arguments: { channel: "metal" } } },
+    planTok,
+  );
+  const feedData = (await feedRes.json()).result.structuredContent;
+  assert.equal(feedData.ok, true);
+  assert.equal(feedData.entries.some((e) => e.role === "test" && e.title === "Locked shell verifier"), true);
+
+  const coordResource = await mcpPost(
+    env,
+    { jsonrpc: "2.0", id: 31, method: "resources/read", params: { uri: "dialtone://channels/metal/coordination" } },
+    planTok,
+  );
+  assert.match((await coordResource.json()).result.contents[0].text, /Locked shell verifier/);
+});
+
 

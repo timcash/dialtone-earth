@@ -589,30 +589,33 @@ function renderAdminHtml(opts: {
 
   const llmInviteSection = `<section class="card">
     <h2>INVITE USER / LLM TO MCP &amp; DIALTONE LOOP (<code>/${escapeHtml(slug)}</code>)</h2>
-    <p class="muted">Mint a single-use scoped <code>dtinv_...</code> invite, email the recipient a ready-to-paste LLM prompt targeting <code>https://dialtone.earth/mcp</code>, and let their LLM auto-select the best transport (<strong>Direct Dialtone Iroh CLI → MCP → HTTP</strong>) inside the 6-stage Dialtone Loop.</p>
+    <p class="muted">Mint a single-use scoped <code>dtinv_...</code> invite with role <strong><code>plan</code></strong> (read + loop coordination only), <strong><code>test</code></strong> (read all code + modify tests only + loop coordination), or <strong><code>work</code></strong> (read all code + modify production code only + loop coordination) scoped to the listed systems/repos.</p>
     <form id="llm-invite-form">
       <div class="inline-form">
         <input name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" placeholder="recipient@example.com (optional — emails prompt)" />
-        <input name="agent_name" autocapitalize="none" autocorrect="off" placeholder="agent name (e.g. partner-codex)" />
-        <input name="repos" autocapitalize="none" autocorrect="off" placeholder="repos (comma-separated, e.g. dialtone-browser,dialtone-assembler)" />
+        <input name="agent_name" autocapitalize="none" autocorrect="off" placeholder="agent name (e.g. qa-shell-agent)" />
+        <input name="repos" autocapitalize="none" autocorrect="off" placeholder="systems/repos (e.g. dialtone-earth,dialtone,dialtone-shell,dialtone-agent)" />
       </div>
       <div class="inline-form" style="margin-top:8px;">
+        <select name="role" aria-label="Loop Role">
+          <option value="plan" selected>plan — Read all code &amp; telemetry, write ONLY loop coordination</option>
+          <option value="test">test — Read all code, modify TESTS ONLY + loop coordination</option>
+          <option value="work">work — Read all code, modify PRODUCTION CODE ONLY + loop coordination</option>
+          <option value="full">full — Custom scopes / full execution (no role guard)</option>
+        </select>
         <select name="bundle" aria-label="Capability bundle">
-          <option value="bundle:planner@metal" selected>bundle:planner@metal (Planning &amp; Research ONLY — no execution)</option>
-          <option value="">Custom scopes only</option>
+          <option value="" selected>Auto-derive scopes from Role + Repos</option>
+          <option value="bundle:plan@metal">bundle:plan@metal</option>
+          <option value="bundle:test@metal">bundle:test@metal</option>
+          <option value="bundle:work@metal">bundle:work@metal</option>
           <option value="bundle:plugin-dev@robot-chat">bundle:plugin-dev@robot-chat</option>
           <option value="bundle:robot-chat@build-1">bundle:robot-chat@build-1</option>
           <option value="bundle:agent-ops@build-1">bundle:agent-ops@build-1</option>
           <option value="bundle:dialtone-core">bundle:dialtone-core</option>
         </select>
-        <select name="repo_role" aria-label="Repo permission">
-          <option value="read" selected>read (tree &amp; read only — planning safe)</option>
-          <option value="write">write (requires unchecking planning-only)</option>
-        </select>
         <input name="goal" placeholder="Optional Dialtone Loop goal (e.g. fps>=30 && leaks==0)" />
       </div>
       <div class="inline-form" style="margin-top:10px;">
-        <label class="check-row"><input type="checkbox" name="planning_only" checked /> <span>Tag as <code>planning</code> (planning-only; disable execution tools)</span></label>
         <label class="check-row"><input type="checkbox" name="send_email" checked /> <span>Email onboarding prompt to recipient</span></label>
         <button type="submit">Generate &amp; Email LLM Invite</button>
       </div>
@@ -1123,14 +1126,14 @@ function renderAdminHtml(opts: {
     const fd = new FormData(form);
     const repos = String(fd.get('repos') || '').split(',').map((s) => s.trim()).filter(Boolean);
     const bundle = String(fd.get('bundle') || '').trim();
+    const chosenRole = String(fd.get('role') || 'plan').trim();
     const targetChannel = slug === 'dialtone' ? 'metal' : slug;
     const res = await postJson('/api/admin/llm-invite', 'POST', {
       email: String(fd.get('email') || '').trim() || undefined,
       agent_name: String(fd.get('agent_name') || '').trim() || undefined,
       channel: targetChannel,
       repos,
-      repo_role: String(fd.get('repo_role') || 'read'),
-      planning_only: fd.get('planning_only') === 'on',
+      ...(chosenRole === 'full' ? { planning_only: false, repo_role: 'write' } : { role: chosenRole }),
       bundles: bundle ? [bundle] : [],
       goal: String(fd.get('goal') || '').trim() || undefined,
       send_email: fd.get('send_email') === 'on',
@@ -1140,7 +1143,7 @@ function renderAdminHtml(opts: {
       box.style.display = 'block';
       box.textContent = res.llm_prompt;
       msg.style.color = '#44f58f';
-      msg.textContent = 'Minted LLM invite (' + res.invite_code + ')' + (res.email_sent ? ' and emailed onboarding prompt!' : ' — copy prompt below.');
+      msg.textContent = 'Minted LLM invite (' + res.invite_code + ', role=' + chosenRole + ')' + (res.email_sent ? ' and emailed onboarding prompt!' : ' — copy prompt below.');
     }
   });
   document.getElementById('repo-invite-form')?.addEventListener('submit', (e) => {

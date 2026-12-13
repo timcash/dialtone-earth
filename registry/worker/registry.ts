@@ -1,7 +1,9 @@
 import {
   actorCanReadRepo,
   actorCanWriteRepo,
+  actorCanWriteRepoFile,
   actorHasScope,
+  resolveAgentLoopRole,
   resolveUnifiedActor,
   type UnifiedActor,
 } from "./agent-auth.ts";
@@ -682,8 +684,18 @@ export async function handleRegistryRoute(
     if (!REPO_RE.test(repo)) {
       return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
-    const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
+    const { denied, actorEmail, actor } = await requireRepoAuth(repo, "write", true);
     if (denied) return denied;
+    const loopRole = resolveAgentLoopRole(actor);
+    if (loopRole === "plan" || loopRole === "test" || loopRole === "work") {
+      return jsonResp(
+        {
+          error: `Forbidden: role '${loopRole}' cannot push opaque git bundles; use POST /api/code/${repo}/commit (or MCP code_commit) so per-file ${loopRole === "test" ? "test-only" : loopRole === "work" ? "production-code-only" : "read-only"} boundaries are enforced.`,
+        },
+        403,
+        securityHeaders,
+      );
+    }
     if (!r2) {
       return jsonResp(
         { error: "DIALTONE_REGISTRY R2 binding is not configured" },
@@ -974,7 +986,7 @@ export async function handleRegistryRoute(
     if (!REPO_RE.test(repo)) {
       return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
-    const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
+    const { denied, actorEmail, actor } = await requireRepoAuth(repo, "write", true);
     if (denied) return denied;
     if (!r2) {
       return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
@@ -992,6 +1004,19 @@ export async function handleRegistryRoute(
     const changes = Array.isArray(body.files) ? body.files : [];
     if (changes.length === 0 || changes.length > 50) {
       return jsonResp({ error: "files must contain 1..50 file changes" }, 400, securityHeaders);
+    }
+
+    // Atomically enforce per-file role boundaries (plan / test / work) BEFORE mutating R2.
+    const rbac = await getRbac();
+    for (const ch of changes) {
+      const relPath = sanitizeCodeFilePath(String(ch?.path || ""));
+      if (!relPath) {
+        return jsonResp({ error: `Invalid file path '${String(ch?.path || "")}'` }, 400, securityHeaders);
+      }
+      const filePerm = actorCanWriteRepoFile(env, rbac, actor, repo, relPath);
+      if (!filePerm.allowed) {
+        return jsonResp({ error: filePerm.reason || `Forbidden to modify '${relPath}'` }, 403, securityHeaders);
+      }
     }
 
     const tree: HttpCodeTreeIndex = (await readJsonKv<HttpCodeTreeIndex>(kv!, codeTreeKey(repo, branch))) ?? {
