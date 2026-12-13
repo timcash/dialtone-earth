@@ -1,4 +1,5 @@
 import { verifySessionCookie, type KvNamespaceBinding } from "./auth.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
 import {
   readVaultBlobForLease,
   signScopedGrantLease,
@@ -129,6 +130,7 @@ export const AGENT_INVITE_PREFIX = "dtinv_";
 const AGENT_TOKEN_KV_PREFIX = "agent:token:v1:";
 const AGENT_INVITE_KV_PREFIX = "agent:invite:v1:";
 const AGENT_SESSION_KV_PREFIX = "agent:session:v1:";
+const AGENT_GRANT_TO_SESSION_PREFIX = "agent:grant-to-session:v1:";
 const AGENT_SESSIONS_INDEX_KEY = "agent:sessions:index:v1";
 const AGENT_REVOCATIONS_KEY = "agent:revocations:v1";
 
@@ -1489,11 +1491,14 @@ export async function handleAgentAuthRoute(opts: {
     return jsonResp({ error: "DIALTONE_AUTH_TOKENS KV binding is not configured" }, 503, securityHeaders);
   }
 
-  // 5. Self-requested LLM auth start: POST /api/agent/auth/start
+  // 5. Self-requested LLM auth start: POST /api/agent/auth/start (generic zero-secret join -> iOS 1-tap approval)
   if (path === "/api/agent/auth/start" && request.method === "POST") {
     const body = (await request.json().catch(() => ({}))) as {
       agent_name?: string;
       channel?: string;
+      role?: string;
+      repos?: string[];
+      tags?: string[];
       bundles?: string[];
       scopes?: string[];
       vault_services?: string[];
@@ -1517,21 +1522,58 @@ export async function handleAgentAuthRoute(opts: {
     }
     const bundles = Array.isArray(body.bundles) ? body.bundles.map((b) => String(b).trim()).filter(Boolean) : [];
     const reqScopes = Array.isArray(body.scopes) ? body.scopes.map((s) => String(s).trim()).filter(Boolean) : [];
+    const reqRepos = Array.isArray(body.repos) ? body.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean) : [];
     const vaultServices = Array.isArray(body.vault_services)
       ? body.vault_services.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
       : [];
 
-    const effectiveScopes = expandCapabilities({
+    const tagSet = new Set<string>(normalizeAgentTags(body.tags));
+    const explicitRole = normalizeLoopRole(body.role);
+    const bundleRole: AgentLoopRole | null = (() => {
+      for (const b of bundles) {
+        const r = normalizeLoopRole(b.toLowerCase().replace(/^bundle:/, "").split("@")[0]);
+        if (r) return r;
+      }
+      return null;
+    })();
+    const tagRole = roleFromTags(Array.from(tagSet));
+    // If no explicit bundles/scopes/vault_services were passed, default self-join requests to 'plan' role.
+    const loopRole: AgentLoopRole | null =
+      explicitRole ||
+      bundleRole ||
+      tagRole ||
+      (bundles.length === 0 && reqScopes.length === 0 && vaultServices.length === 0 ? "plan" : null);
+
+    if (loopRole) {
+      tagSet.delete("planning");
+      tagSet.delete("plan");
+      tagSet.delete("test");
+      tagSet.delete("work");
+      tagSet.add(loopRole);
+    }
+    const tags = Array.from(tagSet).sort();
+
+    let effectiveScopes = expandCapabilities({
       channel,
       bundles,
       scopes: reqScopes,
-      vaultServices,
+      vaultServices: loopRole ? [] : vaultServices,
     });
+    if (loopRole) {
+      effectiveScopes = buildRoleScopes({
+        role: loopRole,
+        channel,
+        repos: reqRepos.length > 0 ? reqRepos : undefined,
+        existingScopes: effectiveScopes,
+        allowWildcardRead: true,
+      });
+    }
     if (effectiveScopes.length === 0) {
       effectiveScopes.push(`channel:read@${channel}`);
     }
 
-    const ttlSec = clampTtlSec(body.ttl_sec, DEFAULT_TTL_SEC);
+    const ttlSec = clampTtlSec(body.ttl_sec, loopRole ? 86400 : DEFAULT_TTL_SEC);
+    const pendingWindowSec = 900; // 15 minutes to approve on Dialtone iOS app
     const sessionId = `ag_${randomTokenHex(10)}`;
     const grantId = `gr_${randomTokenHex(12)}`;
     const verifyCode = `${randomTokenHex(2).toUpperCase()}-${randomTokenHex(2).toUpperCase()}`;
@@ -1546,46 +1588,78 @@ export async function handleAgentAuthRoute(opts: {
       requested_bundles: bundles,
       requested_scopes: reqScopes,
       effective_scopes: effectiveScopes,
-      vault_services: vaultServices,
-      reason: String(body.reason || "").trim().slice(0, 240),
-      node_id: String(body.node_id || `http-${agentName}`).trim().slice(0, 96),
+      tags,
+      vault_services: loopRole ? [] : vaultServices,
+      reason:
+        String(body.reason || "").trim().slice(0, 240) ||
+        (loopRole
+          ? `LLM self-join request (role=${loopRole}${reqRepos.length ? `, repos=${reqRepos.join(",")}` : ""})`
+          : `LLM self-join request (${agentName})`),
+      node_id: String(body.node_id || `llm-${agentName}`).trim().slice(0, 96),
       x25519_pubkey: body.x25519_pubkey?.trim() || undefined,
       code_challenge: body.code_challenge?.trim() || undefined,
       verify_code: verifyCode,
       status: "pending",
       ttl_sec: ttlSec,
       created_at: nowIso,
-      expires_at: new Date((nowSec + 600) * 1000).toISOString(),
-      expires_at_unix: nowSec + 600,
+      expires_at: new Date((nowSec + pendingWindowSec) * 1000).toISOString(),
+      expires_at_unix: nowSec + pendingWindowSec,
       rotation_count: 0,
     };
 
     await saveSession(kv, rec);
+    await kv.put(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`, sessionId, {
+      expirationTtl: pendingWindowSec,
+    });
 
-    // Notify superuser / channel admins via iOS push if configured.
+    const roleLabel = loopRole || "custom";
+    const repoSummary = reqRepos.length > 0 ? reqRepos.join(", ") : "all repos";
+
+    // Notify superuser via Dialtone iOS push notification (appears in iOS Approvals panel & notification actions).
+    let pushSent = 0;
+    let pushAttempted = 0;
     try {
       const owner = getOwnerEmail(env);
-      await sendApprovalPushToEmails({
+      const pushRes = await sendApprovalPushToEmails({
         env,
         emails: [owner],
         payload: {
           kind: "grant",
-          title: `LLM Login Request: ${rec.principal}`,
-          body: `#${channel} · ${bundles.length ? bundles.join(", ") : effectiveScopes.slice(0, 3).join(", ")} · code ${verifyCode}`,
+          title: `LLM Join (${roleLabel}): ${agentName}`,
+          body: `#${channel} · role=${roleLabel} · ${repoSummary} · code ${verifyCode}`,
           grant_id: grantId,
           node_name: agentName,
           channel,
           grant_type: "agent_session",
-          scope: effectiveScopes.join(","),
+          scope: `role=${roleLabel} (${repoSummary})`,
           ttl_sec: ttlSec,
           reason: rec.reason,
           verify_code: verifyCode,
         },
         fetchImpl: opts.fetchImpl,
       });
+      pushSent = pushRes.delivered;
+      pushAttempted = pushRes.attempted;
     } catch {
       // Non-fatal push failure
     }
+
+    await appendChannelLogEntries(
+      kv,
+      channel,
+      [
+        {
+          level: "info",
+          kind: "auth",
+          host: rec.node_id,
+          plugin: "auth",
+          user: rec.principal,
+          code: "AGENT_AUTH_REQUESTED",
+          message: `Pending LLM join request: ${rec.principal} role=${roleLabel} repos=[${repoSummary}] code=${verifyCode} (grant=${grantId}, push_sent=${pushSent})`,
+        },
+      ],
+      { host: rec.node_id, plugin: "auth", user: rec.principal, nowIso },
+    );
 
     return jsonResp(
       {
@@ -1593,12 +1667,20 @@ export async function handleAgentAuthRoute(opts: {
         session_id: sessionId,
         grant_id: grantId,
         principal: rec.principal,
+        agent_name: agentName,
         channel,
+        role: loopRole,
+        tags,
+        repos: reqRepos,
         verify_code: verifyCode,
         status: "pending",
         ttl_sec: ttlSec,
+        pending_expires_in_sec: pendingWindowSec,
+        push_sent: pushSent,
+        push_attempted: pushAttempted,
         expanded_scopes: effectiveScopes,
         poll_url: `${url.origin}/api/agent/auth/poll`,
+        mcp_url: `${url.origin}/mcp`,
         approve_url: `${url.origin}/api/agent/tokens/${sessionId}/approve`,
         admin_url: `${url.origin}/dialtone/admin`,
       },
@@ -2254,3 +2336,287 @@ export async function handleAgentAuthRoute(opts: {
 
   return null;
 }
+
+export interface PendingAgentGrantView {
+  grant_id: string;
+  session_id: string;
+  node_id: string;
+  node_name: string;
+  channel: string;
+  grant_type: "agent_session";
+  scope: string;
+  requested_keys: string[];
+  reason: string;
+  ttl_sec: number;
+  status: "pending";
+  created_at: string;
+  expires_at: string;
+  role: AgentLoopRole | null;
+  tags: string[];
+  verify_code?: string;
+}
+
+function buildHumanUnifiedActor(env: RbacEnv, rbac: RbacState, email: string): UnifiedActor {
+  const clean = email.trim().toLowerCase();
+  const isSuper = isSiteSuperuser(env, rbac, clean);
+  return {
+    authenticated: Boolean(clean),
+    kind: "human",
+    principal: clean,
+    email: clean,
+    isSuperuser: isSuper,
+    effective_scopes: clean ? deriveHumanScopes(env, rbac, clean) : [],
+    via: "cli-token",
+    status: clean ? 200 : 401,
+  };
+}
+
+function extractRepoListFromScopes(scopes: string[]): string[] {
+  const out = new Set<string>();
+  for (const s of scopes) {
+    const m = /^code:(?:read|write|write-tests|write-work)@([^*\s]+)$/.exec(s.trim().toLowerCase());
+    if (m && m[1]) out.add(m[1]);
+  }
+  return Array.from(out).sort();
+}
+
+export async function listPendingAgentGrantsForEmail(opts: {
+  env: AgentAuthEnv;
+  rbac: RbacState;
+  actorEmail: string;
+  kv: KvNamespaceBinding;
+  nowSec: number;
+}): Promise<PendingAgentGrantView[]> {
+  const { env, rbac, actorEmail, kv, nowSec } = opts;
+  const actor = buildHumanUnifiedActor(env, rbac, actorEmail);
+  const all = await listAgentSessions(kv, nowSec);
+  const out: PendingAgentGrantView[] = [];
+  for (const rec of all) {
+    if (rec.status !== "pending") continue;
+    // Only self-requested LLM joins (sponsor === "pending") appear in the 1-tap iOS approval queue;
+    // admin-minted dtinv_... invites already have a sponsor and are exchanged directly.
+    if (rec.sponsor !== "pending") continue;
+    if (rec.expires_at_unix <= nowSec) continue;
+    const perm = canActorManageTargetScopes(actor, rbac, env, rec.channel, rec.effective_scopes);
+    if (!perm.allowed) continue;
+
+    const role = roleFromTags(rec.tags);
+    const repos = extractRepoListFromScopes(rec.effective_scopes);
+    const repoLabel = repos.length > 0 ? repos.join(", ") : rec.effective_scopes.includes("code:read@*") ? "all repos" : "";
+    const requestedKeys = role
+      ? [`role:${role}`, ...(repos.length > 0 ? repos : ["all-repos"])]
+      : rec.requested_bundles.length > 0
+        ? rec.requested_bundles
+        : rec.effective_scopes.slice(0, 6);
+    const scopeSummary = role
+      ? `role=${role}${repoLabel ? ` [${repoLabel}]` : ""}${rec.verify_code ? ` · code ${rec.verify_code}` : ""}`
+      : `${rec.effective_scopes.slice(0, 4).join(", ")}${rec.verify_code ? ` · code ${rec.verify_code}` : ""}`;
+
+    out.push({
+      grant_id: rec.grant_id,
+      session_id: rec.session_id,
+      node_id: rec.node_id,
+      node_name: rec.agent_name,
+      channel: rec.channel,
+      grant_type: "agent_session",
+      scope: scopeSummary,
+      requested_keys: requestedKeys,
+      reason: rec.reason || `LLM join request (${rec.principal})`,
+      ttl_sec: rec.ttl_sec,
+      status: "pending",
+      created_at: rec.created_at,
+      expires_at: rec.expires_at,
+      role,
+      tags: rec.tags || [],
+      ...(rec.verify_code ? { verify_code: rec.verify_code } : {}),
+    });
+  }
+  return out;
+}
+
+export async function decidePendingAgentGrantByGrantId(opts: {
+  env: AgentAuthEnv;
+  rbac: RbacState;
+  kv: KvNamespaceBinding;
+  grantId: string;
+  decision: "approve" | "deny";
+  approverEmail: string;
+  ttlSec?: number;
+  roleOverride?: string;
+  reposOverride?: string[];
+  nowSec: number;
+  nowIso: string;
+}): Promise<{
+  found: boolean;
+  ok: boolean;
+  statusCode: number;
+  error?: string;
+  grant_id?: string;
+  session_id?: string;
+  status?: "approved" | "denied";
+  node_name?: string;
+  channel?: string;
+  grant_type?: "agent_session";
+  scope?: string;
+  approved_by?: string;
+  expires_at?: string;
+}> {
+  const { env, rbac, kv, grantId, decision, approverEmail, nowSec, nowIso } = opts;
+  let sessionId = await kv.get(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`);
+  if (!sessionId) {
+    const all = await listAgentSessions(kv, nowSec);
+    const hit = all.find((s) => s.grant_id === grantId);
+    if (hit) sessionId = hit.session_id;
+  }
+  if (!sessionId) {
+    return { found: false, ok: false, statusCode: 404, error: "Grant request not found or expired" };
+  }
+  const rec = await loadSession(kv, sessionId);
+  if (!rec) {
+    await kv.delete(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`).catch(() => {});
+    return { found: false, ok: false, statusCode: 404, error: "Agent session not found" };
+  }
+  if (rec.status !== "pending") {
+    await kv.delete(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`).catch(() => {});
+    return { found: true, ok: false, statusCode: 409, error: `Grant already ${rec.status}` };
+  }
+  if (rec.expires_at_unix <= nowSec) {
+    rec.status = "expired";
+    await saveSession(kv, rec);
+    await kv.delete(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`).catch(() => {});
+    return { found: true, ok: false, statusCode: 410, error: "Agent join request expired" };
+  }
+
+  const actor = buildHumanUnifiedActor(env, rbac, approverEmail);
+  const overrideRole = normalizeLoopRole(opts.roleOverride);
+  let nextTags = normalizeAgentTags(rec.tags);
+  let nextScopes = rec.effective_scopes;
+  if (overrideRole) {
+    nextTags = Array.from(
+      new Set([...nextTags.filter((t) => t !== "plan" && t !== "planning" && t !== "test" && t !== "work"), overrideRole]),
+    ).sort();
+    nextScopes = buildRoleScopes({
+      role: overrideRole,
+      channel: rec.channel,
+      repos: opts.reposOverride && opts.reposOverride.length > 0 ? opts.reposOverride : undefined,
+      existingScopes: rec.effective_scopes,
+      allowWildcardRead: actor.isSuperuser,
+    });
+  } else {
+    const existingRole = roleFromTags(nextTags);
+    if (existingRole && !actor.isSuperuser) {
+      nextScopes = buildRoleScopes({
+        role: existingRole,
+        channel: rec.channel,
+        existingScopes: rec.effective_scopes,
+        allowWildcardRead: false,
+      });
+    }
+  }
+
+  const nextTtl = opts.ttlSec ? clampTtlSec(opts.ttlSec, rec.ttl_sec) : rec.ttl_sec;
+  const expiresAtUnix = nowSec + nextTtl;
+  const perm = canActorManageTargetScopes(actor, rbac, env, rec.channel, nextScopes, expiresAtUnix);
+  if (!perm.allowed) {
+    return { found: true, ok: false, statusCode: 403, error: perm.reason || "Forbidden" };
+  }
+
+  await kv.delete(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`).catch(() => {});
+
+  if (decision === "deny") {
+    rec.status = "denied";
+    rec.revoked_at = nowIso;
+    rec.revoked_by = actor.principal;
+    delete rec.pickup_token;
+    await saveSession(kv, rec);
+    await appendChannelLogEntries(
+      kv,
+      rec.channel,
+      [
+        {
+          level: "warn",
+          kind: "auth",
+          host: rec.node_id,
+          plugin: "auth",
+          user: actor.principal,
+          code: "AGENT_AUTH_DENIED",
+          message: `Denied LLM join request for ${rec.principal} on #${rec.channel} (grant=${grantId})`,
+        },
+      ],
+      { host: rec.node_id, plugin: "auth", user: actor.principal, nowIso },
+    );
+    return {
+      found: true,
+      ok: true,
+      statusCode: 200,
+      grant_id: rec.grant_id,
+      session_id: rec.session_id,
+      status: "denied",
+      node_name: rec.agent_name,
+      channel: rec.channel,
+      grant_type: "agent_session",
+      scope: nextScopes.join(","),
+      approved_by: actor.principal,
+      expires_at: rec.expires_at,
+    };
+  }
+
+  const token = `${AGENT_TOKEN_PREFIX}${randomTokenHex(24)}`;
+  const tokenHash = await sha256HexString(token);
+  rec.tags = nextTags;
+  rec.effective_scopes = nextScopes;
+  rec.ttl_sec = nextTtl;
+  rec.status = "active";
+  rec.sponsor = actor.principal;
+  rec.approved_at = nowIso;
+  rec.approved_by = actor.principal;
+  rec.expires_at_unix = expiresAtUnix;
+  rec.expires_at = new Date(expiresAtUnix * 1000).toISOString();
+  rec.token_hash = tokenHash;
+  rec.pickup_token = token;
+  rec.lease = await signScopedGrantLease(env, {
+    grant_id: rec.grant_id,
+    node_id: rec.node_id,
+    node_name: rec.agent_name,
+    channel: rec.channel,
+    scope: nextScopes.join(","),
+    approver: actor.principal,
+    issued_at_unix: nowSec,
+    expires_at_unix: expiresAtUnix,
+  });
+
+  await kv.put(`${AGENT_TOKEN_KV_PREFIX}${tokenHash}`, rec.session_id, { expirationTtl: nextTtl });
+  await saveSession(kv, rec);
+  await appendChannelLogEntries(
+    kv,
+    rec.channel,
+    [
+      {
+        level: "info",
+        kind: "auth",
+        host: rec.node_id,
+        plugin: "auth",
+        user: actor.principal,
+        code: "AGENT_AUTH_APPROVED",
+        message: `Approved LLM join request for ${rec.principal} (tags=[${nextTags.join(",")}]) on #${rec.channel} via iOS/app 1-tap approval (grant=${grantId})`,
+      },
+    ],
+    { host: rec.node_id, plugin: "auth", user: actor.principal, nowIso },
+  );
+
+  return {
+    found: true,
+    ok: true,
+    statusCode: 200,
+    grant_id: rec.grant_id,
+    session_id: rec.session_id,
+    status: "approved",
+    node_name: rec.agent_name,
+    channel: rec.channel,
+    grant_type: "agent_session",
+    scope: nextScopes.join(","),
+    approved_by: actor.principal,
+    expires_at: rec.expires_at,
+  };
+}
+

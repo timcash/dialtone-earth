@@ -1,7 +1,9 @@
 import {
   actorVisibleChannels,
+  decidePendingAgentGrantByGrantId,
   handleAgentAuthRoute,
   listAgentSessions,
+  listPendingAgentGrantsForEmail,
   resolveUnifiedActor,
 } from "./agent-auth.ts";
 import {
@@ -219,6 +221,7 @@ export async function handleGatewayRequest(
 
   if (
     url.pathname === "/join" ||
+    url.pathname === "/join/llm" ||
     url.pathname === "/auth/grant" ||
     url.pathname.startsWith("/api/grants/") ||
     url.pathname === "/api/vault" ||
@@ -229,6 +232,11 @@ export async function handleGatewayRequest(
       env,
       securityHeaders: SECURITY_HEADERS,
       deps,
+      agentHooks: {
+        listPendingAgentGrants: async (hOpts) =>
+          (await listPendingAgentGrantsForEmail(hOpts)) as unknown as Array<Record<string, unknown>>,
+        decidePendingAgentGrant: (hOpts) => decidePendingAgentGrantByGrantId(hOpts),
+      },
       nowSec: deps.nowSec ? deps.nowSec() : undefined,
     });
     if (grantResp) {

@@ -46,7 +46,8 @@ export function buildLlmsTxt(origin: string): string {
     `- Install Dialtone CLI: \`curl -fsSL ${base}/install.sh | sh\` (Windows: \`irm ${base}/install.ps1 | iex\`)`,
     `- Canonical Code API (RBAC + per-file \`test\`/\`work\` guards): \`GET ${base}/api/code/<repo>/tree\`, \`GET /file/<path>\`, \`POST /commit\`, \`GET /bundle?branch=main\`, \`PUT /push\``,
     `- Centralized lazy logs & shared loop coordination (RBAC): \`GET/POST ${base}/api/channels/<channel>/logs\`, \`GET/POST ${base}/api/channels/<channel>/loops\`, & \`GET/POST ${base}/api/channels/<channel>/loops/coordinate\``,
-    `- Smart LLM email invites (superuser/channel admin): \`POST ${base}/api/admin/llm-invite\` & \`POST ${base}/api/agent/auth/exchange\``,
+    `- Generic zero-secret LLM join prompt (triggers Dialtone iOS 1-tap approval): \`GET ${base}/join/llm?role=plan|test|work&channel=metal&repos=...\` -> \`POST /api/agent/auth/start\` -> \`POST /api/agent/auth/poll\``,
+    `- Smart LLM email invites (superuser/channel admin): \`POST ${base}/api/admin/llm-invite\` & \`POST /api/agent/auth/exchange\``,
     `- Sign in: \`${base}/login\``,
     "",
   ].join("\n");

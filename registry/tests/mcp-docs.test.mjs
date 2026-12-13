@@ -1094,4 +1094,190 @@ test("plan, test, and work roles enforce per-repo read-all + strict test-vs-code
   assert.equal(httpCoordJson.entries.some((e) => e.title === "HTTP plan entry"), true);
 });
 
+test("generic zero-secret /join/llm -> self-chosen agent_name PKCE start -> iOS /api/grants/pending & 1-tap /decide -> poll -> MCP role enforcement", async () => {
+  const kv = makeKv();
+  const r2 = makeR2();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-999999",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+  };
+
+  // 1. Generic zero-secret join prompt works without auth and contains zero secrets
+  const promptRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/join/llm?role=test&channel=metal&repos=dialtone-earth,dialtone,dialtone-shell,dialtone-agent"),
+    env,
+  );
+  assert.equal(promptRes.status, 200);
+  const promptText = await promptRes.text();
+  assert.match(promptText, /REQUESTED ROLE: "test"/);
+  assert.match(promptText, /\/api\/agent\/auth\/start/);
+  assert.match(promptText, /\/api\/agent\/auth\/poll/);
+  assert.doesNotMatch(promptText, /dtinv_[0-9a-f]{8}|dtagent_[0-9a-f]{8}|dtcli_[0-9a-f]{8}/);
+
+  // Seed one repo so the approved LLM can verify file-level test vs code permissions
+  await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: {
+          repo: "dialtone-shell",
+          message: "seed",
+          files: [{ path: "cli.go", content: "package main\n" }, { path: "cli_test.go", content: "package main\n" }],
+        },
+      },
+    },
+    env.LIVE_CONTROL_TOKEN,
+  );
+
+  // 2. Remote LLM chooses its own name, creates PKCE verifier/challenge, and calls /api/agent/auth/start
+  const verifier = "pkce_verifier_secret_value_for_generic_llm_join_0123456789";
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const challenge = Buffer.from(digest).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+  const startRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent_name: "claude-laptop-test",
+        channel: "metal",
+        role: "test",
+        repos: ["dialtone-earth", "dialtone", "dialtone-shell", "dialtone-agent"],
+        code_challenge: challenge,
+        reason: "Joining metal to write shell tests",
+      }),
+    }),
+    env,
+  );
+  assert.equal(startRes.status, 202);
+  const startData = await startRes.json();
+  assert.equal(startData.ok, true);
+  assert.equal(startData.role, "test");
+  assert.deepEqual(startData.tags, ["test"]);
+  assert.match(startData.grant_id, /^gr_/);
+  assert.match(startData.session_id, /^ag_/);
+
+  // 3. Dialtone iOS app polls GET /api/grants/pending and sees the LLM join request natively
+  const pendingRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/pending", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(pendingRes.status, 200);
+  const pendingData = await pendingRes.json();
+  assert.equal(pendingData.pending_count, 1);
+  const item = pendingData.grants.find((g) => g.grant_id === startData.grant_id);
+  assert.ok(item, "pending LLM join must appear in iOS /api/grants/pending");
+  assert.equal(item.grant_type, "agent_session");
+  assert.equal(item.node_name, "claude-laptop-test");
+  assert.equal(item.role, "test");
+
+  // 4. Tim taps Approve on iOS -> POST /api/grants/decide
+  const decideRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: startData.grant_id, decision: "approve" }),
+    }),
+    env,
+  );
+  assert.equal(decideRes.status, 200);
+  const decideData = await decideRes.json();
+  assert.equal(decideData.ok, true);
+  assert.equal(decideData.status, "approved");
+  assert.equal(decideData.grant_type, "agent_session");
+
+  // Pending queue is now empty on iOS
+  const afterPending = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/grants/pending", {
+        headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(afterPending.pending_count, 0);
+
+  // 5. Waiting LLM polls /api/agent/auth/poll with PKCE code_verifier -> gets one-time scoped dtagent_... token
+  const pollRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: startData.session_id, code_verifier: verifier }),
+    }),
+    env,
+  );
+  assert.equal(pollRes.status, 200);
+  const pollData = await pollRes.json();
+  assert.match(pollData.token, /^dtagent_/);
+  const llmToken = pollData.token;
+
+  // 6. LLM immediately connects to /mcp in role='test': can write test file, blocked on prod code!
+  const whoami = (await (await mcpPost(env, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "whoami", arguments: {} } }, llmToken)).json()).result.structuredContent;
+  assert.equal(whoami.role, "test");
+  assert.equal(whoami.agent_name, "claude-laptop-test");
+
+  const okTestWrite = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "code_commit", arguments: { repo: "dialtone-shell", message: "test update", files: [{ path: "cli_test.go", content: "package main // ok\n" }] } },
+    },
+    llmToken,
+  );
+  assert.equal((await okTestWrite.json()).result.structuredContent.ok, true);
+
+  const blockedProdWrite = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "code_commit", arguments: { repo: "dialtone-shell", message: "bad", files: [{ path: "cli.go", content: "package main // bad\n" }] } },
+    },
+    llmToken,
+  );
+  assert.equal((await blockedProdWrite.json()).result.isError, true);
+
+  // 7. Deny path via iOS /api/grants/decide also works cleanly
+  const start2 = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_name: "untrusted-bot", channel: "metal", role: "plan", code_challenge: challenge }),
+      }),
+      env,
+    )
+  ).json();
+  const denyRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: start2.grant_id, decision: "deny" }),
+    }),
+    env,
+  );
+  assert.equal(denyRes.status, 200);
+  const pollDenied = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: start2.session_id, code_verifier: verifier }),
+    }),
+    env,
+  );
+  assert.equal(pollDenied.status, 403);
+});
+
+
 

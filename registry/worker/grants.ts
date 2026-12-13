@@ -1955,14 +1955,146 @@ done
 `;
 }
 
+export function buildGenericLlmJoinPrompt(opts: {
+  origin: string;
+  channel?: string;
+  role?: string;
+  repos?: string[];
+  goal?: string;
+}): string {
+  const base = opts.origin.replace(/\/+$/, "");
+  const channel = (opts.channel || "metal").trim().toLowerCase() || "metal";
+  const rawRole = (opts.role || "plan").trim().toLowerCase();
+  const role = rawRole === "test" || rawRole === "work" ? rawRole : "plan";
+  const repos = Array.isArray(opts.repos)
+    ? opts.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean)
+    : [];
+  const reposJson = JSON.stringify(repos);
+  const reposLabel = repos.length > 0 ? repos.join(", ") : "(all accessible repos on the channel)";
+  const roleDesc =
+    role === "test"
+      ? "TEST role: read all code for your granted systems, coordinate with the loop, and modify ONLY test/verifier files (*_test.go, selftest.go, *.test.*, tests/*) — production code edits are blocked."
+      : role === "work"
+        ? "WORK role: read all code (including tests) for your granted systems, coordinate with the loop, and modify ONLY non-test production code — test/verifier edits are blocked."
+        : "PLAN role: read all code for your granted systems + mesh/logs/agents/cameras/loops, and write ONLY back into the shared Loop Coordination System (loop_coordinate & planning-stage loop_record_run).";
+
+  const goalSection = opts.goal && opts.goal.trim()
+    ? `\nINITIAL GOAL:\n${opts.goal.trim()}\n`
+    : "";
+
+  return [
+    `Join the Dialtone network at ${base} (channel #${channel}) using zero-secret iOS 1-tap approval.`,
+    ``,
+    `REQUESTED ROLE: "${role}"`,
+    `- ${roleDesc}`,
+    `- Requested systems/repos: ${reposLabel}`,
+    goalSection,
+    `======================================================================`,
+    `STEP 1 — PICK YOUR OWN UNIQUE AGENT NAME & REQUEST ACCESS (NO SECRET)`,
+    `======================================================================`,
+    `1. Pick a short, unique lowercase agent_name describing your model & host (e.g. "claude-mac-${role}", "codex-cloud-${role}", "agy-linux-${role}").`,
+    `2. Generate a random PKCE code_verifier (43+ URL-safe chars) and compute code_challenge = base64url(sha256(code_verifier)).`,
+    `3. Request approval (this sends an instant 1-tap notification to Tim's Dialtone iOS app):`,
+    ``,
+    `   POST ${base}/api/agent/auth/start`,
+    `   Content-Type: application/json`,
+    `   {`,
+    `     "agent_name": "<YOUR_CHOSEN_NAME>",`,
+    `     "channel": "${channel}",`,
+    `     "role": "${role}",`,
+    ...(repos.length > 0 ? [`     "repos": ${reposJson},`] : []),
+    `     "code_challenge": "<BASE64URL_SHA256_OF_CODE_VERIFIER>",`,
+    `     "ttl_sec": 86400,`,
+    `     "reason": "Joining #${channel} as ${role} agent"`,
+    `   }`,
+    ``,
+    `4. Tell Tim the returned "agent_name" and "verify_code" (e.g. A1B2-C3D4) so he can tap Approve on his Dialtone iOS app.`,
+    `5. Poll every 3-5 seconds (up to 15 minutes) until status == "active":`,
+    ``,
+    `   POST ${base}/api/agent/auth/poll`,
+    `   Content-Type: application/json`,
+    `   { "session_id": "<RETURNED_SESSION_ID>", "code_verifier": "<YOUR_CODE_VERIFIER>" }`,
+    ``,
+    `6. Save the returned one-time "token" (dtagent_...) to ~/.config-dialtone-earth/token (chmod 600). NEVER print or commit it.`,
+    ``,
+    `======================================================================`,
+    `STEP 2 — AUTO-SELECT THE BEST TRANSPORT INTO THE DIALTONE LOOP`,
+    `======================================================================`,
+    `Use whichever transport works best in your environment (in priority order):`,
+    `1. BEST — Direct Dialtone Iroh CLI (if you have shell access & outbound Iroh relay connectivity):`,
+    `   - Install: curl -fsSL ${base}/install.sh | sh`,
+    `   - Verify: dialtone status && dialtone probe`,
+    `   - Coordinate: dialtone loop plans --channel ${channel} / dialtone loop plan --channel ${channel}`,
+    `2. SECOND — Native MCP Server (recommended for cloud/IDE/scheduled LLMs):`,
+    `   - URL: ${base}/mcp  (JSON-RPC 2.0 Streamable HTTP)`,
+    `   - Header: Authorization: Bearer <YOUR_DTAGENT_TOKEN>`,
+    `   - Start with: initialize -> whoami -> list_repos -> loop_coordination_feed(channel="${channel}") -> loop_status(channel="${channel}")`,
+    `3. FALLBACK — Symmetrical HTTP REST API (works anywhere with curl/fetch):`,
+    `   - Docs & index: ${base}/llms.txt and ${base}/readme.md`,
+    `   - Read code: GET ${base}/api/code/<repo>/tree | GET ${base}/api/code/<repo>/file/<path>`,
+    `   - Read/Write Loop Coordination: GET/POST ${base}/api/channels/${channel}/loops/coordinate`,
+    `   - Read/Record Loop Runs: GET/POST ${base}/api/channels/${channel}/loops`,
+    ``,
+    `======================================================================`,
+    `STEP 3 — OPERATE IN YOUR "${role}" ROLE & CHECK IN PERIODICALLY`,
+    `======================================================================`,
+    `- Always read loop_coordination_feed(channel="${channel}") + loop_status(channel="${channel}") first so you don't duplicate peer work.`,
+    `- Write structured plans, claims, reviews, or handoffs via loop_coordinate (POST /api/channels/${channel}/loops/coordinate).`,
+    ...(role === "test"
+      ? [`- Modify ONLY test/verifier files via code_commit (production code files are blocked server-side).`]
+      : role === "work"
+        ? [`- Modify ONLY non-test production code via code_commit (test/verifier files are blocked server-side).`]
+        : [`- Stay strictly read-only on code and publish your plans/reviews/proposals into Loop Coordination.`]),
+    `- If your host supports recurring tasks, set up a periodic check-in to read loop_coordination_feed & loop_status and coordinate with peers.`,
+  ].join("\n");
+}
+
+export interface AgentGrantBridgeHooks {
+  listPendingAgentGrants?: (opts: {
+    env: GrantsEnv;
+    rbac: Awaited<ReturnType<typeof loadRbacState>>;
+    actorEmail: string;
+    kv: KvNamespaceBinding;
+    nowSec: number;
+  }) => Promise<Array<Record<string, unknown>>>;
+  decidePendingAgentGrant?: (opts: {
+    env: GrantsEnv;
+    rbac: Awaited<ReturnType<typeof loadRbacState>>;
+    kv: KvNamespaceBinding;
+    grantId: string;
+    decision: "approve" | "deny";
+    approverEmail: string;
+    ttlSec?: number;
+    roleOverride?: string;
+    reposOverride?: string[];
+    nowSec: number;
+    nowIso: string;
+  }) => Promise<{
+    found: boolean;
+    ok: boolean;
+    statusCode: number;
+    error?: string;
+    grant_id?: string;
+    session_id?: string;
+    status?: "approved" | "denied";
+    node_name?: string;
+    channel?: string;
+    grant_type?: string;
+    scope?: string;
+    approved_by?: string;
+    expires_at?: string;
+  }>;
+}
+
 export async function handleGrantsRoute(opts: {
   request: Request;
   env: GrantsEnv;
   securityHeaders: Record<string, string>;
   deps?: GrantsDeps;
+  agentHooks?: AgentGrantBridgeHooks;
   nowSec?: number;
 }): Promise<Response | null> {
-  const { request, env, securityHeaders, deps = {} } = opts;
+  const { request, env, securityHeaders, deps = {}, agentHooks } = opts;
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
   const nowIso = new Date(nowSec * 1000).toISOString();
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -1972,12 +2104,40 @@ export async function handleGrantsRoute(opts: {
 
   if (
     path !== "/join" &&
+    path !== "/join/llm" &&
     path !== "/auth/grant" &&
     !path.startsWith("/api/grants/") &&
     path !== "/api/vault" &&
     !path.startsWith("/api/vault/")
   ) {
     return null;
+  }
+
+  // 0a. Generic zero-secret reusable LLM join prompt (triggers iOS 1-tap approval):
+  //     GET https://dialtone.earth/join/llm?role=plan|test|work&channel=metal&repos=dialtone-earth,dialtone
+  if (path === "/join/llm" && (request.method === "GET" || request.method === "HEAD")) {
+    const channel = (url.searchParams.get("channel") || "metal").trim().toLowerCase();
+    const role = (url.searchParams.get("role") || "plan").trim().toLowerCase();
+    const repos = (url.searchParams.get("repos") || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const goal = (url.searchParams.get("goal") || "").trim() || undefined;
+    const text = buildGenericLlmJoinPrompt({
+      origin: url.origin,
+      channel: isValidChannelSlug(channel) ? channel : "metal",
+      role,
+      repos,
+      goal,
+    });
+    return new Response(request.method === "HEAD" ? null : text + "\n", {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=60",
+        ...securityHeaders,
+      },
+    });
   }
 
   // 0. Zero-file, 1-command cloud VM join script:
@@ -2767,35 +2927,41 @@ export async function handleGrantsRoute(opts: {
       return jsonResp({ error: "Sign-in or Bearer CLI/iOS token required" }, 401, securityHeaders);
     }
     const rbac = await loadRbacState(env);
-    const [allPending, cliLogins, pushDevices] = await Promise.all([
+    const [allPending, pendingAgentGrants, cliLogins, pushDevices] = await Promise.all([
       listPendingGrantRecords(kv, nowSec),
+      agentHooks?.listPendingAgentGrants
+        ? agentHooks.listPendingAgentGrants({ env, rbac, actorEmail, kv, nowSec })
+        : Promise.resolve([]),
       listPendingCliLoginsForEmail(kv, actorEmail),
       listPushDevicesForEmail(kv, actorEmail),
     ]);
-    const visibleGrants = allPending
-      .filter((rec) => canApproveGrantRecord(env, rbac, actorEmail, rec))
-      .map((rec) => ({
-        grant_id: rec.grant_id,
-        node_id: rec.node_id,
-        node_name: rec.node_name,
-        channel: rec.channel,
-        grant_type: rec.grant_type,
-        scope:
-          rec.requested_keys && rec.requested_keys.length > 0
-            ? `${rec.scope} [${rec.requested_keys.join(", ")}]`
-            : rec.scope,
-        ...(rec.requested_keys && rec.requested_keys.length > 0
-          ? { requested_keys: rec.requested_keys }
-          : {}),
-        reason: rec.reason,
-        ttl_sec: rec.ttl_sec,
-        status: rec.status,
-        created_at: rec.created_at,
-        expires_at: rec.expires_at,
-        ...(rec.admin_target ? { admin_target: rec.admin_target } : {}),
-        ...(rec.admin_action ? { admin_action: rec.admin_action } : {}),
-        ...(rec.admin_mode ? { admin_mode: rec.admin_mode } : {}),
-      }));
+    const visibleGrants: Array<Record<string, unknown>> = [
+      ...allPending
+        .filter((rec) => canApproveGrantRecord(env, rbac, actorEmail, rec))
+        .map((rec) => ({
+          grant_id: rec.grant_id,
+          node_id: rec.node_id,
+          node_name: rec.node_name,
+          channel: rec.channel,
+          grant_type: rec.grant_type,
+          scope:
+            rec.requested_keys && rec.requested_keys.length > 0
+              ? `${rec.scope} [${rec.requested_keys.join(", ")}]`
+              : rec.scope,
+          ...(rec.requested_keys && rec.requested_keys.length > 0
+            ? { requested_keys: rec.requested_keys }
+            : {}),
+          reason: rec.reason,
+          ttl_sec: rec.ttl_sec,
+          status: rec.status,
+          created_at: rec.created_at,
+          expires_at: rec.expires_at,
+          ...(rec.admin_target ? { admin_target: rec.admin_target } : {}),
+          ...(rec.admin_action ? { admin_action: rec.admin_action } : {}),
+          ...(rec.admin_mode ? { admin_mode: rec.admin_mode } : {}),
+        })),
+      ...pendingAgentGrants,
+    ].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
     return jsonResp(
       {
         ok: true,
@@ -2819,7 +2985,7 @@ export async function handleGrantsRoute(opts: {
     if (!actorEmail) {
       return jsonResp({ error: "Sign-in or Bearer CLI/iOS token required" }, 401, securityHeaders);
     }
-    let body: { grant_id?: string; decision?: string; ttl_sec?: number };
+    let body: { grant_id?: string; decision?: string; ttl_sec?: number; role?: string; repos?: string[] };
     try {
       body = (await request.json()) as typeof body;
     } catch {
@@ -2830,13 +2996,50 @@ export async function handleGrantsRoute(opts: {
     if (!grantId || (decision !== "approve" && decision !== "deny")) {
       return jsonResp({ error: "grant_id and decision ('approve' | 'deny') are required" }, 400, securityHeaders);
     }
+    const rbac = await loadRbacState(env);
     const rawRec = await kv.get(`${GRANT_PREFIX}${grantId}`);
     if (!rawRec) {
       await removePendingGrantId(kv, grantId);
+      // Fallback: check pending self-requested LLM agent sessions (POST /api/agent/auth/start)
+      if (agentHooks?.decidePendingAgentGrant) {
+        const agentOut = await agentHooks.decidePendingAgentGrant({
+          env,
+          rbac,
+          kv,
+          grantId,
+          decision: decision as "approve" | "deny",
+          approverEmail: actorEmail,
+          ttlSec: typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec) ? body.ttl_sec : undefined,
+          roleOverride: typeof body.role === "string" ? body.role : undefined,
+          reposOverride: Array.isArray(body.repos) ? body.repos.map(String) : undefined,
+          nowSec,
+          nowIso,
+        });
+        if (agentOut.found) {
+          if (!agentOut.ok) {
+            return jsonResp({ error: agentOut.error || "Failed to decide agent grant" }, agentOut.statusCode, securityHeaders);
+          }
+          return jsonResp(
+            {
+              ok: true,
+              grant_id: agentOut.grant_id,
+              session_id: agentOut.session_id,
+              status: agentOut.status,
+              node_name: agentOut.node_name,
+              channel: agentOut.channel,
+              grant_type: agentOut.grant_type || "agent_session",
+              scope: agentOut.scope,
+              approved_by: agentOut.approved_by,
+              expires_at: agentOut.expires_at,
+            },
+            200,
+            securityHeaders,
+          );
+        }
+      }
       return jsonResp({ error: "Grant request not found or expired" }, 404, securityHeaders);
     }
     const rec = JSON.parse(rawRec) as GrantRecord;
-    const rbac = await loadRbacState(env);
     if (!canApproveGrantRecord(env, rbac, actorEmail, rec)) {
       return jsonResp(
         { error: `Forbidden: account '${actorEmail}' cannot approve ${rec.grant_type} on '${rec.channel}'` },
