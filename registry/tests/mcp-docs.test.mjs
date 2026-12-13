@@ -1279,5 +1279,161 @@ test("generic zero-secret /join/llm -> self-chosen agent_name PKCE start -> iOS 
   assert.equal(pollDenied.status, 403);
 });
 
+test("unified GET /api/channels/<ch>/agents merges dialtone-agent reports and prompt-started LLM sessions with roles and repos", async () => {
+  const kv = makeKv();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-999999",
+    DIALTONE_AUTH_TOKENS: kv,
+  };
+
+  // 1. Report a running dialtone-agent task on rosie with role=work and repos
+  const reportRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/agents/report", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        run_id: "run-20261213-rosie-1",
+        name: "codex@rosie",
+        node: "rosie",
+        cli: "codex",
+        model: "gpt-5",
+        role: "work",
+        repos: ["dialtone-earth", "dialtone-agent"],
+        status: "running",
+        prompt: "Implement loop reporting",
+        pid: 4242,
+      }),
+    }),
+    env,
+  );
+  assert.equal(reportRes.status, 200);
+  const reportData = await reportRes.json();
+  assert.equal(reportData.ok, true);
+  assert.equal(reportData.agent.source, "dialtone-agent");
+  assert.equal(reportData.agent.role, "work");
+  assert.deepEqual(reportData.agent.repos, ["dialtone-earth", "dialtone-agent"]);
+
+  // 2. Start two prompt-based LLM sessions: approve one (active), leave one pending, deny a third
+  const verifier = "verifier-unified-agents-test-0123456789abcdef";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = Buffer.from(digest).toString("base64url");
+
+  const startActive = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_name: "grokbot-plan-ui",
+          channel: "metal",
+          role: "plan",
+          repos: ["dialtone-earth", "dialtone-shell"],
+          code_challenge: challenge,
+          reason: "Plan loop architecture",
+        }),
+      }),
+      env,
+    )
+  ).json();
+  await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: startActive.grant_id, decision: "approve" }),
+    }),
+    env,
+  );
+
+  const startPending = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_name: "claude-test-pending",
+          channel: "metal",
+          role: "test",
+          repos: ["dialtone-agent"],
+          code_challenge: challenge,
+        }),
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(startPending.ok, true);
+
+  const startDenied = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_name: "denied-bot",
+          channel: "metal",
+          role: "plan",
+          code_challenge: challenge,
+        }),
+      }),
+      env,
+    )
+  ).json();
+  await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: startDenied.grant_id, decision: "deny" }),
+    }),
+    env,
+  );
+
+  // 3. GET /api/channels/metal/agents returns dialtone-agent + active prompt + pending prompt (and omits denied by default)
+  const listRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/agents", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(listRes.status, 200);
+  const listData = await listRes.json();
+  assert.equal(listData.ok, true);
+
+  const reported = listData.agents.find((a) => a.agent_id === "run-20261213-rosie-1");
+  assert.ok(reported, "reported dialtone-agent run must be listed");
+  assert.equal(reported.source, "dialtone-agent");
+  assert.equal(reported.role, "work");
+  assert.equal(reported.node, "rosie");
+  assert.equal(reported.cli, "codex");
+
+  const activePrompt = listData.agents.find((a) => a.name === "grokbot-plan-ui");
+  assert.ok(activePrompt, "active prompt-started LLM must be listed");
+  assert.equal(activePrompt.source, "prompt");
+  assert.equal(activePrompt.role, "plan");
+  assert.equal(activePrompt.status, "running");
+  assert.deepEqual(activePrompt.repos, ["dialtone-earth", "dialtone-shell"]);
+
+  const pendingPrompt = listData.agents.find((a) => a.name === "claude-test-pending");
+  assert.ok(pendingPrompt, "pending prompt-started LLM must be listed");
+  assert.equal(pendingPrompt.source, "prompt");
+  assert.equal(pendingPrompt.role, "test");
+  assert.equal(pendingPrompt.status, "pending");
+  assert.ok(pendingPrompt.verify_code, "pending session should expose verify_code");
+
+  assert.equal(
+    listData.agents.find((a) => a.name === "denied-bot"),
+    undefined,
+    "denied prompt session should be filtered out by default",
+  );
+});
+
 
 

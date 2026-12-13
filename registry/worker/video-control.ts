@@ -2,6 +2,7 @@ import {
   actorHasScope,
   listAgentSessions,
   resolveAgentLoopRole,
+  roleFromTags,
   type UnifiedActor,
 } from "./agent-auth.ts";
 import type { KvNamespaceBinding } from "./auth.ts";
@@ -620,9 +621,19 @@ const CHANNEL_AGENT_OPS_PREFIX = "channel:agents:ops:v1:";
 
 interface ManagedAgentProcess {
   agent_id: string;
+  name?: string;
   node: string;
-  kind: "plugin" | "daemon" | "llm";
-  status: "running" | "stopped" | "restarting" | "pending";
+  kind: "plugin" | "daemon" | "llm" | "dialtone-agent";
+  source?: "dialtone-agent" | "prompt" | "plugin";
+  role?: string;
+  repos?: string[];
+  cli?: string;
+  model?: string;
+  prompt?: string;
+  run_id?: string;
+  pid?: number;
+  started_at?: string;
+  status: "running" | "stopped" | "restarting" | "pending" | "completed" | "failed";
   desired_state: "running" | "stopped";
   updated_at: string;
   updated_by: string;
@@ -651,7 +662,7 @@ export async function handleVideoControlRoute(opts: {
   const { request, url, env, securityHeaders } = opts;
   const path = url.pathname;
   const match =
-    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop|telemetry)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
+    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop|telemetry)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/(report)|\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
       path,
     );
   if (!match) return null;
@@ -1126,16 +1137,17 @@ export async function handleVideoControlRoute(opts: {
     );
   }
 
-  // 0b. Symmetrical Channel Agents API: GET /api/channels/<ch>/agents & POST /agents/<id>/{start,stop,restart} & GET /logs
+  // 0b. Symmetrical Channel Agents API: GET /api/channels/<ch>/agents, POST /agents/report, POST /agents/<id>/{start,stop,restart}, GET /logs
   if (subroute === "agents" || subroute.startsWith("agents/")) {
-    const targetAgentId = match[6];
-    const agentAction = match[7] as "start" | "stop" | "restart" | "logs" | undefined;
+    const isReport = match[6] === "report";
+    const targetAgentId = match[7];
+    const agentAction = match[8] as "start" | "stop" | "restart" | "logs" | undefined;
     const isMutating = agentAction === "start" || agentAction === "stop" || agentAction === "restart";
 
     if (isAgentActor) {
       const reqScope = isMutating ? `agent:control@${channel}` : `agent:read@${channel}`;
       const nodeScope = isMutating ? `agent:control@${hostNode}` : `agent:read@${hostNode}`;
-      if (!actorHasScope(actor, reqScope) && !actorHasScope(actor, nodeScope)) {
+      if (!isReport && !actorHasScope(actor, reqScope) && !actorHasScope(actor, nodeScope)) {
         return jsonResp(
           { ok: false, error: `Forbidden: requires '${reqScope}' or '${nodeScope}'` },
           403,
@@ -1156,8 +1168,10 @@ export async function handleVideoControlRoute(opts: {
         for (const d of DEFAULT_METAL_AGENTS) {
           map[d.agent_id] = {
             agent_id: d.agent_id,
+            name: d.agent_id,
             node: d.node,
             kind: d.kind,
+            source: "plugin",
             status: "running",
             desired_state: "running",
             updated_at: nowIso,
@@ -1179,23 +1193,124 @@ export async function handleVideoControlRoute(opts: {
       return map;
     };
 
-    if (!targetAgentId && (request.method === "GET" || request.method === "HEAD")) {
+    if (isReport && request.method === "POST") {
+      const chRole = chRec?.members[email]?.role;
+      const canReport = isSuper || isAgentActor || chRole === "editor" || chRole === "admin";
+      if (!canReport) {
+        return jsonResp(
+          { ok: false, error: `Forbidden: channel editor or agent access required to report runs on '${channel}'` },
+          403,
+          securityHeaders,
+        );
+      }
+      if (!kv) {
+        return jsonResp({ ok: false, error: "KV storage required" }, 503, securityHeaders);
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        run_id?: string;
+        agent_id?: string;
+        name?: string;
+        node?: string;
+        cli?: string;
+        model?: string;
+        role?: string;
+        repos?: string[];
+        status?: string;
+        prompt?: string;
+        pid?: number;
+        started_at?: string;
+      };
+      const runId = String(body.run_id || body.agent_id || "").trim().slice(0, 64);
+      if (!runId) {
+        return jsonResp({ ok: false, error: "run_id or agent_id is required" }, 400, securityHeaders);
+      }
+      const cliName = String(body.cli || "dialtone-agent").trim().toLowerCase().slice(0, 32) || "dialtone-agent";
+      const nodeName = String(body.node || hostNode).trim().slice(0, 48) || hostNode;
+      const rawStatus = String(body.status || "running").trim().toLowerCase();
+      const status: ManagedAgentProcess["status"] =
+        rawStatus === "completed" || rawStatus === "failed" || rawStatus === "stopped" || rawStatus === "pending"
+          ? rawStatus
+          : "running";
       const managed = await loadManagedAgents();
-      const sessions = (await listAgentSessions(kv, nowSec)).filter((s) => s.channel === channel);
+      const next: ManagedAgentProcess = {
+        agent_id: runId,
+        run_id: runId,
+        name: String(body.name || `${cliName}@${nodeName}`).trim().slice(0, 64),
+        node: nodeName,
+        kind: "dialtone-agent",
+        source: "dialtone-agent",
+        role: String(body.role || "plan").trim().toLowerCase().slice(0, 16) || "plan",
+        repos: Array.isArray(body.repos) ? body.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean).slice(0, 20) : [],
+        cli: cliName,
+        model: String(body.model || "").trim().slice(0, 64),
+        prompt: String(body.prompt || "").trim().slice(0, 240),
+        pid: typeof body.pid === "number" && Number.isFinite(body.pid) ? Math.trunc(body.pid) : undefined,
+        started_at: String(body.started_at || nowIso).trim().slice(0, 40),
+        status,
+        desired_state: status === "running" ? "running" : "stopped",
+        updated_at: nowIso,
+        updated_by: email,
+      };
+      managed[runId] = next;
+      // Keep at most 80 stored entries (drop oldest completed/failed dialtone-agent runs first)
+      const keys = Object.keys(managed);
+      if (keys.length > 80) {
+        const removable = keys
+          .filter((k) => managed[k].source === "dialtone-agent" && managed[k].status !== "running")
+          .sort((a, b) => (managed[a].updated_at || "").localeCompare(managed[b].updated_at || ""));
+        for (const k of removable.slice(0, keys.length - 80)) {
+          delete managed[k];
+        }
+      }
+      await kv.put(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`, JSON.stringify(managed));
+      return jsonResp({ ok: true, channel, agent: next }, 200, securityHeaders);
+    }
+
+    if (!targetAgentId && !isReport && (request.method === "GET" || request.method === "HEAD")) {
+      const managed = await loadManagedAgents();
+      const includeInactive = url.searchParams.get("include_inactive") === "1";
+      const sessions = (await listAgentSessions(kv, nowSec)).filter(
+        (s) => s.channel === channel && (includeInactive || s.status === "active" || s.status === "pending"),
+      );
+      const extractRepos = (scopes: string[]): string[] => {
+        const out = new Set<string>();
+        for (const sc of scopes) {
+          const m = /^code:(?:read|write|write-tests|write-work)@([^*\s]+)$/.exec(sc.trim().toLowerCase());
+          if (m && m[1]) out.add(m[1]);
+        }
+        if (out.size === 0 && scopes.includes("code:read@*")) out.add("*");
+        return Array.from(out).sort();
+      };
       const agents = [
-        ...Object.values(managed),
-        ...sessions.map((s) => ({
-          agent_id: s.session_id,
-          principal: s.principal,
-          node: s.node_id,
-          kind: "llm" as const,
-          status: s.status === "active" ? "running" : s.status,
-          desired_state: s.status === "active" ? "running" : "stopped",
-          effective_scopes: s.effective_scopes,
-          expires_at: s.expires_at,
-          updated_at: s.rotated_at || s.approved_at || s.created_at,
-          updated_by: s.approved_by || s.sponsor,
+        ...Object.values(managed).map((m) => ({
+          ...m,
+          name: m.name || m.agent_id,
+          source: m.source || (m.kind === "plugin" ? "plugin" : "dialtone-agent"),
         })),
+        ...sessions.map((s) => {
+          const role = roleFromTags(s.tags) || "exec";
+          const repos = extractRepos(s.effective_scopes);
+          return {
+            agent_id: s.session_id,
+            name: s.agent_name,
+            principal: s.principal,
+            node: s.node_id,
+            kind: "llm" as const,
+            source: "prompt" as const,
+            role,
+            tags: s.tags || [],
+            repos,
+            verify_code: s.verify_code || "",
+            reason: s.reason || "",
+            status: s.status === "active" ? "running" : s.status,
+            desired_state: s.status === "active" ? "running" : "stopped",
+            effective_scopes: s.effective_scopes,
+            expires_at: s.expires_at,
+            started_at: s.created_at,
+            updated_at: s.rotated_at || s.approved_at || s.created_at,
+            updated_by: s.approved_by || s.sponsor,
+          };
+        }),
       ];
       return jsonResp(
         {
