@@ -17,6 +17,7 @@ import {
   isSiteSuperuser,
   loadRbacState,
 } from "./rbac.ts";
+import { parseTarGzArchive } from "./tar-archive.ts";
 
 export interface R2ObjectBodyLike {
   text?: () => Promise<string>;
@@ -787,6 +788,10 @@ export async function handleRegistryRoute(
     ].slice(0, 30);
 
     await kv!.put(codeRepoKey(repo), JSON.stringify(existing));
+    // Clear any stale HTTP/MCP commit overlay for this branch so tree/file stay 100% synced with the pushed archive & HEAD.
+    if (kv?.delete) {
+      await kv.delete(`code:tree:v1:${repo}:${branch}`).catch(() => {});
+    }
     await addToIndex(kv!, CODE_INDEX_KEY, repo);
     await appendChannelLogEntries(kv, "metal", [
       {
@@ -889,9 +894,34 @@ export async function handleRegistryRoute(
     head_sha: string;
     updated_at: string;
     files: Record<string, HttpCodeTreeEntry>;
+    deleted_paths?: string[];
   }
 
   const codeTreeKey = (repo: string, branch: string) => `code:tree:v1:${repo}:${branch}`;
+
+  const canonicalBranchSha = (rec: StoredRepoRecord | null, branch: string): string => {
+    return (rec?.branches?.[branch]?.sha || rec?.head_sha || "").trim();
+  };
+
+  const loadArchiveFilesMap = async (
+    repo: string,
+    branch: string,
+    rec: StoredRepoRecord | null,
+  ): Promise<Map<string, Uint8Array> | null> => {
+    if (!r2) return null;
+    const archiveFilename = `${branch}.tar.gz`;
+    const archiveKey =
+      rec?.archives?.[archiveFilename]?.key || `code/${repo}/archives/${archiveFilename}`;
+    const obj = await r2.get(archiveKey);
+    if (!obj) return null;
+    try {
+      const gzBuf = await obj.arrayBuffer();
+      if (!gzBuf || gzBuf.byteLength === 0) return null;
+      return await parseTarGzArchive(gzBuf, repo);
+    } catch {
+      return null;
+    }
+  };
 
   const codeTreeMatch = /^\/api\/code\/([^/]+)\/tree$/.exec(path);
   if (codeTreeMatch && (request.method === "GET" || request.method === "HEAD")) {
@@ -906,17 +936,72 @@ export async function handleRegistryRoute(
     if (!BRANCH_RE.test(branch)) {
       return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
     }
-    const tree = kv ? await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch)) : null;
-    const files = Object.values(tree?.files || {}).sort((a, b) => a.path.localeCompare(b.path));
+
+    const headSha = canonicalBranchSha(rec, branch);
+    const branchMeta = rec?.branches?.[branch];
+    const archiveUpdatedAt = branchMeta?.pushed_at || rec?.updated_at || "";
+    const archiveUpdatedBy = branchMeta?.author || "git-push";
+
+    const merged = new Map<string, HttpCodeTreeEntry>();
+    let hasArchive = false;
+    let hasOverlay = false;
+
+    // 1. Canonical full tracked file tree from <branch>.tar.gz in R2
+    const archiveMap = await loadArchiveFilesMap(repo, branch, rec);
+    if (archiveMap && archiveMap.size > 0) {
+      hasArchive = true;
+      const entries = Array.from(archiveMap.entries());
+      const hashes = await Promise.all(
+        entries.map(([, data]) => {
+          const copy = new Uint8Array(data.byteLength);
+          copy.set(data);
+          return sha256Hex(copy.buffer);
+        }),
+      );
+      for (let i = 0; i < entries.length; i++) {
+        const [relPath, data] = entries[i];
+        merged.set(relPath, {
+          path: relPath,
+          sha256: hashes[i],
+          bytes: data.byteLength,
+          updated_at: archiveUpdatedAt,
+          updated_by: archiveUpdatedBy,
+        });
+      }
+    }
+
+    // 2. Apply HTTP/MCP commit overlay ONLY when its head_sha matches canonical branch HEAD (or no archive exists yet)
+    const rawTree = kv ? await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch)) : null;
+    const overlayMatchesHead = Boolean(
+      rawTree && (!headSha || rawTree.head_sha === headSha),
+    );
+    if (rawTree && (overlayMatchesHead || !hasArchive)) {
+      const activeTree = overlayMatchesHead ? rawTree : (!headSha ? rawTree : null);
+      if (activeTree) {
+        hasOverlay = Object.keys(activeTree.files || {}).length > 0;
+        for (const delPath of activeTree.deleted_paths || []) {
+          merged.delete(delPath);
+        }
+        for (const entry of Object.values(activeTree.files || {})) {
+          merged.set(entry.path, entry);
+        }
+      }
+    }
+
+    const files = Array.from(merged.values()).sort((a, b) =>
+      a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+    );
+    const source = hasArchive && hasOverlay ? "archive+overlay" : hasArchive ? "archive" : hasOverlay ? "overlay" : "empty";
     return jsonResp(
       {
         ok: true,
         repo,
         branch,
         principal: actorEmail,
-        head_sha: tree?.head_sha || rec?.head_sha || "",
-        head_subject: rec?.head_subject || "",
-        updated_at: tree?.updated_at || rec?.updated_at || null,
+        head_sha: headSha || rawTree?.head_sha || "",
+        head_subject: branchMeta?.subject || rec?.head_subject || "",
+        updated_at: (overlayMatchesHead ? rawTree?.updated_at : null) || archiveUpdatedAt || null,
+        source,
         count: files.length,
         files,
         bundle_url: `${url.origin}/api/code/${repo}/bundle?branch=${encodeURIComponent(branch)}`,
@@ -944,12 +1029,56 @@ export async function handleRegistryRoute(
     if (!BRANCH_RE.test(branch)) {
       return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
     }
-    const r2Key = `code/${repo}/files/${branch}/${relPath}`;
-    const obj = await r2.get(r2Key);
-    if (!obj) {
+
+    const headSha = canonicalBranchSha(rec, branch);
+    const branchMeta = rec?.branches?.[branch];
+    const rawTree = await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch));
+    const overlayMatchesHead = Boolean(rawTree && (!headSha || rawTree.head_sha === headSha));
+
+    let buf: ArrayBuffer | null = null;
+    let fileSha256 = "";
+    let updatedAt: string | null = null;
+    let updatedBy: string | null = null;
+    let source: "overlay" | "archive" = "archive";
+
+    // 1. Check matching-HEAD MCP commit overlay first (including explicit deletions)
+    if (overlayMatchesHead && rawTree) {
+      if ((rawTree.deleted_paths || []).includes(relPath)) {
+        return jsonResp({ error: `File '${relPath}' not found on ${repo}@${branch}` }, 404, securityHeaders);
+      }
+      const meta = rawTree.files?.[relPath];
+      if (meta) {
+        const r2Key = `code/${repo}/files/${branch}/${relPath}`;
+        const obj = await r2.get(r2Key);
+        if (obj) {
+          buf = await obj.arrayBuffer();
+          fileSha256 = meta.sha256 || (await sha256Hex(buf));
+          updatedAt = meta.updated_at || null;
+          updatedBy = meta.updated_by || null;
+          source = "overlay";
+        }
+      }
+    }
+
+    // 2. Fall back directly to canonical <branch>.tar.gz in R2 (single source of truth for pushed git repos)
+    if (!buf) {
+      const archiveMap = await loadArchiveFilesMap(repo, branch, rec);
+      const data = archiveMap?.get(relPath);
+      if (data) {
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        buf = copy.buffer;
+        fileSha256 = await sha256Hex(copy.buffer);
+        updatedAt = branchMeta?.pushed_at || rec?.updated_at || null;
+        updatedBy = branchMeta?.author || "git-push";
+        source = "archive";
+      }
+    }
+
+    if (!buf) {
       return jsonResp({ error: `File '${relPath}' not found on ${repo}@${branch}` }, 404, securityHeaders);
     }
-    const buf = await obj.arrayBuffer();
+
     const content = new TextDecoder().decode(buf);
     if (url.searchParams.get("raw") === "1") {
       return new Response(content, {
@@ -961,18 +1090,18 @@ export async function handleRegistryRoute(
         },
       });
     }
-    const tree = await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch));
-    const meta = tree?.files?.[relPath];
     return jsonResp(
       {
         ok: true,
         repo,
         branch,
+        head_sha: headSha || rawTree?.head_sha || "",
+        source,
         path: relPath,
         bytes: buf.byteLength,
-        sha256: meta?.sha256 || (await sha256Hex(buf)),
-        updated_at: meta?.updated_at || null,
-        updated_by: meta?.updated_by || null,
+        sha256: fileSha256,
+        updated_at: updatedAt,
+        updated_by: updatedBy,
         content,
       },
       200,
@@ -1019,13 +1148,22 @@ export async function handleRegistryRoute(
       }
     }
 
-    const tree: HttpCodeTreeIndex = (await readJsonKv<HttpCodeTreeIndex>(kv!, codeTreeKey(repo, branch))) ?? {
-      repo,
-      branch,
-      head_sha: "",
-      updated_at: nowIso,
-      files: {},
-    };
+    const existingRepo = await readJsonKv<StoredRepoRecord>(kv!, codeRepoKey(repo));
+    const currentHeadSha = canonicalBranchSha(existingRepo, branch);
+    const prevTree = await readJsonKv<HttpCodeTreeIndex>(kv!, codeTreeKey(repo, branch));
+    // Start a fresh overlay if the previous overlay belonged to an older branch HEAD.
+    const tree: HttpCodeTreeIndex =
+      prevTree && (!currentHeadSha || prevTree.head_sha === currentHeadSha)
+        ? { ...prevTree, files: { ...(prevTree.files || {}) }, deleted_paths: [...(prevTree.deleted_paths || [])] }
+        : {
+            repo,
+            branch,
+            head_sha: currentHeadSha,
+            updated_at: nowIso,
+            files: {},
+            deleted_paths: [],
+          };
+    const deletedSet = new Set<string>(tree.deleted_paths || []);
 
     const changedPaths: string[] = [];
     const hashInputs: string[] = [repo, branch, message, actorEmail, nowIso];
@@ -1039,6 +1177,7 @@ export async function handleRegistryRoute(
       if (ch.delete) {
         if (r2.delete) await r2.delete(r2Key).catch(() => {});
         delete tree.files[relPath];
+        deletedSet.add(relPath);
         changedPaths.push(`D ${relPath}`);
         hashInputs.push(`D:${relPath}`);
       } else {
@@ -1052,6 +1191,7 @@ export async function handleRegistryRoute(
           httpMetadata: { contentType: "text/plain; charset=utf-8", cacheControl: "no-store" },
           customMetadata: { repo, branch, path: relPath, sha256: fileSha, author: actorEmail },
         });
+        deletedSet.delete(relPath);
         tree.files[relPath] = {
           path: relPath,
           sha256: fileSha,
@@ -1067,9 +1207,10 @@ export async function handleRegistryRoute(
     const commitSha = (await sha256Hex(new TextEncoder().encode(hashInputs.join("\n")).buffer)).slice(0, 12);
     tree.head_sha = commitSha;
     tree.updated_at = nowIso;
+    tree.deleted_paths = Array.from(deletedSet).sort();
     await kv!.put(codeTreeKey(repo, branch), JSON.stringify(tree));
 
-    const existing = (await readJsonKv<StoredRepoRecord>(kv!, codeRepoKey(repo))) ?? {
+    const existing = existingRepo ?? {
       name: repo,
       default_branch: branch,
       head_sha: commitSha,

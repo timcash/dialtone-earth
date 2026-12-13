@@ -1584,5 +1584,195 @@ test("agent liveness ping/sweep drops unreachable and stale agents and restores 
   assert.ok(afterData.agents.find((a) => a.agent_id === "run-dead-2" && a.status === "running" && a.ping_ok === true));
 });
 
+test("code_tree and code_read serve full tracked tree from canonical R2 main.tar.gz and clear stale overlays on git push", async () => {
+  // Build a real POSIX ustar .tar.gz in memory using CompressionStream('gzip')
+  async function buildTarGz(entries) {
+    const blocks = [];
+    const enc = new TextEncoder();
+    for (const { name, content } of entries) {
+      const data = enc.encode(content);
+      const header = new Uint8Array(512);
+      header.set(enc.encode(name).subarray(0, 100), 0);
+      header.set(enc.encode("0000644\0"), 100);
+      header.set(enc.encode("0000000\0"), 108);
+      header.set(enc.encode("0000000\0"), 116);
+      header.set(enc.encode(data.byteLength.toString(8).padStart(11, "0") + "\0"), 124);
+      header.set(enc.encode("00000000000\0"), 136);
+      header.fill(0x20, 148, 156); // checksum placeholder spaces
+      header[156] = 0x30; // '0' regular file
+      header.set(enc.encode("ustar\0"), 257);
+      header.set(enc.encode("00"), 263);
+      let csum = 0;
+      for (let i = 0; i < 512; i++) csum += header[i];
+      header.set(enc.encode(csum.toString(8).padStart(6, "0") + "\0 "), 148);
+      blocks.push(header);
+      const padded = new Uint8Array(Math.ceil(data.byteLength / 512) * 512);
+      padded.set(data, 0);
+      blocks.push(padded);
+    }
+    blocks.push(new Uint8Array(1024)); // two zero end-of-archive blocks
+    const total = blocks.reduce((s, b) => s + b.byteLength, 0);
+    const tar = new Uint8Array(total);
+    let off = 0;
+    for (const b of blocks) {
+      tar.set(b, off);
+      off += b.byteLength;
+    }
+    const cs = new CompressionStream("gzip");
+    const w = cs.writable.getWriter();
+    w.write(tar);
+    w.close();
+    return new Response(cs.readable).arrayBuffer();
+  }
+
+  const kv = makeKv();
+  const r2Store = new Map();
+  const r2 = {
+    async get(key) {
+      const val = r2Store.get(key);
+      if (!val) return null;
+      return {
+        body: val.bytes,
+        size: val.bytes.byteLength,
+        httpMetadata: val.httpMetadata,
+        customMetadata: val.customMetadata,
+        async arrayBuffer() {
+          return val.bytes.buffer.slice(val.bytes.byteOffset, val.bytes.byteOffset + val.bytes.byteLength);
+        },
+        async text() {
+          return new TextDecoder().decode(val.bytes);
+        },
+      };
+    },
+    async put(key, value, opts = {}) {
+      const bytes =
+        value instanceof Uint8Array
+          ? new Uint8Array(value)
+          : value instanceof ArrayBuffer
+            ? new Uint8Array(value)
+            : new TextEncoder().encode(String(value));
+      r2Store.set(key, { bytes, httpMetadata: opts.httpMetadata, customMetadata: opts.customMetadata });
+    },
+    async delete(key) {
+      r2Store.delete(key);
+    },
+  };
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-999999",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+  };
+  const authHeader = { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` };
+
+  // 1. Simulate a stale earlier MCP commit before a git push
+  const oldCommit = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/sample-repo/commit", {
+      method: "POST",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        branch: "main",
+        message: "old overlay commit",
+        files: [{ path: "stale-only.txt", content: "old overlay\n" }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(oldCommit.status, 200);
+
+  // 2. Push canonical bundle + main.tar.gz at SHA 1111111111111111111111111111111111111111
+  const pushSha = "1111111111111111111111111111111111111111";
+  const pushRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/sample-repo/push", {
+      method: "PUT",
+      headers: {
+        ...authHeader,
+        "X-Dialtone-Branch": "main",
+        "X-Dialtone-Sha": pushSha,
+        "X-Dialtone-Subject": "canonical git push",
+      },
+      body: new TextEncoder().encode("fake-git-bundle-bytes"),
+    }),
+    env,
+  );
+  assert.equal(pushRes.status, 200);
+
+  const tarGz = await buildTarGz([
+    { name: "sample-repo/README.md", content: "# Sample Repo\n" },
+    { name: "sample-repo/src/main.go", content: "package main\nfunc main() {}\n" },
+    { name: "sample-repo/src/main_test.go", content: "package main\n" },
+  ]);
+  const archRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/sample-repo/archive/main.tar.gz", {
+      method: "PUT",
+      headers: authHeader,
+      body: tarGz,
+    }),
+    env,
+  );
+  assert.equal(archRes.status, 200);
+
+  // 3. GET /tree returns ALL 3 archive files, exact pushSha, source="archive", and zero stale-only.txt!
+  const treeRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/sample-repo/tree?branch=main", { headers: authHeader }),
+    env,
+  );
+  assert.equal(treeRes.status, 200);
+  const treeData = await treeRes.json();
+  assert.equal(treeData.head_sha, pushSha);
+  assert.equal(treeData.source, "archive");
+  assert.equal(treeData.count, 3);
+  assert.deepEqual(
+    treeData.files.map((f) => f.path),
+    ["README.md", "src/main.go", "src/main_test.go"],
+  );
+
+  // 4. GET /file/<path> reads directly from main.tar.gz with matching sha256!
+  const fileRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/sample-repo/file/src/main.go?branch=main", { headers: authHeader }),
+    env,
+  );
+  assert.equal(fileRes.status, 200);
+  const fileData = await fileRes.json();
+  assert.equal(fileData.head_sha, pushSha);
+  assert.equal(fileData.source, "archive");
+  assert.equal(fileData.content, "package main\nfunc main() {}\n");
+  const expectedTreeEntry = treeData.files.find((f) => f.path === "src/main.go");
+  assert.equal(fileData.sha256, expectedTreeEntry.sha256);
+
+  // 5. A new HTTP commit merges cleanly on top of the archive without losing the other archive files!
+  const commit2Res = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/code/sample-repo/commit", {
+      method: "POST",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        branch: "main",
+        message: "update readme",
+        files: [{ path: "README.md", content: "# Updated Sample\n" }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(commit2Res.status, 200);
+  const commit2 = await commit2Res.json();
+  const mergedTree = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/code/sample-repo/tree?branch=main", { headers: authHeader }),
+      env,
+    )
+  ).json();
+  assert.equal(mergedTree.head_sha, commit2.sha);
+  assert.equal(mergedTree.source, "archive+overlay");
+  assert.equal(mergedTree.count, 3);
+  const updatedReadme = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/code/sample-repo/file/README.md?branch=main", { headers: authHeader }),
+      env,
+    )
+  ).json();
+  assert.equal(updatedReadme.content, "# Updated Sample\n");
+  assert.equal(updatedReadme.source, "overlay");
+});
+
 
 
