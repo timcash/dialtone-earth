@@ -68,6 +68,11 @@ export interface AgentSessionRecord {
   /** Role/policy tags such as ["planning"] (planning-only; execution disabled). */
   tags?: string[];
   lease?: SignedGrantLease;
+  /** Last authenticated API/MCP/ping activity timestamp (used for stale agent cleanup; never revokes token). */
+  last_seen_at?: string;
+  last_seen_unix?: number;
+  last_ping_at?: string;
+  ping_ok?: boolean;
 }
 
 export interface AgentTokenIdentity {
@@ -738,6 +743,44 @@ export function extractBearerToken(request: Request): string {
   return authHeader.slice(7).trim();
 }
 
+export async function touchAgentSessionActivity(
+  kv: KvNamespaceBinding | undefined,
+  sessionId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  opts?: { force?: boolean; ping?: boolean; minWriteIntervalSec?: number },
+): Promise<AgentSessionRecord | null> {
+  if (!kv || !sessionId) return null;
+  const raw = await kv.get(`${AGENT_SESSION_KV_PREFIX}${sessionId}`);
+  if (!raw) return null;
+  let rec: AgentSessionRecord;
+  try {
+    rec = JSON.parse(raw) as AgentSessionRecord;
+  } catch {
+    return null;
+  }
+  const minInterval = opts?.minWriteIntervalSec ?? 30;
+  const shouldWrite =
+    Boolean(opts?.force) ||
+    Boolean(opts?.ping) ||
+    !rec.last_seen_unix ||
+    nowSec - rec.last_seen_unix >= minInterval;
+  if (!shouldWrite) return rec;
+
+  const iso = new Date(nowSec * 1000).toISOString();
+  rec.last_seen_unix = nowSec;
+  rec.last_seen_at = iso;
+  if (opts?.ping) {
+    rec.last_ping_at = iso;
+    rec.ping_ok = true;
+  }
+  try {
+    await kv.put(`${AGENT_SESSION_KV_PREFIX}${sessionId}`, JSON.stringify(rec));
+  } catch {
+    // Best-effort liveness update; never fail authenticated requests
+  }
+  return rec;
+}
+
 export async function verifyAgentBearerToken(
   request: Request,
   env: AgentAuthEnv,
@@ -792,6 +835,9 @@ export async function verifyAgentBearerToken(
   if (rec.token_hash !== hash && rec.prev_token_hash !== hash) {
     return { ...empty, reason: "token_rotated" };
   }
+
+  // Refresh live activity timestamp (debounced to 30s) so active LLMs stay visible and returning LLMs reappear automatically.
+  await touchAgentSessionActivity(kv, rec.session_id, nowSec);
 
   const tags = normalizeAgentTags(rec.tags);
   const tagRole = roleFromTags(tags);

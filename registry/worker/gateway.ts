@@ -375,7 +375,7 @@ export async function handleGatewayRequest(
     (request.method === "PUT" || request.method === "DELETE");
   const isVideoControlMutation =
     request.method === "POST" &&
-    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop)|agents\/(report|[a-z0-9._-]+\/(start|stop|restart))|logs)$/.test(
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop)|agents\/(report|ping|sweep|[a-z0-9._-]+\/(start|stop|restart))|logs)$/.test(
       url.pathname,
     );
   const isIosOtaUpload =
@@ -695,6 +695,7 @@ export async function handleGatewayRequest(
       actorEmail,
       actor: unified.authenticated ? unified : undefined,
       originFetch: videoOriginFetch,
+      pingFetch: fetchImpl,
       originBaseUrl: metalOriginBase || undefined,
       securityHeaders: SECURITY_HEADERS,
       nowMs: nowSec * 1000,

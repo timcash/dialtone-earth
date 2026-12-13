@@ -1433,6 +1433,155 @@ test("unified GET /api/channels/<ch>/agents merges dialtone-agent reports and pr
     undefined,
     "denied prompt session should be filtered out by default",
   );
+  // No fake hardcoded plugins should appear without a real live ping
+  assert.equal(
+    listData.agents.find((a) => a.name === "dialtone-autoscreen"),
+    undefined,
+    "unverified default plugins must not appear without a real ping",
+  );
+});
+
+test("agent liveness ping/sweep drops unreachable and stale agents and restores them when they come back online", async () => {
+  const kv = makeKv();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-999999",
+    DIALTONE_AUTH_TOKENS: kv,
+  };
+
+  // 1. Report two dialtone-agent runs: one with a reachable ping_url, one with an unreachable ping_url
+  for (const item of [
+    { run_id: "run-live-1", name: "codex@rosie", node: "rosie", ping_url: "https://probe.local/ok" },
+    { run_id: "run-dead-2", name: "claude@jetson-13", node: "jetson-13", ping_url: "https://probe.local/down" },
+  ]) {
+    const r = await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/channels/metal/agents/report", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ...item, cli: "codex", role: "plan", status: "running" }),
+      }),
+      env,
+    );
+    assert.equal(r.status, 200);
+  }
+
+  // 2. Start & approve a prompt LLM session, then backdate its last_seen so it is >15m idle
+  const verifier = "verifier-ping-sweep-test-0123456789abcdefghijk";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = Buffer.from(digest).toString("base64url");
+  const started = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_name: "idle-planner-llm",
+          channel: "metal",
+          role: "plan",
+          code_challenge: challenge,
+        }),
+      }),
+      env,
+    )
+  ).json();
+  await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: started.grant_id, decision: "approve" }),
+    }),
+    env,
+  );
+  const polled = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/poll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: started.session_id, code_verifier: verifier }),
+      }),
+      env,
+    )
+  ).json();
+  const llmToken = polled.token;
+  assert.match(llmToken, /^dtagent_/);
+
+  // Backdate the LLM session by 30 minutes to simulate going idle/offline
+  const sessKey = `agent:session:v1:${started.session_id}`;
+  const rawSess = JSON.parse(await kv.get(sessKey));
+  const oldSec = Math.floor(Date.now() / 1000) - 1800;
+  rawSess.last_seen_unix = oldSec;
+  rawSess.last_seen_at = new Date(oldSec * 1000).toISOString();
+  rawSess.approved_at = rawSess.last_seen_at;
+  rawSess.created_at = rawSess.last_seen_at;
+  await kv.put(sessKey, JSON.stringify(rawSess));
+
+  // 3. Run active ping sweep with stubbed fetch: probe.local/ok -> 200, probe.local/down -> network error
+  const stubFetch = async (input) => {
+    const u = typeof input === "string" ? input : input.url;
+    if (u.endsWith("/ok")) {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error("connection refused");
+  };
+  const sweepRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/agents/sweep", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+    { fetchImpl: stubFetch },
+  );
+  assert.equal(sweepRes.status, 200);
+  const sweepData = await sweepRes.json();
+  assert.equal(sweepData.ok, true);
+  assert.equal(sweepData.live_count, 1);
+  assert.equal(sweepData.dropped_count, 2);
+  assert.ok(sweepData.agents.find((a) => a.agent_id === "run-live-1"), "reachable agent stays live");
+  assert.equal(sweepData.agents.find((a) => a.agent_id === "run-dead-2"), undefined, "unreachable agent is dropped");
+  assert.equal(sweepData.agents.find((a) => a.name === "idle-planner-llm"), undefined, "idle LLM is dropped");
+
+  // 4. Comeback: idle LLM calls MCP agent_ping and dead dialtone-agent sends /agents/ping -> BOTH reappear!
+  const mcpPingRes = await mcpPost(
+    env,
+    { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "agent_ping", arguments: { channel: "metal" } } },
+    llmToken,
+  );
+  assert.equal(mcpPingRes.status, 200);
+  const mcpPingData = (await mcpPingRes.json()).result.structuredContent;
+  assert.equal(mcpPingData.ok, true);
+  assert.equal(mcpPingData.ping_ok, true);
+
+  const agentPingRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/agents/ping", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ run_id: "run-dead-2", node: "jetson-13", rtt_ms: 18 }),
+    }),
+    env,
+  );
+  assert.equal(agentPingRes.status, 200);
+
+  // 5. GET /api/channels/metal/agents now shows all 3 back online!
+  const afterRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/agents", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  const afterData = await afterRes.json();
+  assert.equal(afterData.live_count, 3);
+  assert.equal(afterData.stale_count, 0);
+  assert.ok(afterData.agents.find((a) => a.name === "idle-planner-llm" && a.status === "running"));
+  assert.ok(afterData.agents.find((a) => a.agent_id === "run-dead-2" && a.status === "running" && a.ping_ok === true));
 });
 
 

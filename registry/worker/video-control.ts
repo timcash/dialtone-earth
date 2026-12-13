@@ -3,6 +3,7 @@ import {
   listAgentSessions,
   resolveAgentLoopRole,
   roleFromTags,
+  touchAgentSessionActivity,
   type UnifiedActor,
 } from "./agent-auth.ts";
 import type { KvNamespaceBinding } from "./auth.ts";
@@ -618,6 +619,14 @@ export function evaluateRobotChatPrompt(
 }
 
 const CHANNEL_AGENT_OPS_PREFIX = "channel:agents:ops:v1:";
+const CHANNEL_AGENT_SWEEP_PREFIX = "channel:agents:sweep:v1:";
+
+/** Running dialtone-agent/plugin processes without a ping/heartbeat older than this are marked stale/offline and dropped until they ping back. */
+export const AGENT_PROCESS_STALE_SEC = 300; // 5 minutes (dialtone-agent heartbeats every 60s)
+/** Prompt-started LLMs without MCP/HTTP activity or agent_ping older than this are marked stale and dropped until they come back online. */
+export const AGENT_LLM_STALE_SEC = 900; // 15 minutes
+/** Completed/failed dialtone-agent runs age out of the default live list after this window. */
+export const AGENT_DONE_RETAIN_SEC = 900; // 15 minutes
 
 interface ManagedAgentProcess {
   agent_id: string;
@@ -633,20 +642,482 @@ interface ManagedAgentProcess {
   run_id?: string;
   pid?: number;
   started_at?: string;
-  status: "running" | "stopped" | "restarting" | "pending" | "completed" | "failed";
+  status: "running" | "stopped" | "restarting" | "pending" | "completed" | "failed" | "offline" | "stale";
   desired_state: "running" | "stopped";
   updated_at: string;
   updated_by: string;
+  last_seen_at?: string;
+  last_ping_at?: string;
+  ping_ok?: boolean;
+  ping_rtt_ms?: number;
+  ping_url?: string;
+  missed_pings?: number;
+  stale?: boolean;
   last_action?: string;
   last_note?: string;
 }
 
-const DEFAULT_METAL_AGENTS: Array<{ agent_id: string; node: string; kind: "plugin" | "daemon" }> = [
-  { agent_id: "dialtone-video", node: "build-1", kind: "plugin" },
-  { agent_id: "robot-chat", node: "build-1", kind: "plugin" },
-  { agent_id: "robot-gw", node: "jetson-13", kind: "plugin" },
-  { agent_id: "dialtone-autoscreen", node: "rosie", kind: "plugin" },
-];
+interface AgentSweepMeta {
+  swept_at: string;
+  live_count: number;
+  stale_count: number;
+  dropped_count: number;
+  origin_reachable?: boolean;
+}
+
+function parseIsoToUnixSec(raw: string | undefined | null): number {
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+}
+
+function extractReposFromScopes(scopes: string[]): string[] {
+  const out = new Set<string>();
+  for (const sc of scopes) {
+    const m = /^code:(?:read|write|write-tests|write-work)@([^*\s]+)$/.exec(sc.trim().toLowerCase());
+    if (m && m[1]) out.add(m[1]);
+  }
+  if (out.size === 0 && scopes.includes("code:read@*")) out.add("*");
+  return Array.from(out).sort();
+}
+
+async function loadStoredManagedAgents(
+  kv: KvNamespaceBinding | undefined,
+  channel: string,
+): Promise<Record<string, ManagedAgentProcess>> {
+  const map: Record<string, ManagedAgentProcess> = {};
+  if (!kv) return map;
+  const raw = await kv.get(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`);
+  if (!raw) return map;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, ManagedAgentProcess>;
+    if (parsed && typeof parsed === "object") {
+      Object.assign(map, parsed);
+    }
+  } catch {
+    // ignore malformed KV entry
+  }
+  return map;
+}
+
+async function pingUrlWithTimeout(
+  targetUrl: string,
+  fetchFn: typeof fetch,
+  headers?: HeadersInit,
+  timeoutMs = 2800,
+): Promise<{ ok: boolean; rttMs: number; status: number; body?: unknown }> {
+  const start = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const resp = await fetchFn(targetUrl, {
+      method: "GET",
+      headers,
+      signal: ac.signal,
+    });
+    const rttMs = Math.max(1, Date.now() - start);
+    let body: unknown = undefined;
+    try {
+      const ct = resp.headers.get("Content-Type") || "";
+      if (ct.includes("application/json")) {
+        body = await resp.json();
+      }
+    } catch {
+      // ignore non-json body
+    }
+    return { ok: resp.ok, rttMs, status: resp.status, body };
+  } catch {
+    return { ok: false, rttMs: Math.max(1, Date.now() - start), status: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface ChannelAgentsViewResult {
+  agents: Array<Record<string, unknown>>;
+  dropped: Array<{ agent_id: string; name: string; source: string; reason: string; last_seen_at?: string }>;
+  live_count: number;
+  stale_count: number;
+  last_sweep_at?: string;
+}
+
+export async function listChannelAgentsWithLiveness(opts: {
+  kv: KvNamespaceBinding | undefined;
+  channel: string;
+  nowSec: number;
+  includeStale?: boolean;
+  includeInactive?: boolean;
+  processStaleSec?: number;
+  llmStaleSec?: number;
+  doneRetainSec?: number;
+}): Promise<ChannelAgentsViewResult> {
+  const { kv, channel, nowSec } = opts;
+  const includeStale = Boolean(opts.includeStale || opts.includeInactive);
+  const processStaleSec = opts.processStaleSec ?? AGENT_PROCESS_STALE_SEC;
+  const llmStaleSec = opts.llmStaleSec ?? AGENT_LLM_STALE_SEC;
+  const doneRetainSec = opts.doneRetainSec ?? AGENT_DONE_RETAIN_SEC;
+
+  const managed = await loadStoredManagedAgents(kv, channel);
+  const sessions = (await listAgentSessions(kv, nowSec)).filter(
+    (s) => s.channel === channel && (opts.includeInactive || s.status === "active" || s.status === "pending"),
+  );
+
+  let lastSweepAt: string | undefined;
+  if (kv) {
+    const rawMeta = await kv.get(`${CHANNEL_AGENT_SWEEP_PREFIX}${channel}`);
+    if (rawMeta) {
+      try {
+        lastSweepAt = (JSON.parse(rawMeta) as AgentSweepMeta).swept_at;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const agents: Array<Record<string, unknown>> = [];
+  const dropped: ChannelAgentsViewResult["dropped"] = [];
+
+  for (const m of Object.values(managed)) {
+    const name = m.name || m.agent_id;
+    const source = m.source || (m.kind === "plugin" ? "plugin" : "dialtone-agent");
+    const lastSeenAt = m.last_ping_at || m.last_seen_at || m.updated_at || m.started_at || "";
+    const lastSeenSec = parseIsoToUnixSec(lastSeenAt);
+    const ageSec = lastSeenSec > 0 ? Math.max(0, nowSec - lastSeenSec) : Number.MAX_SAFE_INTEGER;
+
+    let isStale = Boolean(m.stale) || m.status === "offline" || m.status === "stale" || m.status === "stopped" || m.ping_ok === false;
+    let staleReason = "";
+
+    if (m.status === "offline" || m.ping_ok === false) {
+      isStale = true;
+      staleReason = "ping_unreachable";
+    } else if (m.status === "stopped") {
+      isStale = true;
+      staleReason = "stopped";
+    } else if (m.status === "running" || m.status === "restarting") {
+      if (ageSec > processStaleSec) {
+        isStale = true;
+        staleReason = `no_ping_${ageSec}s`;
+      }
+    } else if (m.status === "completed" || m.status === "failed") {
+      if (ageSec > doneRetainSec) {
+        isStale = true;
+        staleReason = `finished_${ageSec}s_ago`;
+      }
+    }
+
+    const row: Record<string, unknown> = {
+      ...m,
+      name,
+      source,
+      status: isStale && m.status === "running" ? "stale" : m.status,
+      last_seen_at: lastSeenAt || undefined,
+      stale: isStale,
+    };
+
+    if (isStale) {
+      dropped.push({
+        agent_id: m.agent_id,
+        name,
+        source,
+        reason: staleReason || "stale",
+        last_seen_at: lastSeenAt || undefined,
+      });
+      if (includeStale) agents.push(row);
+    } else {
+      agents.push(row);
+    }
+  }
+
+  for (const s of sessions) {
+    const role = roleFromTags(s.tags) || "exec";
+    const repos = extractReposFromScopes(s.effective_scopes);
+    const lastSeenIso = s.last_seen_at || s.last_ping_at || s.rotated_at || s.approved_at || s.created_at;
+    const lastSeenSec = s.last_seen_unix || parseIsoToUnixSec(lastSeenIso);
+    const ageSec = lastSeenSec > 0 ? Math.max(0, nowSec - lastSeenSec) : Number.MAX_SAFE_INTEGER;
+    const isPending = s.status === "pending";
+    const isActive = s.status === "active";
+    const isStale = isActive && ageSec > llmStaleSec;
+
+    const row: Record<string, unknown> = {
+      agent_id: s.session_id,
+      name: s.agent_name,
+      principal: s.principal,
+      node: s.node_id,
+      kind: "llm" as const,
+      source: "prompt" as const,
+      role,
+      tags: s.tags || [],
+      repos,
+      verify_code: s.verify_code || "",
+      reason: s.reason || "",
+      status: isStale ? "stale" : isActive ? "running" : s.status,
+      desired_state: isActive && !isStale ? "running" : "stopped",
+      effective_scopes: s.effective_scopes,
+      expires_at: s.expires_at,
+      started_at: s.created_at,
+      updated_at: lastSeenIso,
+      last_seen_at: lastSeenIso,
+      last_ping_at: s.last_ping_at || lastSeenIso,
+      ping_ok: isPending ? undefined : !isStale,
+      stale: isStale,
+      updated_by: s.approved_by || s.sponsor,
+    };
+
+    if (isStale) {
+      dropped.push({
+        agent_id: s.session_id,
+        name: s.agent_name,
+        source: "prompt",
+        reason: `idle_${ageSec}s`,
+        last_seen_at: lastSeenIso,
+      });
+      if (includeStale) agents.push(row);
+    } else {
+      agents.push(row);
+    }
+  }
+
+  return {
+    agents,
+    dropped,
+    live_count: agents.filter((a) => !a.stale).length,
+    stale_count: dropped.length,
+    last_sweep_at: lastSweepAt,
+  };
+}
+
+/**
+ * Actively attempts to ping tracked agents (via ping_url and/or METAL_ORIGIN),
+ * marks unreachable or expired-heartbeat agents offline/stale so they are dropped
+ * from the live list, and automatically restores any agent that responds again.
+ */
+export async function runChannelAgentsSweep(opts: {
+  env: VideoControlEnv;
+  channel: string;
+  actorEmail?: string;
+  nowMs?: number;
+  fetchImpl?: typeof fetch;
+  processStaleSec?: number;
+  llmStaleSec?: number;
+}): Promise<{
+  ok: boolean;
+  channel: string;
+  swept_at: string;
+  live_count: number;
+  stale_count: number;
+  dropped_count: number;
+  origin_reachable: boolean;
+  agents: Array<Record<string, unknown>>;
+  dropped: ChannelAgentsViewResult["dropped"];
+}> {
+  const { env, channel } = opts;
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  const nowMs = opts.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const nowIso = new Date(nowMs).toISOString();
+  const processStaleSec = opts.processStaleSec ?? AGENT_PROCESS_STALE_SEC;
+  const llmStaleSec = opts.llmStaleSec ?? AGENT_LLM_STALE_SEC;
+  const fetchFn: typeof fetch = opts.fetchImpl ?? fetch;
+
+  const managed = await loadStoredManagedAgents(kv, channel);
+  const onlinePeerMap = new Map<string, { online: boolean; rttMs?: number; missed?: number }>();
+  let originReachable = false;
+
+  // 1. Attempt live Dialtone origin ping (for #metal) to verify real host reachability & origin-backed services.
+  if (channel === "metal" && env.METAL_ORIGIN) {
+    const originBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (env.MESH_ORIGIN_TOKEN) headers.Authorization = `Bearer ${env.MESH_ORIGIN_TOKEN}`;
+
+    const originPing = await pingUrlWithTimeout(
+      `${originBase}/api/origin/state`,
+      (input, init) => env.METAL_ORIGIN!.fetch(input, init),
+      headers,
+      2500,
+    );
+    originReachable = originPing.ok;
+    if (originPing.ok && originPing.body && typeof originPing.body === "object") {
+      const payload = originPing.body as {
+        peers?: Array<{
+          node?: string;
+          name?: string;
+          online?: boolean;
+          min_rtt_ms?: number;
+          rtt_ms?: number;
+          presence?: { missed_heartbeats?: number };
+        }>;
+      };
+      for (const p of payload.peers || []) {
+        const key = String(p.node || p.name || "").trim().toLowerCase();
+        if (!key) continue;
+        const missed = typeof p.presence?.missed_heartbeats === "number" ? p.presence.missed_heartbeats : 0;
+        const online = p.online !== false && missed < 3;
+        onlinePeerMap.set(key, {
+          online,
+          rttMs: typeof p.min_rtt_ms === "number" ? p.min_rtt_ms : p.rtt_ms,
+          missed,
+        });
+      }
+    }
+
+    // Actively probe robot-chat / mhs on build-1 via METAL_ORIGIN: show ONLY if ping succeeds!
+    const mhsPing = await pingUrlWithTimeout(
+      `${originBase}/api/mhs/state`,
+      (input, init) => env.METAL_ORIGIN!.fetch(input, init),
+      headers,
+      2500,
+    );
+    if (mhsPing.ok) {
+      const prev = managed["robot-chat"];
+      managed["robot-chat"] = {
+        ...(prev || {
+          agent_id: "robot-chat",
+          name: "robot-chat",
+          node: (env.METAL_VIDEO_HOST_NODE || "build-1").trim(),
+          kind: "plugin" as const,
+          source: "plugin" as const,
+          desired_state: "running" as const,
+          updated_by: opts.actorEmail || "sweep",
+        }),
+        status: "running",
+        desired_state: "running",
+        updated_at: nowIso,
+        last_seen_at: nowIso,
+        last_ping_at: nowIso,
+        ping_ok: true,
+        ping_rtt_ms: mhsPing.rttMs,
+        missed_pings: 0,
+        stale: false,
+      };
+    } else if (managed["robot-chat"]) {
+      managed["robot-chat"] = {
+        ...managed["robot-chat"],
+        status: "offline",
+        last_ping_at: nowIso,
+        ping_ok: false,
+        ping_rtt_ms: mhsPing.rttMs,
+        missed_pings: (managed["robot-chat"].missed_pings || 0) + 1,
+        stale: true,
+      };
+    }
+  }
+
+  // 2. Actively ping every stored managed/reported agent with a ping_url, or verify heartbeat/peer reachability.
+  let mutated = false;
+  for (const [id, rec] of Object.entries(managed)) {
+    if (id === "robot-chat" && env.METAL_ORIGIN && channel === "metal") {
+      mutated = true;
+      continue;
+    }
+
+    if (rec.ping_url && /^https?:\/\//i.test(rec.ping_url)) {
+      const res = await pingUrlWithTimeout(rec.ping_url, fetchFn, { Accept: "application/json" }, 2500);
+      mutated = true;
+      if (res.ok) {
+        managed[id] = {
+          ...rec,
+          status: "running",
+          last_seen_at: nowIso,
+          last_ping_at: nowIso,
+          updated_at: nowIso,
+          ping_ok: true,
+          ping_rtt_ms: res.rttMs,
+          missed_pings: 0,
+          stale: false,
+        };
+      } else {
+        managed[id] = {
+          ...rec,
+          status: "offline",
+          last_ping_at: nowIso,
+          ping_ok: false,
+          ping_rtt_ms: res.rttMs,
+          missed_pings: (rec.missed_pings || 0) + 1,
+          stale: true,
+        };
+      }
+      continue;
+    }
+
+    // Cross-check host peer liveness if origin gave us a live peer table.
+    const hostKey = (rec.node || "").trim().toLowerCase();
+    const peerState = hostKey ? onlinePeerMap.get(hostKey) : undefined;
+    if (peerState && !peerState.online && rec.status === "running") {
+      managed[id] = {
+        ...rec,
+        status: "offline",
+        last_ping_at: nowIso,
+        ping_ok: false,
+        missed_pings: (rec.missed_pings || 0) + 1,
+        stale: true,
+      };
+      mutated = true;
+      continue;
+    }
+
+    // Check heartbeat age for running dialtone-agent / plugin records.
+    if (rec.status === "running" || rec.status === "restarting") {
+      const lastSeenSec = parseIsoToUnixSec(rec.last_ping_at || rec.last_seen_at || rec.updated_at || rec.started_at);
+      const ageSec = lastSeenSec > 0 ? Math.max(0, nowSec - lastSeenSec) : Number.MAX_SAFE_INTEGER;
+      if (ageSec > processStaleSec) {
+        managed[id] = {
+          ...rec,
+          status: "stale",
+          last_ping_at: nowIso,
+          ping_ok: false,
+          missed_pings: (rec.missed_pings || 0) + 1,
+          stale: true,
+        };
+        mutated = true;
+      }
+    }
+  }
+
+  // Prune offline/stale/completed entries older than 7 days so KV never grows unbounded.
+  for (const [id, rec] of Object.entries(managed)) {
+    const lastSec = parseIsoToUnixSec(rec.last_seen_at || rec.updated_at || rec.started_at);
+    if (rec.status !== "running" && lastSec > 0 && nowSec - lastSec > 7 * 86400) {
+      delete managed[id];
+      mutated = true;
+    }
+  }
+
+  if (kv && mutated) {
+    await kv.put(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`, JSON.stringify(managed));
+  }
+
+  const view = await listChannelAgentsWithLiveness({
+    kv,
+    channel,
+    nowSec,
+    includeStale: false,
+    processStaleSec,
+    llmStaleSec,
+  });
+
+  if (kv) {
+    const meta: AgentSweepMeta = {
+      swept_at: nowIso,
+      live_count: view.live_count,
+      stale_count: view.stale_count,
+      dropped_count: view.dropped.length,
+      origin_reachable: originReachable,
+    };
+    await kv.put(`${CHANNEL_AGENT_SWEEP_PREFIX}${channel}`, JSON.stringify(meta));
+  }
+
+  return {
+    ok: true,
+    channel,
+    swept_at: nowIso,
+    live_count: view.live_count,
+    stale_count: view.stale_count,
+    dropped_count: view.dropped.length,
+    origin_reachable: originReachable,
+    agents: view.agents,
+    dropped: view.dropped,
+  };
+}
 
 export async function handleVideoControlRoute(opts: {
   request: Request;
@@ -655,6 +1126,7 @@ export async function handleVideoControlRoute(opts: {
   actorEmail: string;
   actor?: UnifiedActor;
   originFetch?: typeof fetch;
+  pingFetch?: typeof fetch;
   originBaseUrl?: string;
   securityHeaders: Record<string, string>;
   nowMs?: number;
@@ -662,7 +1134,7 @@ export async function handleVideoControlRoute(opts: {
   const { request, url, env, securityHeaders } = opts;
   const path = url.pathname;
   const match =
-    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop|telemetry)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/(report)|\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
+    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop|telemetry)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/(report|ping|sweep)|\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
       path,
     );
   if (!match) return null;
@@ -1137,9 +1609,12 @@ export async function handleVideoControlRoute(opts: {
     );
   }
 
-  // 0b. Symmetrical Channel Agents API: GET /api/channels/<ch>/agents, POST /agents/report, POST /agents/<id>/{start,stop,restart}, GET /logs
+  // 0b. Symmetrical Channel Agents API: GET /api/channels/<ch>/agents, POST /agents/{report,ping,sweep}, POST /agents/<id>/{start,stop,restart}, GET /logs
   if (subroute === "agents" || subroute.startsWith("agents/")) {
-    const isReport = match[6] === "report";
+    const specialOp = match[6] as "report" | "ping" | "sweep" | undefined;
+    const isReport = specialOp === "report";
+    const isPing = specialOp === "ping";
+    const isSweep = specialOp === "sweep";
     const targetAgentId = match[7];
     const agentAction = match[8] as "start" | "stop" | "restart" | "logs" | undefined;
     const isMutating = agentAction === "start" || agentAction === "stop" || agentAction === "restart";
@@ -1147,7 +1622,7 @@ export async function handleVideoControlRoute(opts: {
     if (isAgentActor) {
       const reqScope = isMutating ? `agent:control@${channel}` : `agent:read@${channel}`;
       const nodeScope = isMutating ? `agent:control@${hostNode}` : `agent:read@${hostNode}`;
-      if (!isReport && !actorHasScope(actor, reqScope) && !actorHasScope(actor, nodeScope)) {
+      if (!isReport && !isPing && !actorHasScope(actor, reqScope) && !actorHasScope(actor, nodeScope)) {
         return jsonResp(
           { ok: false, error: `Forbidden: requires '${reqScope}' or '${nodeScope}'` },
           403,
@@ -1163,35 +1638,138 @@ export async function handleVideoControlRoute(opts: {
     }
 
     const loadManagedAgents = async (): Promise<Record<string, ManagedAgentProcess>> => {
-      const map: Record<string, ManagedAgentProcess> = {};
-      if (channel === "metal") {
-        for (const d of DEFAULT_METAL_AGENTS) {
-          map[d.agent_id] = {
-            agent_id: d.agent_id,
-            name: d.agent_id,
-            node: d.node,
-            kind: d.kind,
-            source: "plugin",
-            status: "running",
-            desired_state: "running",
-            updated_at: nowIso,
-            updated_by: "system",
-          };
-        }
-      }
-      if (kv) {
-        const raw = await kv.get(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`);
-        if (raw) {
-          try {
-            const stored = JSON.parse(raw) as Record<string, ManagedAgentProcess>;
-            Object.assign(map, stored);
-          } catch {
-            // ignore malformed
-          }
-        }
-      }
-      return map;
+      return loadStoredManagedAgents(kv, channel);
     };
+
+    // POST /api/channels/<ch>/agents/ping — heartbeat from prompt LLM, dialtone-agent, or plugin; brings stale/offline agents back online immediately.
+    if (isPing && request.method === "POST") {
+      if (!kv) {
+        return jsonResp({ ok: false, error: "KV storage required" }, 503, securityHeaders);
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        run_id?: string;
+        agent_id?: string;
+        name?: string;
+        node?: string;
+        cli?: string;
+        model?: string;
+        role?: string;
+        repos?: string[];
+        status?: string;
+        prompt?: string;
+        pid?: number;
+        ping_url?: string;
+        rtt_ms?: number;
+      };
+      const explicitId = String(body.run_id || body.agent_id || "").trim().slice(0, 64);
+
+      if (isAgentActor && !explicitId && actor.session_id) {
+        const touched = await touchAgentSessionActivity(kv, actor.session_id, nowSec, {
+          force: true,
+          ping: true,
+        });
+        return jsonResp(
+          {
+            ok: true,
+            channel,
+            agent_id: actor.session_id,
+            name: actor.agent_name,
+            source: "prompt",
+            status: "running",
+            ping_ok: true,
+            last_seen_at: touched?.last_seen_at || nowIso,
+            last_ping_at: touched?.last_ping_at || nowIso,
+            stale_after_sec: AGENT_LLM_STALE_SEC,
+          },
+          200,
+          securityHeaders,
+        );
+      }
+
+      const chRole = chRec?.members[email]?.role;
+      const canPing = isSuper || isAgentActor || chRole === "editor" || chRole === "admin";
+      if (!canPing) {
+        return jsonResp(
+          { ok: false, error: `Forbidden: channel editor or agent access required to ping on '${channel}'` },
+          403,
+          securityHeaders,
+        );
+      }
+      if (!explicitId) {
+        return jsonResp({ ok: false, error: "run_id or agent_id is required for non-agent ping" }, 400, securityHeaders);
+      }
+      const managed = await loadManagedAgents();
+      const prev = managed[explicitId];
+      const cliName = String(body.cli || prev?.cli || "dialtone-agent").trim().toLowerCase().slice(0, 32) || "dialtone-agent";
+      const nodeName = String(body.node || prev?.node || hostNode).trim().slice(0, 48) || hostNode;
+      const next: ManagedAgentProcess = {
+        ...(prev || {
+          agent_id: explicitId,
+          run_id: explicitId,
+          name: String(body.name || `${cliName}@${nodeName}`).trim().slice(0, 64),
+          node: nodeName,
+          kind: "dialtone-agent" as const,
+          source: "dialtone-agent" as const,
+          role: String(body.role || "plan").trim().toLowerCase().slice(0, 16) || "plan",
+          repos: Array.isArray(body.repos) ? body.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean).slice(0, 20) : [],
+          cli: cliName,
+          model: String(body.model || "").trim().slice(0, 64),
+          prompt: String(body.prompt || "").trim().slice(0, 240),
+          started_at: nowIso,
+          status: "running" as const,
+          desired_state: "running" as const,
+          updated_at: nowIso,
+          updated_by: email,
+        }),
+        name: body.name ? String(body.name).trim().slice(0, 64) : prev?.name || `${cliName}@${nodeName}`,
+        node: nodeName,
+        pid: typeof body.pid === "number" && Number.isFinite(body.pid) ? Math.trunc(body.pid) : prev?.pid,
+        ping_url: body.ping_url ? String(body.ping_url).trim().slice(0, 240) : prev?.ping_url,
+        ping_rtt_ms: typeof body.rtt_ms === "number" && Number.isFinite(body.rtt_ms) ? Math.max(0, Math.round(body.rtt_ms)) : prev?.ping_rtt_ms,
+        status: "running",
+        desired_state: "running",
+        updated_at: nowIso,
+        last_seen_at: nowIso,
+        last_ping_at: nowIso,
+        ping_ok: true,
+        missed_pings: 0,
+        stale: false,
+        updated_by: email,
+      };
+      managed[explicitId] = next;
+      await kv.put(`${CHANNEL_AGENT_OPS_PREFIX}${channel}`, JSON.stringify(managed));
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          agent: next,
+          stale_after_sec: AGENT_PROCESS_STALE_SEC,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    // POST /api/channels/<ch>/agents/sweep — actively ping tracked agents and drop unreachable/stale ones.
+    if (isSweep && request.method === "POST") {
+      const chRole = chRec?.members[email]?.role;
+      const canSweep = isSuper || chRole === "editor" || chRole === "admin";
+      if (!canSweep) {
+        return jsonResp(
+          { ok: false, error: `Forbidden: channel editor or admin required to run agent sweep on '${channel}'` },
+          403,
+          securityHeaders,
+        );
+      }
+      const swept = await runChannelAgentsSweep({
+        env,
+        channel,
+        actorEmail: email,
+        nowMs,
+        fetchImpl: opts.pingFetch ?? opts.originFetch,
+      });
+      return jsonResp(swept, 200, securityHeaders);
+    }
 
     if (isReport && request.method === "POST") {
       const chRole = chRec?.members[email]?.role;
@@ -1219,6 +1797,7 @@ export async function handleVideoControlRoute(opts: {
         prompt?: string;
         pid?: number;
         started_at?: string;
+        ping_url?: string;
       };
       const runId = String(body.run_id || body.agent_id || "").trim().slice(0, 64);
       if (!runId) {
@@ -1246,13 +1825,19 @@ export async function handleVideoControlRoute(opts: {
         prompt: String(body.prompt || "").trim().slice(0, 240),
         pid: typeof body.pid === "number" && Number.isFinite(body.pid) ? Math.trunc(body.pid) : undefined,
         started_at: String(body.started_at || nowIso).trim().slice(0, 40),
+        ping_url: body.ping_url ? String(body.ping_url).trim().slice(0, 240) : undefined,
         status,
         desired_state: status === "running" ? "running" : "stopped",
         updated_at: nowIso,
+        last_seen_at: nowIso,
+        last_ping_at: nowIso,
+        ping_ok: status !== "stopped",
+        missed_pings: 0,
+        stale: false,
         updated_by: email,
       };
       managed[runId] = next;
-      // Keep at most 80 stored entries (drop oldest completed/failed dialtone-agent runs first)
+      // Keep at most 80 stored entries (drop oldest non-running dialtone-agent runs first)
       const keys = Object.keys(managed);
       if (keys.length > 80) {
         const removable = keys
@@ -1266,59 +1851,53 @@ export async function handleVideoControlRoute(opts: {
       return jsonResp({ ok: true, channel, agent: next }, 200, securityHeaders);
     }
 
-    if (!targetAgentId && !isReport && (request.method === "GET" || request.method === "HEAD")) {
-      const managed = await loadManagedAgents();
+    if (!targetAgentId && !specialOp && (request.method === "GET" || request.method === "HEAD")) {
+      const includeStale = url.searchParams.get("include_stale") === "1";
       const includeInactive = url.searchParams.get("include_inactive") === "1";
-      const sessions = (await listAgentSessions(kv, nowSec)).filter(
-        (s) => s.channel === channel && (includeInactive || s.status === "active" || s.status === "pending"),
-      );
-      const extractRepos = (scopes: string[]): string[] => {
-        const out = new Set<string>();
-        for (const sc of scopes) {
-          const m = /^code:(?:read|write|write-tests|write-work)@([^*\s]+)$/.exec(sc.trim().toLowerCase());
-          if (m && m[1]) out.add(m[1]);
-        }
-        if (out.size === 0 && scopes.includes("code:read@*")) out.add("*");
-        return Array.from(out).sort();
-      };
-      const agents = [
-        ...Object.values(managed).map((m) => ({
-          ...m,
-          name: m.name || m.agent_id,
-          source: m.source || (m.kind === "plugin" ? "plugin" : "dialtone-agent"),
-        })),
-        ...sessions.map((s) => {
-          const role = roleFromTags(s.tags) || "exec";
-          const repos = extractRepos(s.effective_scopes);
-          return {
-            agent_id: s.session_id,
-            name: s.agent_name,
-            principal: s.principal,
-            node: s.node_id,
-            kind: "llm" as const,
-            source: "prompt" as const,
-            role,
-            tags: s.tags || [],
-            repos,
-            verify_code: s.verify_code || "",
-            reason: s.reason || "",
-            status: s.status === "active" ? "running" : s.status,
-            desired_state: s.status === "active" ? "running" : "stopped",
-            effective_scopes: s.effective_scopes,
-            expires_at: s.expires_at,
-            started_at: s.created_at,
-            updated_at: s.rotated_at || s.approved_at || s.created_at,
-            updated_by: s.approved_by || s.sponsor,
-          };
-        }),
-      ];
+      const runSweepNow = url.searchParams.get("sweep") === "1";
+
+      if (runSweepNow) {
+        const swept = await runChannelAgentsSweep({
+          env,
+          channel,
+          actorEmail: email,
+          nowMs,
+          fetchImpl: opts.pingFetch ?? opts.originFetch,
+        });
+        return jsonResp(
+          {
+            ok: true,
+            channel,
+            principal: email,
+            count: swept.agents.length,
+            live_count: swept.live_count,
+            stale_count: swept.stale_count,
+            last_sweep_at: swept.swept_at,
+            agents: swept.agents,
+            dropped: swept.dropped,
+          },
+          200,
+          securityHeaders,
+        );
+      }
+
+      const view = await listChannelAgentsWithLiveness({
+        kv,
+        channel,
+        nowSec,
+        includeStale,
+        includeInactive,
+      });
       return jsonResp(
         {
           ok: true,
           channel,
           principal: email,
-          count: agents.length,
-          agents,
+          count: view.agents.length,
+          live_count: view.live_count,
+          stale_count: view.stale_count,
+          last_sweep_at: view.last_sweep_at || null,
+          agents: view.agents,
         },
         200,
         securityHeaders,

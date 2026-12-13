@@ -10,6 +10,7 @@ import {
   listRevocations,
   resolveAgentLoopRole,
   resolveUnifiedActor,
+  touchAgentSessionActivity,
   type AgentLoopRole,
   type UnifiedActor,
 } from "./agent-auth.ts";
@@ -87,6 +88,7 @@ export const MCP_TOOL_CLI_PARITY_MAP: Record<
   { cli: string; http: string; tier: "base" | "admin" | "superuser" }
 > = {
   whoami: { cli: "dialtone-earth agent whoami", http: "GET /api/agent/whoami", tier: "base" },
+  agent_ping: { cli: "dialtone-earth agent ping", http: "POST /api/channels/<ch>/agents/ping", tier: "base" },
   get_readme: { cli: "dialtone-earth help", http: "GET /readme.md", tier: "base" },
   loop_prompt: { cli: "dialtone loop prompt", http: "GET /readme?topic=loop", tier: "base" },
   list_channels: { cli: "dialtone channel list", http: "GET /api/agent/whoami", tier: "base" },
@@ -122,6 +124,17 @@ const BASE_TOOLS: McpToolDef[] = [
     description:
       "Inspect your verified dialtone.earth identity, principal kind (human or agent), access level (superuser, execute, or plan), tags, visible channels, administered channels, and effective RBAC scopes.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "agent_ping",
+    description:
+      "Send a liveness heartbeat ping so this agent stays visible in the Dialtone live Agents table (and immediately reappears if previously dropped as stale/idle).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (default: metal)" },
+      },
+    },
   },
   {
     name: "get_readme",
@@ -1161,6 +1174,35 @@ async function executeMcpTool(
         ...(ctx.actor.agent_name ? { agent_name: ctx.actor.agent_name } : {}),
         ...(ctx.actor.session_id ? { session_id: ctx.actor.session_id } : {}),
         ...(ctx.actor.expires_at_unix ? { expires_at_unix: ctx.actor.expires_at_unix } : {}),
+      });
+    }
+
+    case "agent_ping": {
+      const ch = typeof args.channel === "string" && args.channel.trim() ? args.channel.trim().toLowerCase() : ctx.actor.channel || "metal";
+      const nowIso = new Date(nowSec * 1000).toISOString();
+      if (ctx.actor.kind === "agent" && ctx.actor.session_id) {
+        const touched = await touchAgentSessionActivity(env.DIALTONE_AUTH_TOKENS, ctx.actor.session_id, nowSec, {
+          force: true,
+          ping: true,
+        });
+        return toolOk({
+          ok: true,
+          channel: ch,
+          agent_id: ctx.actor.session_id,
+          agent_name: ctx.actor.agent_name || ctx.actor.principal,
+          status: "running",
+          ping_ok: true,
+          last_seen_at: touched?.last_seen_at || nowIso,
+          last_ping_at: touched?.last_ping_at || nowIso,
+          stale_after_sec: 900,
+        });
+      }
+      return toolOk({
+        ok: true,
+        channel: ch,
+        principal: ctx.actor.principal,
+        ping_ok: true,
+        last_ping_at: nowIso,
       });
     }
 

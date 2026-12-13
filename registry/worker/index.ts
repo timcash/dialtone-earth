@@ -1,5 +1,6 @@
 import { handleGatewayRequest, type GatewayEnv } from "./gateway";
 import { runScheduledHttpDiagnostics } from "./diagnostics";
+import { runChannelAgentsSweep } from "./video-control";
 
 // Durable Object classes must be exported from the main module.
 export { MeshChannelDO } from "./mesh-snapshots";
@@ -13,6 +14,11 @@ export default {
     env: GatewayEnv,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<void> {
-    ctx.waitUntil(runScheduledHttpDiagnostics(env));
+    ctx.waitUntil(
+      Promise.allSettled([
+        runScheduledHttpDiagnostics(env),
+        runChannelAgentsSweep({ env, channel: "metal", actorEmail: "cron@dialtone.earth" }),
+      ]),
+    );
   },
 };
