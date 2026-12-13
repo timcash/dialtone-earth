@@ -452,6 +452,7 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
             channel: "metal",
             repos: ["dialtone-demo"],
             repo_role: "write",
+            planning_only: false,
             goal: "fps>=30 && leaks==0",
             send_email: true,
           },
@@ -470,6 +471,7 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   assert.equal(sentEmails[0].to, "partner@example.com");
   assert.match(inviteData.llm_prompt, /https:\/\/dialtone\.earth\/mcp/);
   assert.match(inviteData.llm_prompt, /6-STAGE DIALTONE LOOP/);
+  assert.match(inviteData.llm_prompt, /RECURRING COORDINATION CHECK-IN/);
   assert.match(inviteData.llm_prompt, /fps>=30 && leaks==0/);
 
   // 2. Remote LLM exchanges single-use dtinv_... for scoped dtagent_... Bearer token
@@ -659,6 +661,81 @@ test("end-to-end superuser LLM email invite -> exchange -> MCP code editing -> 6
   assert.equal(httpLoops.status, 200);
   const httpLoopsJson = await httpLoops.json();
   assert.equal(httpLoopsJson.goals[0].pareto[0].fps, 58);
+
+  // 5b. Superuser tags live session as planning-only -> execution tools hidden & blocked immediately without breaking token!
+  const tagRes = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 91,
+      method: "tools/call",
+      params: {
+        name: "tag_session",
+        arguments: { session_id: sessionId, tags: ["planning"], reason: "planning only" },
+      },
+    },
+    env.LIVE_CONTROL_TOKEN,
+  );
+  const tagData = (await tagRes.json()).result.structuredContent;
+  assert.equal(tagData.ok, true);
+  assert.deepEqual(tagData.session.tags, ["planning"]);
+  assert.equal(tagData.session.effective_scopes.some((s) => s.startsWith("code:write@")), false);
+
+  const plannerTools = (
+    await (await mcpPost(env, { jsonrpc: "2.0", id: 92, method: "tools/list" }, agentToken)).json()
+  ).result.tools.map((t) => t.name);
+  assert.equal(plannerTools.includes("code_commit"), false);
+  assert.equal(plannerTools.includes("control_agent"), false);
+  assert.equal(plannerTools.includes("robot_chat_send"), false);
+  assert.equal(plannerTools.includes("code_read"), true);
+
+  const blockedCommit = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 93,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: { repo: "dialtone-demo", message: "blocked", files: [{ path: "x.txt", content: "no" }] },
+      },
+    },
+    agentToken,
+  );
+  const blockedCommitJson = await blockedCommit.json();
+  assert.equal(blockedCommitJson.result.isError, true);
+  assert.match(blockedCommitJson.result.content[0].text, /tagged 'planning'/);
+
+  // Read-only code inspection still works on the same active token
+  const stillReads = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 94,
+      method: "tools/call",
+      params: { name: "code_read", arguments: { repo: "dialtone-demo", path: "src/fps.go" } },
+    },
+    agentToken,
+  );
+  assert.match((await stillReads.json()).result.content[0].text, /MinFPS = 30/);
+
+  // 5c. Default create_llm_invite defaults to planning-only with ROLE TAG banner
+  const defaultPlanInvite = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 95,
+      method: "tools/call",
+      params: {
+        name: "create_llm_invite",
+        arguments: { agent_name: "default-planner", channel: "metal", send_email: false },
+      },
+    },
+    env.LIVE_CONTROL_TOKEN,
+  );
+  const planInvData = (await defaultPlanInvite.json()).result.structuredContent;
+  assert.deepEqual(planInvData.session.tags, ["planning"]);
+  assert.match(planInvData.llm_prompt, /ROLE TAG: PLANNING ONLY/);
 
   // 6. Superuser revokes session over MCP -> remote LLM immediately receives 401 on /mcp
   const revokeRes = await mcpPost(

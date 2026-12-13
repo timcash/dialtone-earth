@@ -377,6 +377,7 @@ export interface LlmInvitePromptInput {
   inviteExpiresAt: string;
   sessionExpiresAt: string;
   effectiveScopes: string[];
+  tags?: string[];
   bundles: string[];
   repos: string[];
   goalSummary?: string;
@@ -387,12 +388,26 @@ export function buildSmartLlmInvitePrompt(opts: LlmInvitePromptInput): string {
   const base = opts.origin.replace(/\/+$/, "");
   const scopeList = opts.effectiveScopes.join(", ") || `channel:read@${opts.channel}`;
   const repoLine = opts.repos.length > 0 ? opts.repos.join(", ") : "(see list_repos via MCP)";
+  const tags = opts.tags || [];
+  const isPlanningOnly = tags.includes("planning");
+  const roleBanner = isPlanningOnly
+    ? [
+        ``,
+        `ROLE TAG: PLANNING ONLY (tags=[${tags.join(", ")}] — NO EXECUTION)`,
+        `- You are authorized for read-only inspection, research, architecture plans, test specs, code review, and #${opts.channel} coordination notes.`,
+        `- Execution tools (code_commit, control_agent, robot_chat_send, deploys, promotions) are DISABLED server-side.`,
+        `- Publish plans, audits, and research hypotheses via MCP 'emit_log' and 'loop_record_run' (stage='init'|'research'|'compare').`,
+      ].join("\n")
+    : tags.length > 0
+      ? `\nROLE TAGS: ${tags.join(", ")}\n`
+      : "";
   const goalBlock = opts.goalSummary
     ? `\nASSIGNED GOAL:\n${opts.goalSummary.trim()}\n`
     : "";
 
   return [
     `You have been invited by ${opts.sponsor} to collaborate on dialtone.earth (channel #${opts.channel}, agent identity '${opts.agentName}').`,
+    roleBanner,
     goalBlock,
     `======================================================================`,
     `STEP 1 — EXCHANGE YOUR SINGLE-USE INVITE FOR A SCOPED BEARER TOKEN`,
@@ -414,19 +429,20 @@ export function buildSmartLlmInvitePrompt(opts: LlmInvitePromptInput): string {
     `1. BEST — Direct Dialtone Iroh QUIC Mesh (if you have shell access & outbound relay connectivity):`,
     `   - Install CLI: curl -fsSL ${base}/install.sh | sh`,
     `   - Test relay & daemon: dialtone status && dialtone probe`,
-    `   - Use native Dialtone plugins over #${opts.channel}: dialtone exec, shell, blob, link, loop, browser, assembler, logs, template.`,
+    `   - Use native Dialtone plugins over #${opts.channel}: dialtone status, probe, logs, loop, template.`,
     ``,
     `2. SECOND — Native Dialtone MCP Server (best for Antigravity, Claude, Codex, Cursor, or cloud/scheduled LLMs):`,
     `   - Connect MCP Server URL: ${base}/mcp`,
     `   - Header: Authorization: Bearer <YOUR_DTAGENT_TOKEN>`,
     `   - Verify first with: whoami, list_channels, list_repos, loop_prompt, loop_status, query_logs`,
-    `   - Edit & push code directly over MCP (no Git needed): code_tree, code_read, code_commit`,
+    isPlanningOnly
+      ? `   - Inspect code (read-only): code_tree, code_read`
+      : `   - Edit & push code directly over MCP (no Git needed): code_tree, code_read, code_commit`,
     `   - Coordinate on #${opts.channel}: query_logs, emit_log, loop_record_run`,
-    `   - Control authorized fleet agents/cameras/robots: list_agents, control_agent, list_cameras, robot_chat_send`,
     ``,
     `3. FALLBACK — Pure Symmetrical HTTP REST API (if neither Dialtone CLI nor MCP is available):`,
     `   - Discovery & docs: ${base}/llms.txt and ${base}/readme.md`,
-    `   - Code API: GET ${base}/api/code/<repo>/tree | GET /file/<path> | POST /commit | GET /bundle?branch=main`,
+    `   - Code API: GET ${base}/api/code/<repo>/tree | GET /file/<path> | GET /bundle?branch=main`,
     `   - Logs & Loops API: GET/POST ${base}/api/channels/${opts.channel}/logs and /api/channels/${opts.channel}/loops`,
     ``,
     `======================================================================`,
@@ -434,13 +450,19 @@ export function buildSmartLlmInvitePrompt(opts: LlmInvitePromptInput): string {
     `======================================================================`,
     `Every agent (CLI, MCP, or HTTP) operates inside the same 6-stage Dialtone Loop:`,
     `  1. init     — Define a quantifiable metric and lock verifier_sha256 (NEVER weaken locked tests).`,
-    `  2. adapt    — Iterate code until the locked verifier passes.`,
+    `  2. adapt    — Iterate code until the locked verifier passes (execution agents only).`,
     `  3. simplify — Reduce LOC & abstractions while keeping all locked checks passing.`,
     `  4. speed    — Cut p50/p95 latency and deploy-to-verify loop time.`,
-    `  5. research — When plateauing, search novel approaches not already in the archive.`,
-    `  6. compare  — Benchmark head-to-head on the locked verifier and log the Pareto winner.`,
+    `  5. research — Investigate novel approaches & write concrete plans/hypotheses not yet in the archive.`,
+    `  6. compare  — Compare proposals/candidates against the locked verifier and surface the Pareto winner.`,
     ``,
-    `Always call MCP 'loop_prompt' (or 'dialtone loop prompt') and record progress via MCP 'loop_record_run' + 'emit_log' (or 'dialtone loop ...') so every peer on #${opts.channel} sees the live Pareto frontier.`,
+    `======================================================================`,
+    `STEP 4 — RECURRING COORDINATION CHECK-IN`,
+    `======================================================================`,
+    `If your platform supports recurring tasks (e.g. every 15m scheduler or native 'dialtone loop'):`,
+    `  1. Call query_logs(channel="${opts.channel}", limit=15) and loop_status(channel="${opts.channel}").`,
+    `  2. Read peer updates, avoid duplicating claimed tasks, and post concise structured updates via emit_log.`,
+    `  3. Record verified baselines, research hypotheses, or reviews via loop_record_run.`,
   ].join("\n");
 }
 
@@ -530,6 +552,8 @@ export async function createLlmInviteFlow(opts: {
     scopes?: string[];
     repos?: string[];
     repo_role?: "read" | "write";
+    tags?: string[];
+    planning_only?: boolean;
     ttl_sec?: number;
     invite_ttl_sec?: number;
     goal?: string;
@@ -558,24 +582,39 @@ export async function createLlmInviteFlow(opts: {
     return { ok: false, status: 400, error: "agent_name or email is required" };
   }
 
+  const explicitTags = Array.isArray(params.tags)
+    ? params.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
+    : [];
+  // Default new LLM invites to planning-only unless explicitly opted into execution (planning_only === false).
+  const isPlanningDefault =
+    params.planning_only !== undefined
+      ? params.planning_only
+      : explicitTags.length > 0
+        ? explicitTags.includes("planning")
+        : true;
+  const finalTags = isPlanningDefault
+    ? Array.from(new Set([...explicitTags, "planning"])).sort()
+    : explicitTags.filter((t) => t !== "planning");
+
   const repos = Array.isArray(params.repos)
     ? params.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean)
     : [];
-  const repoRole = params.repo_role === "read" ? "read" : "write";
+  const repoRole = isPlanningDefault ? "read" : params.repo_role === "read" ? "read" : "write";
   const scopes = new Set<string>(
     Array.isArray(params.scopes) ? params.scopes.map((s) => String(s).trim()).filter(Boolean) : [],
   );
-  // Always ensure the invited LLM can access the target channel for logs, loops, and collaboration.
   scopes.add(`channel:read@${channel}`);
+  if (repos.length === 0 && isPlanningDefault) {
+    scopes.add("code:read@*");
+  }
   for (const r of repos) {
     scopes.add(`code:read@${r}`);
-    if (repoRole === "write") scopes.add(`code:write@${r}`);
+    if (repoRole === "write" && !isPlanningDefault) scopes.add(`code:write@${r}`);
   }
   const bundles = Array.isArray(params.bundles)
     ? params.bundles.map((b) => String(b).trim()).filter(Boolean)
     : [];
 
-  // Delegate minting directly to handleAgentAuthRoute so RBAC & attenuated delegation remain single-source-of-truth.
   const fwdHeaders = new Headers({ "Content-Type": "application/json" });
   const authHdr = request.headers.get("Authorization");
   const cookieHdr = request.headers.get("Cookie");
@@ -590,12 +629,13 @@ export async function createLlmInviteFlow(opts: {
       channel,
       bundles,
       scopes: Array.from(scopes),
-      ttl_sec: params.ttl_sec ?? 86400, // default 24h session
-      invite_ttl_sec: params.invite_ttl_sec ?? 172800, // default 48h invite window
+      tags: finalTags,
+      ttl_sec: params.ttl_sec ?? 86400,
+      invite_ttl_sec: params.invite_ttl_sec ?? 172800,
       mode: "invite",
       reason:
         params.reason ||
-        (recipientEmail ? `LLM collaboration invite for ${recipientEmail}` : `LLM collaboration invite (${rawAgent})`),
+        (recipientEmail ? `LLM invite for ${recipientEmail}` : `LLM invite (${rawAgent})`),
     }),
   });
 
@@ -634,6 +674,7 @@ export async function createLlmInviteFlow(opts: {
     inviteExpiresAt: String(mintData.invite_expires_at || ""),
     sessionExpiresAt: String(sess.expires_at || ""),
     effectiveScopes: Array.isArray(sess.effective_scopes) ? (sess.effective_scopes as string[]) : Array.from(scopes),
+    tags: Array.isArray(sess.tags) ? (sess.tags as string[]) : finalTags,
     bundles,
     repos,
     goalSummary: params.goal,
@@ -750,6 +791,8 @@ export async function handleLoopsAndInviteRoute(opts: {
       scopes?: string[];
       repos?: string[];
       repo_role?: "read" | "write";
+      tags?: string[];
+      planning_only?: boolean;
       ttl_sec?: number;
       invite_ttl_sec?: number;
       goal?: string;

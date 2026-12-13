@@ -64,6 +64,8 @@ export interface AgentSessionRecord {
   invite_hash?: string;
   /** One-time pickup token for PKCE /poll flow; cleared immediately on first pickup. */
   pickup_token?: string;
+  /** Role/policy tags such as ["planning"] (planning-only; execution disabled). */
+  tags?: string[];
   lease?: SignedGrantLease;
 }
 
@@ -78,6 +80,7 @@ export interface AgentTokenIdentity {
   sponsor: string;
   bundles: string[];
   effective_scopes: string[];
+  tags?: string[];
   expires_at: string;
   expires_at_unix: number;
   ttl_remaining_sec: number;
@@ -95,6 +98,7 @@ export interface UnifiedActor {
   channel?: string;
   isSuperuser: boolean;
   effective_scopes: string[];
+  tags?: string[];
   expires_at_unix?: number;
   via: "cookie" | "cli-token" | "agent-token" | "live-control-token" | "none";
   status: number;
@@ -217,7 +221,60 @@ export const BUILTIN_BUNDLES: BundleDefinition[] = [
       "channel:read@test & test:run@test",
     ],
   },
+  {
+    id: "planner",
+    label: "Planning & Research Only (No Execution)",
+    description: "Read-only code, logs, mesh, loops, cameras, and planning notes — strictly zero code writes, deploys, or agent/robot execution.",
+    example: "bundle:planner@metal",
+    default_target: "metal",
+    implies_description: [
+      "channel:read@<ch>",
+      "code:read@* (read-only code inspection)",
+      "agent:read@<ch> & camera:read@<ch>",
+      "tag: planning (blocks code_commit, control_agent, robot_chat_send, vault)",
+    ],
+  },
 ];
+
+export function normalizeAgentTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set<string>();
+  for (const item of raw) {
+    const clean = String(item || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32);
+    if (clean) out.add(clean);
+  }
+  return Array.from(out).sort();
+}
+
+const EXECUTION_SCOPE_PREFIXES = [
+  "code:write@",
+  "agent:control@",
+  "robot-chat:use@",
+  "video:control@",
+  "channel:admin@",
+  "user:admin@",
+  "plugin:authorize@",
+  "token:manage@",
+  "vault:",
+];
+
+export function stripExecutionScopes(scopes: string[]): string[] {
+  return scopes.filter((s) => {
+    const clean = s.trim().toLowerCase();
+    if (!clean || clean === "*") return false;
+    return !EXECUTION_SCOPE_PREFIXES.some((prefix) => clean.startsWith(prefix));
+  });
+}
+
+export function isPlanningOnlyActor(actor: UnifiedActor): boolean {
+  if (actor.isSuperuser) return false;
+  return Boolean(actor.tags?.includes("planning"));
+}
 
 function jsonResp(
   body: unknown,
@@ -352,6 +409,16 @@ export function expandCapabilities(opts: {
       add("code:write@dialtone-earth");
       add(`channel:read@${TEST_CHANNEL}`);
       add(`test:run@${TEST_CHANNEL}`);
+      return;
+    }
+
+    if (name === "planner") {
+      const ch = target && isValidChannelSlug(target) ? target : channel;
+      add(`channel:read@${ch}`);
+      add("code:read@*");
+      add(`agent:read@${ch}`);
+      add(`camera:read@${ch}`);
+      add(`video:watch@${ch}`);
       return;
     }
   };
@@ -519,6 +586,11 @@ export async function verifyAgentBearerToken(
     return { ...empty, reason: "token_rotated" };
   }
 
+  const tags = normalizeAgentTags(rec.tags);
+  const scopes = tags.includes("planning")
+    ? stripExecutionScopes(rec.effective_scopes)
+    : rec.effective_scopes;
+
   return {
     valid: true,
     session_id: rec.session_id,
@@ -528,7 +600,8 @@ export async function verifyAgentBearerToken(
     channel: rec.channel,
     sponsor: rec.sponsor,
     bundles: rec.requested_bundles,
-    effective_scopes: rec.effective_scopes,
+    effective_scopes: scopes,
+    tags,
     expires_at: rec.expires_at,
     expires_at_unix: rec.expires_at_unix,
     ttl_remaining_sec: Math.max(0, rec.expires_at_unix - nowSec),
@@ -624,6 +697,7 @@ export async function resolveUnifiedActor(
       channel: agent.channel,
       isSuperuser: false,
       effective_scopes: agent.effective_scopes,
+      tags: agent.tags || [],
       expires_at_unix: agent.expires_at_unix,
       via: "agent-token",
       status: 200,
@@ -900,6 +974,7 @@ function sanitizeSessionForResponse(rec: AgentSessionRecord, nowSec: number) {
     requested_bundles: rec.requested_bundles,
     requested_scopes: rec.requested_scopes,
     effective_scopes: rec.effective_scopes,
+    tags: rec.tags || [],
     vault_services: rec.vault_services,
     reason: rec.reason,
     node_id: rec.node_id,
@@ -1324,6 +1399,7 @@ export async function handleAgentAuthRoute(opts: {
       ttl_sec?: number;
       invite_ttl_sec?: number;
       mode?: "invite" | "direct";
+      tags?: string[];
       reason?: string;
       node_id?: string;
     };
@@ -1343,14 +1419,25 @@ export async function handleAgentAuthRoute(opts: {
     const excludeScopes = Array.isArray(body.exclude_scopes)
       ? body.exclude_scopes.map((s) => String(s).trim())
       : [];
+    const tagSet = new Set<string>(normalizeAgentTags(body.tags));
+    if (bundles.some((b) => b.toLowerCase().startsWith("bundle:planner") || b.toLowerCase() === "planner")) {
+      tagSet.add("planning");
+    }
+    const tags = Array.from(tagSet).sort();
 
-    const effectiveScopes = expandCapabilities({
+    let effectiveScopes = expandCapabilities({
       channel,
       bundles,
       scopes: reqScopes,
-      vaultServices,
+      vaultServices: tags.includes("planning") ? [] : vaultServices,
       excludeScopes,
     });
+    if (tags.includes("planning")) {
+      effectiveScopes = stripExecutionScopes(effectiveScopes);
+      if (!effectiveScopes.includes(`channel:read@${channel}`)) {
+        effectiveScopes = [...effectiveScopes, `channel:read@${channel}`].sort();
+      }
+    }
     if (effectiveScopes.length === 0) {
       return jsonResp({ error: "Specify at least one bundle, scope, or vault_service" }, 400, securityHeaders);
     }
@@ -1389,7 +1476,8 @@ export async function handleAgentAuthRoute(opts: {
       requested_bundles: bundles,
       requested_scopes: reqScopes,
       effective_scopes: effectiveScopes,
-      vault_services: vaultServices,
+      tags,
+      vault_services: tags.includes("planning") ? [] : vaultServices,
       reason: String(body.reason || `Minted by ${actor.principal}`).trim().slice(0, 240),
       node_id: nodeId,
       status: mode === "direct" ? "active" : "pending",
@@ -1547,8 +1635,8 @@ export async function handleAgentAuthRoute(opts: {
     );
   }
 
-  // 10. Session Lifecycle Mutations: /api/agent/tokens/<id>/{approve,deny,extend,rotate,revoke}
-  const actionMatch = /^\/api\/agent\/tokens\/(ag_[a-f0-9]+)\/(approve|deny|extend|rotate|revoke)$/.exec(path);
+  // 10. Session Lifecycle Mutations: /api/agent/tokens/<id>/{approve,deny,extend,rotate,revoke,tag}
+  const actionMatch = /^\/api\/agent\/tokens\/(ag_[a-f0-9]+)\/(approve|deny|extend|rotate|revoke|tag)$/.exec(path);
   if (actionMatch && request.method === "POST") {
     const sessionId = actionMatch[1];
     const action = actionMatch[2];
@@ -1567,8 +1655,51 @@ export async function handleAgentAuthRoute(opts: {
       grace_sec?: number;
       scopes?: string[];
       exclude_scopes?: string[];
+      tags?: string[];
       reason?: string;
     };
+
+    if (action === "tag") {
+      const canManage =
+        actor.isSuperuser ||
+        (actor.kind === "human" && canAdminChannel(env, rbac, actor.email, rec.channel)) ||
+        actorHasScope(actor, `token:manage@${rec.channel}`);
+      if (!canManage) {
+        return jsonResp({ error: `Forbidden: requires superuser or channel admin on #${rec.channel}` }, 403, securityHeaders);
+      }
+      const nextTags = normalizeAgentTags(body.tags);
+      rec.tags = nextTags;
+      if (nextTags.includes("planning")) {
+        rec.effective_scopes = stripExecutionScopes(rec.effective_scopes);
+        rec.vault_services = [];
+        if (!rec.effective_scopes.includes(`channel:read@${rec.channel}`)) {
+          rec.effective_scopes = [...rec.effective_scopes, `channel:read@${rec.channel}`].sort();
+        }
+      }
+      if (body.reason && body.reason.trim()) {
+        rec.reason = body.reason.trim().slice(0, 240);
+      }
+      rec.lease = await signScopedGrantLease(env, {
+        grant_id: rec.grant_id,
+        node_id: rec.node_id,
+        node_name: rec.agent_name,
+        channel: rec.channel,
+        scope: rec.effective_scopes.join(","),
+        approver: actor.principal,
+        issued_at_unix: nowSec,
+        expires_at_unix: rec.expires_at_unix,
+      });
+      await saveSession(kv, rec);
+      return jsonResp(
+        {
+          ok: true,
+          action: "tag",
+          session: sanitizeSessionForResponse(rec, nowSec),
+        },
+        200,
+        securityHeaders,
+      );
+    }
 
     if (action === "approve") {
       if (rec.status !== "pending") {

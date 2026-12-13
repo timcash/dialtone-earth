@@ -5,6 +5,7 @@ import {
   actorVisibleChannels,
   deriveHumanScopes,
   handleAgentAuthRoute,
+  isPlanningOnlyActor,
   listAgentSessions,
   listRevocations,
   resolveUnifiedActor,
@@ -86,7 +87,7 @@ export const MCP_TOOL_CLI_PARITY_MAP: Record<
   query_logs: { cli: "dialtone-earth logs", http: "GET /api/channels/<ch>/logs", tier: "base" },
   emit_log: { cli: "dialtone-earth logs (POST)", http: "POST /api/channels/<ch>/logs", tier: "base" },
   loop_status: { cli: "dialtone loop archive --pareto", http: "GET /api/channels/<ch>/loops", tier: "base" },
-  loop_record_run: { cli: "dialtone loop init|adapt|simplify|speed|compare", http: "POST /api/channels/<ch>/loops", tier: "base" },
+  loop_record_run: { cli: "dialtone loop init|adapt|simplify|speed|research|compare", http: "POST /api/channels/<ch>/loops", tier: "base" },
   list_repos: { cli: "dialtone-earth code list", http: "GET /api/code", tier: "base" },
   code_tree: { cli: "dialtone-earth agent code tree <repo>", http: "GET /api/code/<repo>/tree", tier: "base" },
   code_read: { cli: "dialtone-earth agent code read <repo> <path>", http: "GET /api/code/<repo>/file/<path>", tier: "base" },
@@ -101,6 +102,7 @@ export const MCP_TOOL_CLI_PARITY_MAP: Record<
   deny_session: { cli: "dialtone-earth agent deny <id>", http: "POST /api/agent/tokens/<id>/deny", tier: "admin" },
   rotate_session: { cli: "dialtone-earth agent rotate <id>", http: "POST /api/agent/tokens/<id>/rotate", tier: "admin" },
   revoke_session: { cli: "dialtone-earth agent revoke <id>", http: "POST /api/agent/tokens/<id>/revoke", tier: "admin" },
+  tag_session: { cli: "dialtone-earth agent tag <id>", http: "POST /api/agent/tokens/<id>/tag", tier: "admin" },
   list_keys_metadata: { cli: "dialtone-earth auth status", http: "GET /api/vault/services", tier: "superuser" },
 };
 
@@ -410,8 +412,10 @@ const ADMIN_TOOLS: McpToolDef[] = [
           description: "Optional capability bundles (e.g. bundle:plugin-dev@robot-chat, bundle:robot-chat@build-1, bundle:agent-ops@build-1)",
         },
         scopes: { type: "array", items: { type: "string" }, description: "Optional explicit scopes" },
-        repos: { type: "array", items: { type: "string" }, description: "Optional repo slugs to grant read/write access on" },
-        repo_role: { type: "string", enum: ["read", "write"], description: "Permission level for repos[] (default: write)" },
+        repos: { type: "array", items: { type: "string" }, description: "Optional repo slugs to grant access on" },
+        repo_role: { type: "string", enum: ["read", "write"], description: "Permission level for repos[] when planning_only=false (default: read when planning_only=true)" },
+        tags: { type: "array", items: { type: "string" }, description: "Role tags (default: ['planning'] — planning-only, execution disabled)" },
+        planning_only: { type: "boolean", description: "Lock invited LLM to planning/research only with zero execution tools (default: true)" },
         ttl_sec: { type: "integer", description: "Session TTL in seconds after exchange (default: 86400)" },
         invite_ttl_sec: { type: "integer", description: "Invite expiration TTL in seconds (default: 172800 / 48h)" },
         goal: { type: "string", description: "Optional initial task or quantifiable Dialtone Loop goal to include in the prompt" },
@@ -465,6 +469,20 @@ const ADMIN_TOOLS: McpToolDef[] = [
         reason: { type: "string", description: "Optional revocation reason" },
       },
       required: ["session_id"],
+    },
+  },
+  {
+    name: "tag_session",
+    description:
+      "Update role tags on a live or pending agent session (e.g. tags=['planning'] to strip execution scopes and lock the agent to planning-only mode without revoking its token).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID (ag_...)" },
+        tags: { type: "array", items: { type: "string" }, description: "Role tags (e.g. ['planning'])" },
+        reason: { type: "string", description: "Optional audit reason" },
+      },
+      required: ["session_id", "tags"],
     },
   },
 ];
@@ -626,9 +644,14 @@ async function unwrapSubResponse(resp: Response | null, fallbackErr: string) {
   return toolOk(text);
 }
 
+const PLANNING_BLOCKED_TOOLS = new Set(["code_commit", "control_agent", "robot_chat_send"]);
+
 function visibleToolsForContext(ctx: AuthorizedMcpContext): McpToolDef[] {
-  const tools = [...BASE_TOOLS];
-  if (ctx.actor.isSuperuser || ctx.adminChannels.length > 0) {
+  const planningOnly = isPlanningOnlyActor(ctx.actor);
+  const tools = planningOnly
+    ? BASE_TOOLS.filter((t) => !PLANNING_BLOCKED_TOOLS.has(t.name))
+    : [...BASE_TOOLS];
+  if (!planningOnly && (ctx.actor.isSuperuser || ctx.adminChannels.length > 0)) {
     tools.push(...ADMIN_TOOLS);
   }
   if (ctx.actor.isSuperuser) {
@@ -1010,6 +1033,12 @@ async function executeMcpTool(
     return unwrapSubResponse(resp, `Channel route failed: ${subPath}`);
   };
 
+  if (isPlanningOnlyActor(ctx.actor) && PLANNING_BLOCKED_TOOLS.has(name)) {
+    return toolErr(
+      `Forbidden: session '${ctx.actor.principal}' is tagged 'planning' (planning-only; execution tool '${name}' is disabled). Publish plans or proposals via emit_log or loop_record_run instead.`,
+    );
+  }
+
   switch (name) {
     case "whoami": {
       return toolOk({
@@ -1018,6 +1047,8 @@ async function executeMcpTool(
         kind: ctx.actor.kind,
         via: ctx.actor.via,
         is_superuser: ctx.actor.isSuperuser,
+        planning_only: isPlanningOnlyActor(ctx.actor),
+        tags: ctx.actor.tags || [],
         visible_channels: ctx.visibleChannels,
         admin_channels: ctx.adminChannels,
         effective_scopes: ctx.actor.effective_scopes,
@@ -1210,6 +1241,9 @@ async function executeMcpTool(
       if (!perm.allowed) {
         return toolErr(perm.reason || `Forbidden on channel '${channel}'.`);
       }
+      if (isPlanningOnlyActor(ctx.actor) && (args.promoted === true || String(args.stage || "").toLowerCase() === "promote")) {
+        return toolErr("Forbidden: planning-only sessions cannot promote loop candidates.");
+      }
       const input: LoopMutationInput = {
         action: args.action === "init" ? "init" : "record",
         goal_id: String(args.goal_id || ""),
@@ -1385,6 +1419,7 @@ async function executeMcpTool(
           channel: s.channel,
           sponsor: s.sponsor,
           status: s.status,
+          tags: s.tags || [],
           effective_scopes: s.effective_scopes,
           created_at: s.created_at,
           expires_at: s.expires_at,
@@ -1419,6 +1454,8 @@ async function executeMcpTool(
           scopes: Array.isArray(args.scopes) ? args.scopes.map(String) : undefined,
           repos: Array.isArray(args.repos) ? args.repos.map(String) : undefined,
           repo_role: args.repo_role === "read" ? "read" : "write",
+          tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+          planning_only: typeof args.planning_only === "boolean" ? args.planning_only : undefined,
           ttl_sec: typeof args.ttl_sec === "number" ? args.ttl_sec : undefined,
           invite_ttl_sec: typeof args.invite_ttl_sec === "number" ? args.invite_ttl_sec : undefined,
           goal: typeof args.goal === "string" ? args.goal : undefined,
@@ -1435,7 +1472,8 @@ async function executeMcpTool(
     case "approve_session":
     case "deny_session":
     case "rotate_session":
-    case "revoke_session": {
+    case "revoke_session":
+    case "tag_session": {
       if (!ctx.actor.isSuperuser && ctx.adminChannels.length === 0) {
         return toolErr(`Forbidden: channel admin or superuser access required for ${name}.`);
       }
@@ -1447,6 +1485,9 @@ async function executeMcpTool(
       const bodyPayload: Record<string, unknown> = {};
       if (typeof args.ttl_sec === "number") bodyPayload.ttl_sec = args.ttl_sec;
       if (typeof args.reason === "string" && args.reason.trim()) bodyPayload.reason = args.reason.trim();
+      if (action === "tag") {
+        bodyPayload.tags = Array.isArray(args.tags) ? args.tags.map(String) : [];
+      }
       const req = new Request(`${ctx.origin}/api/agent/tokens/${sessionId}/${action}`, {
         method: "POST",
         headers: forwardedAuthHeaders(ctx.request, "application/json"),
@@ -1635,6 +1676,9 @@ export async function handleMcpRoute(opts: {
   }
 
   if (method === "initialize") {
+    const planningNotice = isPlanningOnlyActor(ctx.actor)
+      ? "ROLE TAG: PLANNING-ONLY (NO EXECUTION). Execution tools (code_commit, control_agent, robot_chat_send, loop promote) are disabled. Focus strictly on read-only audits, research, architecture plans, test specs, and coordination notes via query_logs, emit_log, code_tree, code_read, and loop_status."
+      : "Edit code with 'code_tree'/'code_read'/'code_commit' (or direct Dialtone CLI over Iroh if available) and record verified runs with 'loop_record_run' + 'emit_log'.";
     return rpcResult(
       rpcId,
       {
@@ -1645,10 +1689,11 @@ export async function handleMcpRoute(opts: {
         },
         serverInfo: MCP_SERVER_INFO,
         instructions: [
-          `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : ctx.actor.kind}).`,
+          `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : ctx.actor.kind}${ctx.actor.tags?.length ? `, tags=${ctx.actor.tags.join(",")}` : ""}).`,
           `Visible channels: ${ctx.visibleChannels.join(", ") || "none"}.`,
           `MANDATORY WORKFLOW: Operate inside the 6-stage Dialtone Loop (init -> adapt -> simplify -> speed -> research -> compare/promote).`,
-          `Call 'loop_prompt' or read 'dialtone://loop-prompt' first, inspect existing Pareto frontiers with 'loop_status', edit code with 'code_tree'/'code_read'/'code_commit' (or direct Dialtone CLI over Iroh if available), and record every verified iteration with 'loop_record_run' + 'emit_log'.`,
+          planningNotice,
+          `RECURRING CHECK-IN: On recurring ticks, call query_logs + loop_status first, claim unclaimed work via emit_log without colliding, and report concise empirical findings.`,
         ].join(" "),
       },
       securityHeaders,
