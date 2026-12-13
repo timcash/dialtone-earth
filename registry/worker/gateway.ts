@@ -12,11 +12,13 @@ import {
   type MagicLinkEnv,
 } from "./auth.ts";
 import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
+import { handleDocsRoute } from "./docs.ts";
 import { handleEnrollRoute } from "./enroll.ts";
 import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
 import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
+import { handleMcpRoute } from "./mcp.ts";
 import { handlePlatformRoute } from "./platform.ts";
 import { handlePushRoute } from "./push.ts";
 import {
@@ -135,6 +137,26 @@ export async function handleGatewayRequest(
   const verifyJwt = deps.verifyJwt ?? verifyCloudflareAccessJwt;
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
+
+  const docsResp = handleDocsRoute({
+    request,
+    securityHeaders: SECURITY_HEADERS,
+  });
+  if (docsResp) {
+    return docsResp;
+  }
+
+  if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
+    const mcpResp = await handleMcpRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (mcpResp) {
+      return mcpResp;
+    }
+  }
 
   if (url.pathname.startsWith("/api/push/")) {
     const pushResp = await handlePushRoute({
