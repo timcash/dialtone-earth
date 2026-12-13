@@ -3,11 +3,13 @@ import {
   actorCanWriteRepo,
   actorHasScope,
   actorVisibleChannels,
+  handleAgentAuthRoute,
   listAgentSessions,
   listRevocations,
   resolveUnifiedActor,
   type UnifiedActor,
 } from "./agent-auth.ts";
+import type { MagicLinkDeps } from "./auth.ts";
 import {
   appendChannelLogEntries,
   filterSortPaginateLogs,
@@ -22,6 +24,14 @@ import {
   listVaultKeyServices,
 } from "./grants.ts";
 import {
+  computeParetoFrontier,
+  createLlmInviteFlow,
+  getDialtoneLoopPrompt,
+  loadChannelLoops,
+  recordChannelLoopUpdate,
+  type LoopMutationInput,
+} from "./loops.ts";
+import {
   deepRedact,
   readMeshJson,
   readMeshSnapshotStatus,
@@ -34,16 +44,21 @@ import {
   type RbacState,
 } from "./rbac.ts";
 import {
+  handleRegistryRoute,
   listHostedCodeRepos,
   listHostedPluginNames,
   readHostedPluginRecord,
   readLatestReleaseForRepo,
 } from "./registry.ts";
+import {
+  handleVideoControlRoute,
+  type VideoControlEnv,
+} from "./video-control.ts";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MCP_SERVER_INFO = {
   name: "dialtone-earth-mcp",
-  version: "1.0.0",
+  version: "1.1.0",
 };
 
 interface McpToolDef {
@@ -51,6 +66,41 @@ interface McpToolDef {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+
+/**
+ * Symmetrical parity registry mapping every MCP tool to its exact CLI & HTTP REST counterpart.
+ * Tested in tests/mcp-docs.test.mjs so MCP and dialtone-earth CLI never drift.
+ */
+export const MCP_TOOL_CLI_PARITY_MAP: Record<
+  string,
+  { cli: string; http: string; tier: "base" | "admin" | "superuser" }
+> = {
+  whoami: { cli: "dialtone-earth agent whoami", http: "GET /api/agent/whoami", tier: "base" },
+  get_readme: { cli: "dialtone-earth help", http: "GET /readme.md", tier: "base" },
+  loop_prompt: { cli: "dialtone loop prompt", http: "GET /readme?topic=loop", tier: "base" },
+  list_channels: { cli: "dialtone channel list", http: "GET /api/agent/whoami", tier: "base" },
+  get_channel_mesh: { cli: "dialtone-earth mesh preview", http: "GET /api/channels/<ch>/mesh/state", tier: "base" },
+  list_plugins: { cli: "dialtone-earth plugins list", http: "GET /api/plugins", tier: "base" },
+  query_logs: { cli: "dialtone-earth logs", http: "GET /api/channels/<ch>/logs", tier: "base" },
+  emit_log: { cli: "dialtone-earth logs (POST)", http: "POST /api/channels/<ch>/logs", tier: "base" },
+  loop_status: { cli: "dialtone loop archive --pareto", http: "GET /api/channels/<ch>/loops", tier: "base" },
+  loop_record_run: { cli: "dialtone loop init|adapt|simplify|speed|compare", http: "POST /api/channels/<ch>/loops", tier: "base" },
+  list_repos: { cli: "dialtone-earth code list", http: "GET /api/code", tier: "base" },
+  code_tree: { cli: "dialtone-earth agent code tree <repo>", http: "GET /api/code/<repo>/tree", tier: "base" },
+  code_read: { cli: "dialtone-earth agent code read <repo> <path>", http: "GET /api/code/<repo>/file/<path>", tier: "base" },
+  code_commit: { cli: "dialtone-earth agent code commit <repo>", http: "POST /api/code/<repo>/commit", tier: "base" },
+  list_agents: { cli: "dialtone-earth agent ls", http: "GET /api/channels/<ch>/agents", tier: "base" },
+  control_agent: { cli: "dialtone-earth agent start|stop|restart <id>", http: "POST /api/channels/<ch>/agents/<id>/<action>", tier: "base" },
+  list_cameras: { cli: "dialtone-earth agent cameras", http: "GET /api/channels/<ch>/cameras", tier: "base" },
+  robot_chat_send: { cli: "dialtone robot-chat", http: "POST /api/channels/<ch>/robot-chat/chat", tier: "base" },
+  list_grants_and_sessions: { cli: "dialtone-earth agent ls", http: "GET /api/agent/tokens", tier: "admin" },
+  create_llm_invite: { cli: "dialtone-earth agent mint --mode invite", http: "POST /api/admin/llm-invite", tier: "admin" },
+  approve_session: { cli: "dialtone-earth agent approve <id>", http: "POST /api/agent/tokens/<id>/approve", tier: "admin" },
+  deny_session: { cli: "dialtone-earth agent deny <id>", http: "POST /api/agent/tokens/<id>/deny", tier: "admin" },
+  rotate_session: { cli: "dialtone-earth agent rotate <id>", http: "POST /api/agent/tokens/<id>/rotate", tier: "admin" },
+  revoke_session: { cli: "dialtone-earth agent revoke <id>", http: "POST /api/agent/tokens/<id>/revoke", tier: "admin" },
+  list_keys_metadata: { cli: "dialtone-earth auth status", http: "GET /api/vault/services", tier: "superuser" },
+};
 
 const BASE_TOOLS: McpToolDef[] = [
   {
@@ -62,14 +112,29 @@ const BASE_TOOLS: McpToolDef[] = [
   {
     name: "get_readme",
     description:
-      "Read canonical dialtone.earth documentation (overview, mcp, cli, logs, plugins, assembler, or auth).",
+      "Read canonical dialtone.earth documentation (overview, mcp, loop, cli, logs, plugins, assembler, or auth).",
     inputSchema: {
       type: "object",
       properties: {
         topic: {
           type: "string",
-          enum: ["overview", "mcp", "cli", "logs", "plugins", "assembler", "auth"],
+          enum: ["overview", "mcp", "loop", "cli", "logs", "plugins", "assembler", "auth"],
           description: "Documentation section to retrieve (default: overview)",
+        },
+      },
+    },
+  },
+  {
+    name: "loop_prompt",
+    description:
+      "Return the mandatory 6-stage Dialtone Loop (init -> adapt -> simplify -> speed -> research -> compare/promote) system prompt and anti-reward-hacking rules shared across CLI and MCP.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stage: {
+          type: "string",
+          enum: ["all", "init", "adapt", "simplify", "speed", "research", "compare", "promote"],
+          description: "Optional specific loop stage (default: all)",
         },
       },
     },
@@ -87,10 +152,7 @@ const BASE_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
-        channel: {
-          type: "string",
-          description: "Channel slug (e.g. metal, test)",
-        },
+        channel: { type: "string", description: "Channel slug (e.g. metal, test)" },
       },
       required: ["channel"],
     },
@@ -102,10 +164,7 @@ const BASE_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
-        channel: {
-          type: "string",
-          description: "Optional channel slug to filter authorized plugins",
-        },
+        channel: { type: "string", description: "Optional channel slug to filter authorized plugins" },
       },
     },
   },
@@ -159,10 +218,165 @@ const BASE_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: "loop_status",
+    description:
+      "Inspect active 6-stage Dialtone Loop goals, locked verifier_sha256, candidate runs, and the computed Pareto frontier on an authorized channel (shared between CLI and MCP).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (default: metal or first visible channel)" },
+        goal_id: { type: "string", description: "Optional specific loop goal ID filter" },
+        pareto_only: { type: "boolean", description: "If true, return only Pareto-optimal candidates per goal" },
+      },
+    },
+  },
+  {
+    name: "loop_record_run",
+    description:
+      "Initialize a locked 6-stage Dialtone Loop goal (action='init') or record a verified candidate run (action='record') to the shared channel loop store & Pareto frontier. Rejects any mismatched verifier_sha256.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (e.g. metal, test)" },
+        action: { type: "string", enum: ["init", "record"], description: "Initialize goal or record candidate run" },
+        goal_id: { type: "string", description: "Lowercase goal slug (e.g. amr-tools-fps)" },
+        plugin: { type: "string", description: "Target plugin or repo name (e.g. browser, assembler)" },
+        repo: { type: "string", description: "Target repository slug" },
+        metric: { type: "string", description: "Quantifiable target expression (e.g. fps>=30 && leaks==0)" },
+        verifier_sha256: { type: "string", description: "Locked SHA-256 of verifier test files" },
+        verifier_files: { type: "array", items: { type: "string" }, description: "Locked verifier file paths" },
+        stage: {
+          type: "string",
+          enum: ["init", "adapt", "simplify", "speed", "research", "compare", "promote"],
+          description: "Current 6-stage loop phase",
+        },
+        candidate_id: { type: "string", description: "Optional candidate identifier" },
+        host: { type: "string", description: "Node/host where verification ran" },
+        ok: { type: "boolean", description: "Whether all locked verifier checks passed" },
+        p50_ms: { type: "number", description: "Median wall-clock duration in ms" },
+        p95_ms: { type: "number", description: "p95 wall-clock duration in ms" },
+        loc: { type: "integer", description: "Lines of code" },
+        abstractions: { type: "integer", description: "Type/interface abstraction count" },
+        fps: { type: "number", description: "Measured render FPS (if applicable)" },
+        leaks: { type: "integer", description: "Measured white-label isolation leaks (if applicable)" },
+        metric_value: { type: "number", description: "Primary numeric metric value" },
+        commit_sha: { type: "string", description: "Git or R2 commit SHA" },
+        summary: { type: "string", description: "Concise empirical summary of what changed and verified" },
+        promoted: { type: "boolean", description: "True when marking a Pareto winner as promoted" },
+      },
+      required: ["channel", "goal_id"],
+    },
+  },
+  {
     name: "list_repos",
     description:
       "List canonical Cloudflare R2 code repositories you have explicit read or write RBAC permission for, including bundle download endpoints and latest release tags.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "code_tree",
+    description:
+      "List files in a canonical dialtone.earth R2 code repository over MCP (mirrors `dialtone-earth agent code tree <repo>`, enforces code:read@<repo>).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository slug (e.g. dialtone-earth, dialtone-robot-chat)" },
+        branch: { type: "string", description: "Branch name (default: main)" },
+      },
+      required: ["repo"],
+    },
+  },
+  {
+    name: "code_read",
+    description:
+      "Read a source file directly from a canonical dialtone.earth R2 code repository over MCP (mirrors `dialtone-earth agent code read`, enforces code:read@<repo>).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository slug" },
+        path: { type: "string", description: "Relative file path within repo (e.g. src/main.go)" },
+        branch: { type: "string", description: "Branch name (default: main)" },
+      },
+      required: ["repo", "path"],
+    },
+  },
+  {
+    name: "code_commit",
+    description:
+      "Commit file edits or deletions directly to a canonical dialtone.earth R2 code repository over MCP without needing local Git (mirrors `dialtone-earth agent code commit`, enforces code:write@<repo>).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository slug" },
+        branch: { type: "string", description: "Branch name (default: main)" },
+        message: { type: "string", description: "Commit message" },
+        files: {
+          type: "array",
+          description: "Array of file updates or deletions",
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              content: { type: "string" },
+              delete: { type: "boolean" },
+            },
+            required: ["path"],
+          },
+        },
+      },
+      required: ["repo", "message", "files"],
+    },
+  },
+  {
+    name: "list_agents",
+    description:
+      "List running agents and active sessions on an authorized channel (mirrors `GET /api/channels/<ch>/agents`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (e.g. metal)" },
+      },
+      required: ["channel"],
+    },
+  },
+  {
+    name: "control_agent",
+    description:
+      "Start, stop, or restart an agent on an authorized channel (mirrors `dialtone-earth agent start|stop|restart`, enforces agent:control@<ch> or channel admin/editor).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (e.g. metal)" },
+        agent_id: { type: "string", description: "Target agent identifier" },
+        action: { type: "string", enum: ["start", "stop", "restart"], description: "Lifecycle action" },
+      },
+      required: ["channel", "agent_id", "action"],
+    },
+  },
+  {
+    name: "list_cameras",
+    description:
+      "List cameras and adaptive video streams available on an authorized channel (mirrors `dialtone-earth agent cameras`, enforces camera:read@<ch>).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (e.g. metal)" },
+      },
+      required: ["channel"],
+    },
+  },
+  {
+    name: "robot_chat_send",
+    description:
+      "Send a prompt/message to robot-chat on an authorized channel (mirrors `POST /api/channels/<ch>/robot-chat/chat`, enforces robot-chat:use@<ch>).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (e.g. metal)" },
+        message: { type: "string", description: "Chat prompt or command for robot-chat" },
+      },
+      required: ["channel", "message"],
+    },
   },
 ];
 
@@ -176,6 +390,79 @@ const ADMIN_TOOLS: McpToolDef[] = [
       properties: {
         channel: { type: "string", description: "Optional channel slug filter" },
       },
+    },
+  },
+  {
+    name: "create_llm_invite",
+    description:
+      "Superuser or channel-admin: mint a single-use scoped dtinv_... invite, email the recipient a ready-to-paste LLM onboarding prompt (pointing to https://dialtone.earth/mcp with auto-transport selection & 6-stage Dialtone Loop instructions), and return the prompt.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        email: { type: "string", description: "Recipient email address (optional; if set and send_email!=false, emails the invite prompt)" },
+        agent_name: { type: "string", description: "Agent identifier (e.g. partner-codex, julian-llm)" },
+        channel: { type: "string", description: "Channel slug to grant (default: metal)" },
+        bundles: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional capability bundles (e.g. bundle:plugin-dev@robot-chat, bundle:robot-chat@build-1, bundle:agent-ops@build-1)",
+        },
+        scopes: { type: "array", items: { type: "string" }, description: "Optional explicit scopes" },
+        repos: { type: "array", items: { type: "string" }, description: "Optional repo slugs to grant read/write access on" },
+        repo_role: { type: "string", enum: ["read", "write"], description: "Permission level for repos[] (default: write)" },
+        ttl_sec: { type: "integer", description: "Session TTL in seconds after exchange (default: 86400)" },
+        invite_ttl_sec: { type: "integer", description: "Invite expiration TTL in seconds (default: 172800 / 48h)" },
+        goal: { type: "string", description: "Optional initial task or quantifiable Dialtone Loop goal to include in the prompt" },
+        reason: { type: "string", description: "Audit reason" },
+        send_email: { type: "boolean", description: "Send onboarding email when email is provided (default: true)" },
+      },
+    },
+  },
+  {
+    name: "approve_session",
+    description: "Approve a pending agent session on a channel you administer (mirrors `dialtone-earth agent approve <id>`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID (ag_...)" },
+        ttl_sec: { type: "integer", description: "Optional override TTL in seconds" },
+      },
+      required: ["session_id"],
+    },
+  },
+  {
+    name: "deny_session",
+    description: "Deny a pending agent session on a channel you administer (mirrors `dialtone-earth agent deny <id>`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID (ag_...)" },
+        reason: { type: "string", description: "Optional denial reason" },
+      },
+      required: ["session_id"],
+    },
+  },
+  {
+    name: "rotate_session",
+    description: "Rotate the bearer token for an active agent session on a channel you administer (mirrors `dialtone-earth agent rotate <id>`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID (ag_...)" },
+      },
+      required: ["session_id"],
+    },
+  },
+  {
+    name: "revoke_session",
+    description: "Immediately revoke an agent session on a channel you administer (mirrors `dialtone-earth agent revoke <id>`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID (ag_...)" },
+        reason: { type: "string", description: "Optional revocation reason" },
+      },
+      required: ["session_id"],
     },
   },
 ];
@@ -195,6 +482,7 @@ interface AuthorizedMcpContext {
   visibleChannels: string[];
   adminChannels: string[];
   origin: string;
+  request: Request;
 }
 
 function mcpCorsHeaders(securityHeaders: Record<string, string>): Record<string, string> {
@@ -292,10 +580,9 @@ function actorCanEmitLog(
     }
     return {
       allowed: false,
-      reason: `Forbidden: channel admin or editor role required to emit logs on #${channel} (your role is '${role || "none"}')`,
+      reason: `Forbidden: channel admin or editor role required on #${channel} (your role is '${role || "none"}')`,
     };
   }
-  // Approved scoped agent token on this channel
   const hasChannelScope =
     actorHasScope(ctx.actor, `channel:read@${channel}`) ||
     actorHasScope(ctx.actor, `agent:control@${channel}`) ||
@@ -305,6 +592,36 @@ function actorCanEmitLog(
     return { allowed: false, reason: `Forbidden: agent lacks scope on channel '${channel}'` };
   }
   return { allowed: true };
+}
+
+function forwardedAuthHeaders(req: Request, contentType?: string): Headers {
+  const h = new Headers({ Accept: "application/json" });
+  if (contentType) h.set("Content-Type", contentType);
+  const auth = req.headers.get("Authorization");
+  const cookie = req.headers.get("Cookie");
+  if (auth) h.set("Authorization", auth);
+  if (cookie) h.set("Cookie", cookie);
+  return h;
+}
+
+async function unwrapSubResponse(resp: Response | null, fallbackErr: string) {
+  if (!resp) return toolErr(fallbackErr);
+  const ct = (resp.headers.get("Content-Type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    const parsed = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!resp.ok) {
+      const msg =
+        (parsed && typeof parsed.error === "string" && parsed.error) ||
+        `${fallbackErr} (HTTP ${resp.status})`;
+      return toolErr(msg);
+    }
+    return toolOk(parsed ?? { ok: true });
+  }
+  const text = await resp.text();
+  if (!resp.ok) {
+    return toolErr(text.trim() || `${fallbackErr} (HTTP ${resp.status})`);
+  }
+  return toolOk(text);
 }
 
 function visibleToolsForContext(ctx: AuthorizedMcpContext): McpToolDef[] {
@@ -328,7 +645,7 @@ function visibleResourcesForContext(ctx: AuthorizedMcpContext) {
     {
       uri: "dialtone://readme",
       name: "dialtone.earth README",
-      description: "Canonical engineering guide for dialtone.earth, Dialtone CLI, plugins, logs, and MCP.",
+      description: "Canonical engineering guide for dialtone.earth, Dialtone CLI, plugins, logs, loop, and MCP.",
       mimeType: "text/markdown",
     },
     {
@@ -337,14 +654,28 @@ function visibleResourcesForContext(ctx: AuthorizedMcpContext) {
       description: "Compact LLM index of dialtone.earth endpoints and capabilities.",
       mimeType: "text/plain",
     },
+    {
+      uri: "dialtone://loop-prompt",
+      name: "Dialtone 6-Stage Loop System Prompt",
+      description: "Canonical 6-stage recursive self-improvement loop rules shared by CLI and MCP agents.",
+      mimeType: "text/markdown",
+    },
   ];
   for (const ch of ctx.visibleChannels) {
-    resources.push({
-      uri: `dialtone://channels/${ch}/logs`,
-      name: `#${ch} recent channel logs`,
-      description: `Latest 25 structured logs for channel #${ch}.`,
-      mimeType: "application/json",
-    });
+    resources.push(
+      {
+        uri: `dialtone://channels/${ch}/logs`,
+        name: `#${ch} recent channel logs`,
+        description: `Latest 25 structured logs for channel #${ch}.`,
+        mimeType: "application/json",
+      },
+      {
+        uri: `dialtone://channels/${ch}/loops`,
+        name: `#${ch} Dialtone Loop goals & Pareto frontier`,
+        description: `Active 6-stage Dialtone Loop goals and Pareto-optimal runs on #${ch}.`,
+        mimeType: "application/json",
+      },
+    );
   }
   return resources;
 }
@@ -384,7 +715,7 @@ async function authorizeMcpCaller(
       : visibleChannels.filter((ch) => actorHasScope(actor, `channel:admin@${ch}`));
 
   // Strictly enforce explicit RBAC access control:
-  // Caller must be superuser, have access to at least one channel, OR hold explicit non-empty RBAC scopes (e.g. repo or approved agent grant).
+  // Caller must be superuser, have access to at least one channel, OR hold explicit non-empty RBAC scopes.
   const hasExplicitAccess =
     actor.isSuperuser ||
     visibleChannels.length > 0 ||
@@ -410,8 +741,14 @@ async function authorizeMcpCaller(
       visibleChannels,
       adminChannels,
       origin,
+      request,
     },
   };
+}
+
+function defaultVisibleChannel(ctx: AuthorizedMcpContext): string {
+  if (ctx.visibleChannels.includes("metal")) return "metal";
+  return ctx.visibleChannels.find((c) => c !== SUPERUSER_CHANNEL) || ctx.visibleChannels[0] || "";
 }
 
 async function executeMcpTool(
@@ -419,13 +756,48 @@ async function executeMcpTool(
   args: Record<string, unknown>,
   ctx: AuthorizedMcpContext,
   env: GatewayEnv,
+  securityHeaders: Record<string, string>,
   nowSec: number,
+  deps?: MagicLinkDeps,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<{
   isError?: true;
   content: Array<{ type: "text"; text: string }>;
   structuredContent?: unknown;
 }> {
   const kv = env.DIALTONE_AUTH_TOKENS;
+  const nowIso = new Date(nowSec * 1000).toISOString();
+
+  const callVideoControl = async (method: string, subPath: string, body?: unknown) => {
+    const fullUrl = new URL(`${ctx.origin}${subPath}`);
+    const req = new Request(fullUrl.toString(), {
+      method,
+      headers: forwardedAuthHeaders(ctx.request, body !== undefined ? "application/json" : undefined),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const metalOriginBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+    const originFetch: typeof fetch = env.METAL_ORIGIN
+      ? async (input, init) => {
+          try {
+            return await env.METAL_ORIGIN!.fetch(input, init);
+          } catch {
+            return fetchImpl(input, init);
+          }
+        }
+      : fetchImpl;
+    const resp = await handleVideoControlRoute({
+      request: req,
+      url: fullUrl,
+      env: env as VideoControlEnv,
+      actorEmail: ctx.actor.email || ctx.actor.principal,
+      actor: ctx.actor,
+      originFetch,
+      originBaseUrl: metalOriginBase,
+      securityHeaders,
+      nowMs: nowSec * 1000,
+    });
+    return unwrapSubResponse(resp, `Channel route failed: ${subPath}`);
+  };
 
   switch (name) {
     case "whoami": {
@@ -447,6 +819,11 @@ async function executeMcpTool(
     case "get_readme": {
       const topic = typeof args.topic === "string" ? args.topic : "overview";
       return toolOk(buildReadmeMarkdown(ctx.origin, topic));
+    }
+
+    case "loop_prompt": {
+      const stage = typeof args.stage === "string" ? args.stage : "all";
+      return toolOk(getDialtoneLoopPrompt(stage));
     }
 
     case "list_channels": {
@@ -522,11 +899,7 @@ async function executeMcpTool(
     }
 
     case "query_logs": {
-      const defaultChannel =
-        ctx.visibleChannels.includes("metal")
-          ? "metal"
-          : ctx.visibleChannels.find((c) => c !== SUPERUSER_CHANNEL) || ctx.visibleChannels[0] || "";
-      const channel = String(args.channel || defaultChannel).trim().toLowerCase();
+      const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
       if (!channel || !isValidChannelSlug(channel)) {
         return toolErr("No valid accessible channel specified.");
       }
@@ -573,7 +946,6 @@ async function executeMcpTool(
           typeof args.host === "string" && args.host.trim()
             ? args.host.trim()
             : ctx.actor.agent_name || "mcp-client",
-        // Always stamp verified principal so callers cannot spoof another user.
         user: ctx.actor.principal,
         ...(typeof args.code === "string" && args.code.trim() ? { code: args.code.trim() } : {}),
         ...(typeof args.detail === "string" && args.detail.trim() ? { detail: args.detail.trim() } : {}),
@@ -582,7 +954,7 @@ async function executeMcpTool(
         host: item.host,
         plugin: item.plugin,
         user: ctx.actor.principal,
-        nowIso: new Date(nowSec * 1000).toISOString(),
+        nowIso,
       });
       return toolOk({
         ok: true,
@@ -590,6 +962,80 @@ async function executeMcpTool(
         accepted: added.length,
         entry: added[0] ?? null,
       });
+    }
+
+    case "loop_status": {
+      const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) {
+        return toolErr("No valid accessible channel specified.");
+      }
+      if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(channel)) {
+        return toolErr(`Forbidden: you do not have access to loops on channel '${channel}'.`);
+      }
+      const store = await loadChannelLoops(kv, channel);
+      const goalFilter = typeof args.goal_id === "string" ? args.goal_id.trim().toLowerCase() : "";
+      const paretoOnly = args.pareto_only === true;
+      const goals = Object.values(store.goals)
+        .filter((g) => !goalFilter || g.id === goalFilter)
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+        .map((g) => {
+          const pareto = computeParetoFrontier(g.candidates);
+          return {
+            ...g,
+            candidate_count: g.candidates.length,
+            pareto,
+            ...(paretoOnly ? { candidates: pareto } : {}),
+          };
+        });
+      return toolOk({ ok: true, schema: "dialtone.loops.v1", channel, count: goals.length, goals });
+    }
+
+    case "loop_record_run": {
+      const channel = String(args.channel || "").trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) {
+        return toolErr("Valid channel slug is required.");
+      }
+      const perm = actorCanEmitLog(env, ctx, channel);
+      if (!perm.allowed) {
+        return toolErr(perm.reason || `Forbidden on channel '${channel}'.`);
+      }
+      const input: LoopMutationInput = {
+        action: args.action === "init" ? "init" : "record",
+        goal_id: String(args.goal_id || ""),
+        plugin: typeof args.plugin === "string" ? args.plugin : undefined,
+        repo: typeof args.repo === "string" ? args.repo : undefined,
+        metric: typeof args.metric === "string" ? args.metric : undefined,
+        verifier_sha256: typeof args.verifier_sha256 === "string" ? args.verifier_sha256 : undefined,
+        verifier_files: Array.isArray(args.verifier_files)
+          ? args.verifier_files.map((v) => String(v))
+          : undefined,
+        stage: typeof args.stage === "string" ? args.stage : undefined,
+        candidate_id: typeof args.candidate_id === "string" ? args.candidate_id : undefined,
+        host: typeof args.host === "string" ? args.host : ctx.actor.agent_name || "mcp-client",
+        transport: "mcp",
+        ok: typeof args.ok === "boolean" ? args.ok : true,
+        p50_ms: typeof args.p50_ms === "number" ? args.p50_ms : undefined,
+        p95_ms: typeof args.p95_ms === "number" ? args.p95_ms : undefined,
+        loc: typeof args.loc === "number" ? args.loc : undefined,
+        abstractions: typeof args.abstractions === "number" ? args.abstractions : undefined,
+        fps: typeof args.fps === "number" ? args.fps : undefined,
+        leaks: typeof args.leaks === "number" ? args.leaks : undefined,
+        metric_value: typeof args.metric_value === "number" ? args.metric_value : undefined,
+        commit_sha: typeof args.commit_sha === "string" ? args.commit_sha : undefined,
+        summary: typeof args.summary === "string" ? args.summary : undefined,
+        promoted: args.promoted === true,
+      };
+      const res = await recordChannelLoopUpdate({
+        kv,
+        channel,
+        actorPrincipal: ctx.actor.principal,
+        input,
+        nowIso,
+      });
+      if (!res.ok) {
+        return toolErr(res.error || `Failed to record loop run (${res.status})`);
+      }
+      return toolOk(res);
     }
 
     case "list_repos": {
@@ -605,11 +1051,96 @@ async function executeMcpTool(
             updated_at: r.updated_at,
             latest_release: latest ? { tag: latest.tag, sha: latest.sha, created_at: latest.created_at } : null,
             bundle_url: `${ctx.origin}/api/code/${encodeURIComponent(r.name)}/bundle?branch=${encodeURIComponent(r.default_branch || "main")}`,
-            push_url: `${ctx.origin}/api/code/${encodeURIComponent(r.name)}/push`,
+            tree_url: `${ctx.origin}/api/code/${encodeURIComponent(r.name)}/tree?branch=${encodeURIComponent(r.default_branch || "main")}`,
+            commit_url: `${ctx.origin}/api/code/${encodeURIComponent(r.name)}/commit`,
           };
         }),
       );
       return toolOk({ count: enriched.length, repos: enriched });
+    }
+
+    case "code_tree": {
+      const repo = String(args.repo || "").trim();
+      const branch = typeof args.branch === "string" && args.branch.trim() ? args.branch.trim() : "main";
+      if (!repo) return toolErr("repo is required.");
+      const req = new Request(
+        `${ctx.origin}/api/code/${encodeURIComponent(repo)}/tree?branch=${encodeURIComponent(branch)}`,
+        { method: "GET", headers: forwardedAuthHeaders(ctx.request) },
+      );
+      const resp = await handleRegistryRoute(req, env, securityHeaders, nowSec);
+      return unwrapSubResponse(resp, "code_tree failed");
+    }
+
+    case "code_read": {
+      const repo = String(args.repo || "").trim();
+      const relPath = String(args.path || "").trim().replace(/^\/+/, "");
+      const branch = typeof args.branch === "string" && args.branch.trim() ? args.branch.trim() : "main";
+      if (!repo || !relPath) return toolErr("repo and path are required.");
+      const encodedPath = relPath.split("/").map(encodeURIComponent).join("/");
+      const req = new Request(
+        `${ctx.origin}/api/code/${encodeURIComponent(repo)}/file/${encodedPath}?branch=${encodeURIComponent(branch)}`,
+        { method: "GET", headers: forwardedAuthHeaders(ctx.request) },
+      );
+      const resp = await handleRegistryRoute(req, env, securityHeaders, nowSec);
+      return unwrapSubResponse(resp, "code_read failed");
+    }
+
+    case "code_commit": {
+      const repo = String(args.repo || "").trim();
+      const branch = typeof args.branch === "string" && args.branch.trim() ? args.branch.trim() : "main";
+      const message = String(args.message || "").trim();
+      const files = Array.isArray(args.files) ? args.files : [];
+      if (!repo || !message || files.length === 0) {
+        return toolErr("repo, message, and non-empty files[] are required.");
+      }
+      const req = new Request(`${ctx.origin}/api/code/${encodeURIComponent(repo)}/commit`, {
+        method: "POST",
+        headers: forwardedAuthHeaders(ctx.request, "application/json"),
+        body: JSON.stringify({ branch, message, files }),
+      });
+      const resp = await handleRegistryRoute(req, env, securityHeaders, nowSec);
+      return unwrapSubResponse(resp, "code_commit failed");
+    }
+
+    case "list_agents": {
+      const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) return toolErr("Valid channel slug is required.");
+      return callVideoControl("GET", `/api/channels/${encodeURIComponent(channel)}/agents`);
+    }
+
+    case "control_agent": {
+      const channel = String(args.channel || "").trim().toLowerCase();
+      const agentId = String(args.agent_id || "").trim();
+      const action = String(args.action || "").trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel) || !agentId) {
+        return toolErr("Valid channel and agent_id are required.");
+      }
+      if (action !== "start" && action !== "stop" && action !== "restart") {
+        return toolErr("action must be 'start', 'stop', or 'restart'.");
+      }
+      return callVideoControl(
+        "POST",
+        `/api/channels/${encodeURIComponent(channel)}/agents/${encodeURIComponent(agentId)}/${action}`,
+        {},
+      );
+    }
+
+    case "list_cameras": {
+      const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) return toolErr("Valid channel slug is required.");
+      return callVideoControl("GET", `/api/channels/${encodeURIComponent(channel)}/cameras`);
+    }
+
+    case "robot_chat_send": {
+      const channel = String(args.channel || "").trim().toLowerCase();
+      const message = String(args.message || "").trim();
+      if (!channel || !isValidChannelSlug(channel) || !message) {
+        return toolErr("Valid channel and non-empty message are required.");
+      }
+      return callVideoControl("POST", `/api/channels/${encodeURIComponent(channel)}/robot-chat/chat`, {
+        message,
+        prompt: message,
+      });
     }
 
     case "list_grants_and_sessions": {
@@ -659,6 +1190,67 @@ async function executeMcpTool(
       });
     }
 
+    case "create_llm_invite": {
+      if (!ctx.actor.isSuperuser && ctx.adminChannels.length === 0) {
+        return toolErr("Forbidden: superuser or channel admin access required to create LLM invites.");
+      }
+      const res = await createLlmInviteFlow({
+        request: ctx.request,
+        env,
+        deps,
+        securityHeaders,
+        nowSec,
+        params: {
+          email: typeof args.email === "string" ? args.email : undefined,
+          agent_name: typeof args.agent_name === "string" ? args.agent_name : undefined,
+          channel: typeof args.channel === "string" ? args.channel : ctx.adminChannels[0] || "metal",
+          bundles: Array.isArray(args.bundles) ? args.bundles.map(String) : undefined,
+          scopes: Array.isArray(args.scopes) ? args.scopes.map(String) : undefined,
+          repos: Array.isArray(args.repos) ? args.repos.map(String) : undefined,
+          repo_role: args.repo_role === "read" ? "read" : "write",
+          ttl_sec: typeof args.ttl_sec === "number" ? args.ttl_sec : undefined,
+          invite_ttl_sec: typeof args.invite_ttl_sec === "number" ? args.invite_ttl_sec : undefined,
+          goal: typeof args.goal === "string" ? args.goal : undefined,
+          reason: typeof args.reason === "string" ? args.reason : undefined,
+          send_email: typeof args.send_email === "boolean" ? args.send_email : true,
+        },
+      });
+      if (!res.ok) {
+        return toolErr(res.error || `create_llm_invite failed (${res.status})`);
+      }
+      return toolOk(res);
+    }
+
+    case "approve_session":
+    case "deny_session":
+    case "rotate_session":
+    case "revoke_session": {
+      if (!ctx.actor.isSuperuser && ctx.adminChannels.length === 0) {
+        return toolErr(`Forbidden: channel admin or superuser access required for ${name}.`);
+      }
+      const sessionId = String(args.session_id || "").trim();
+      if (!/^ag_[a-f0-9]+$/.test(sessionId)) {
+        return toolErr("Valid session_id (ag_...) is required.");
+      }
+      const action = name.replace("_session", "");
+      const bodyPayload: Record<string, unknown> = {};
+      if (typeof args.ttl_sec === "number") bodyPayload.ttl_sec = args.ttl_sec;
+      if (typeof args.reason === "string" && args.reason.trim()) bodyPayload.reason = args.reason.trim();
+      const req = new Request(`${ctx.origin}/api/agent/tokens/${sessionId}/${action}`, {
+        method: "POST",
+        headers: forwardedAuthHeaders(ctx.request, "application/json"),
+        body: JSON.stringify(bodyPayload),
+      });
+      const resp = await handleAgentAuthRoute({
+        request: req,
+        env,
+        securityHeaders,
+        fetchImpl,
+        nowSec,
+      });
+      return unwrapSubResponse(resp, `${name} failed`);
+    }
+
     case "list_keys_metadata": {
       if (!ctx.actor.isSuperuser) {
         return toolErr("Forbidden: superuser access required to inspect signing keys and vault metadata.");
@@ -682,10 +1274,12 @@ async function executeMcpTool(
 export async function handleMcpRoute(opts: {
   request: Request;
   env: GatewayEnv;
+  deps?: MagicLinkDeps;
+  fetchImpl?: typeof fetch;
   securityHeaders: Record<string, string>;
   nowSec?: number;
 }): Promise<Response | null> {
-  const { request, env, securityHeaders } = opts;
+  const { request, env, deps, fetchImpl, securityHeaders } = opts;
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path !== "/mcp") {
@@ -750,7 +1344,6 @@ export async function handleMcpRoute(opts: {
   try {
     body = (await request.json()) as typeof body;
   } catch {
-    // Still require auth before revealing detailed parse state or leaking anything.
     const auth = await authorizeMcpCaller(request, env, host, nowSec, securityHeaders, null);
     if (auth.errorResponse) return auth.errorResponse;
     return rpcError(null, -32700, "Parse error: invalid JSON body", securityHeaders, 400);
@@ -784,7 +1377,12 @@ export async function handleMcpRoute(opts: {
           resources: { listChanged: false, subscribe: false },
         },
         serverInfo: MCP_SERVER_INFO,
-        instructions: `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : ctx.actor.kind}). Visible channels: ${ctx.visibleChannels.join(", ") || "none"}. Use query_logs / emit_log for metal coordination and get_readme for full docs.`,
+        instructions: [
+          `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : ctx.actor.kind}).`,
+          `Visible channels: ${ctx.visibleChannels.join(", ") || "none"}.`,
+          `MANDATORY WORKFLOW: Operate inside the 6-stage Dialtone Loop (init -> adapt -> simplify -> speed -> research -> compare/promote).`,
+          `Call 'loop_prompt' or read 'dialtone://loop-prompt' first, inspect existing Pareto frontiers with 'loop_status', edit code with 'code_tree'/'code_read'/'code_commit' (or direct Dialtone CLI over Iroh if available), and record every verified iteration with 'loop_record_run' + 'emit_log'.`,
+        ].join(" "),
       },
       securityHeaders,
     );
@@ -807,7 +1405,16 @@ export async function handleMcpRoute(opts: {
     if (!toolName) {
       return rpcError(rpcId, -32602, "Invalid params: tools/call requires 'name'", securityHeaders);
     }
-    const result = await executeMcpTool(toolName, toolArgs, ctx, env, nowSec);
+    const result = await executeMcpTool(
+      toolName,
+      toolArgs,
+      ctx,
+      env,
+      securityHeaders,
+      nowSec,
+      deps,
+      fetchImpl,
+    );
     return rpcResult(rpcId, result, securityHeaders);
   }
 
@@ -823,30 +1430,21 @@ export async function handleMcpRoute(opts: {
     if (uri === "dialtone://readme") {
       return rpcResult(
         rpcId,
-        {
-          contents: [
-            {
-              uri,
-              mimeType: "text/markdown",
-              text: buildReadmeMarkdown(ctx.origin, "overview"),
-            },
-          ],
-        },
+        { contents: [{ uri, mimeType: "text/markdown", text: buildReadmeMarkdown(ctx.origin, "overview") }] },
         securityHeaders,
       );
     }
     if (uri === "dialtone://llms.txt") {
       return rpcResult(
         rpcId,
-        {
-          contents: [
-            {
-              uri,
-              mimeType: "text/plain",
-              text: buildLlmsTxt(ctx.origin),
-            },
-          ],
-        },
+        { contents: [{ uri, mimeType: "text/plain", text: buildLlmsTxt(ctx.origin) }] },
+        securityHeaders,
+      );
+    }
+    if (uri === "dialtone://loop-prompt") {
+      return rpcResult(
+        rpcId,
+        { contents: [{ uri, mimeType: "text/markdown", text: getDialtoneLoopPrompt("all") }] },
         securityHeaders,
       );
     }
@@ -861,12 +1459,29 @@ export async function handleMcpRoute(opts: {
       const res = filterSortPaginateLogs({ channel: ch, all, searchParams: sp });
       return rpcResult(
         rpcId,
+        { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(res, null, 2) }] },
+        securityHeaders,
+      );
+    }
+    const chLoopsMatch = uri.match(/^dialtone:\/\/channels\/([a-z0-9][a-z0-9-]{0,31})\/loops$/);
+    if (chLoopsMatch) {
+      const ch = chLoopsMatch[1];
+      if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(ch)) {
+        return rpcError(rpcId, -32003, `Forbidden: no access to channel '${ch}'`, securityHeaders, 403);
+      }
+      const store = await loadChannelLoops(env.DIALTONE_AUTH_TOKENS, ch);
+      const goals = Object.values(store.goals).map((g) => ({
+        ...g,
+        pareto: computeParetoFrontier(g.candidates),
+      }));
+      return rpcResult(
+        rpcId,
         {
           contents: [
             {
               uri,
               mimeType: "application/json",
-              text: JSON.stringify(res, null, 2),
+              text: JSON.stringify({ ok: true, channel: ch, count: goals.length, goals }, null, 2),
             },
           ],
         },

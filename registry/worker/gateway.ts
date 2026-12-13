@@ -18,6 +18,7 @@ import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
 import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
+import { handleLoopsAndInviteRoute } from "./loops.ts";
 import { handleMcpRoute } from "./mcp.ts";
 import { handlePlatformRoute } from "./platform.ts";
 import { handlePushRoute } from "./push.ts";
@@ -150,11 +151,29 @@ export async function handleGatewayRequest(
     const mcpResp = await handleMcpRoute({
       request,
       env,
+      deps,
+      fetchImpl,
       securityHeaders: SECURITY_HEADERS,
       nowSec: deps.nowSec ? deps.nowSec() : undefined,
     });
     if (mcpResp) {
       return mcpResp;
+    }
+  }
+
+  if (
+    url.pathname === "/api/admin/llm-invite" ||
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/loops$/.test(url.pathname)
+  ) {
+    const loopInviteResp = await handleLoopsAndInviteRoute({
+      request,
+      env,
+      deps,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (loopInviteResp) {
+      return loopInviteResp;
     }
   }
 

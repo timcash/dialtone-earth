@@ -587,6 +587,37 @@ function renderAdminHtml(opts: {
       </section>`
     : "";
 
+  const llmInviteSection = `<section class="card">
+    <h2>INVITE USER / LLM TO MCP &amp; DIALTONE LOOP (<code>/${escapeHtml(slug)}</code>)</h2>
+    <p class="muted">Mint a single-use scoped <code>dtinv_...</code> invite, email the recipient a ready-to-paste LLM prompt targeting <code>https://dialtone.earth/mcp</code>, and let their LLM auto-select the best transport (<strong>Direct Dialtone Iroh CLI → MCP → HTTP</strong>) inside the 6-stage Dialtone Loop.</p>
+    <form id="llm-invite-form">
+      <div class="inline-form">
+        <input name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" placeholder="recipient@example.com (optional — emails prompt)" />
+        <input name="agent_name" autocapitalize="none" autocorrect="off" placeholder="agent name (e.g. partner-codex)" />
+        <input name="repos" autocapitalize="none" autocorrect="off" placeholder="repos (comma-separated, e.g. dialtone-browser,dialtone-assembler)" />
+      </div>
+      <div class="inline-form" style="margin-top:8px;">
+        <select name="bundle" aria-label="Capability bundle">
+          <option value="">No preset bundle (channel + repos only)</option>
+          <option value="bundle:plugin-dev@robot-chat">bundle:plugin-dev@robot-chat</option>
+          <option value="bundle:robot-chat@build-1">bundle:robot-chat@build-1</option>
+          <option value="bundle:agent-ops@build-1">bundle:agent-ops@build-1</option>
+          <option value="bundle:dialtone-core">bundle:dialtone-core</option>
+        </select>
+        <select name="repo_role" aria-label="Repo permission">
+          <option value="write" selected>write (tree, read, commit &amp; push)</option>
+          <option value="read">read (tree &amp; read only)</option>
+        </select>
+        <input name="goal" placeholder="Optional Dialtone Loop goal (e.g. fps>=30 && leaks==0)" />
+      </div>
+      <div class="inline-form" style="margin-top:10px;">
+        <label class="check-row"><input type="checkbox" name="send_email" checked /> <span>Email onboarding prompt to recipient</span></label>
+        <button type="submit">Generate &amp; Email LLM Invite</button>
+      </div>
+    </form>
+    <pre id="llm-invite-result" style="display:none;margin-top:12px;white-space:pre-wrap;background:#04070d;border:1px solid #1e293b;border-radius:8px;padding:12px;font-size:12px;max-height:320px;overflow:auto;"></pre>
+  </section>`;
+
   const catalogPluginsOnly = opts.catalog.filter((p) => p.name !== "dialtone");
   const catalogOptionHtml = catalogPluginsOnly
     .map(
@@ -900,6 +931,7 @@ function renderAdminHtml(opts: {
   ${channelPluginsSection}
   ${vmQuickJoinSection}
   ${reposAccessSection}
+  ${llmInviteSection}
   <section class="card">
     <h2>CHANNEL CLOUD ORIGINS (GOOGLE VMs / TUNNELS)</h2>
     <p class="muted">One HTTPS origin URL per line (optional; overrides or extends MESH_ORIGINS_MAP for <code>/${escapeHtml(slug)}</code>).</p>
@@ -1082,6 +1114,31 @@ function renderAdminHtml(opts: {
   });
   document.querySelectorAll('.rm-join-token').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/c/' + encodeURIComponent(slug) + '/invites?token=' + encodeURIComponent(b.dataset.token), 'DELETE'));
+  });
+  document.getElementById('llm-invite-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const fd = new FormData(form);
+    const repos = String(fd.get('repos') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const bundle = String(fd.get('bundle') || '').trim();
+    const targetChannel = slug === 'dialtone' ? 'metal' : slug;
+    const res = await postJson('/api/admin/llm-invite', 'POST', {
+      email: String(fd.get('email') || '').trim() || undefined,
+      agent_name: String(fd.get('agent_name') || '').trim() || undefined,
+      channel: targetChannel,
+      repos,
+      repo_role: String(fd.get('repo_role') || 'write'),
+      bundles: bundle ? [bundle] : [],
+      goal: String(fd.get('goal') || '').trim() || undefined,
+      send_email: fd.get('send_email') === 'on',
+    }, true);
+    if (res && res.llm_prompt) {
+      const box = document.getElementById('llm-invite-result');
+      box.style.display = 'block';
+      box.textContent = res.llm_prompt;
+      msg.style.color = '#44f58f';
+      msg.textContent = 'Minted LLM invite (' + res.invite_code + ')' + (res.email_sent ? ' and emailed onboarding prompt!' : ' — copy prompt below.');
+    }
   });
   document.getElementById('repo-invite-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
