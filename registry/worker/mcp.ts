@@ -3,6 +3,7 @@ import {
   actorCanWriteRepo,
   actorHasScope,
   actorVisibleChannels,
+  deriveHumanScopes,
   handleAgentAuthRoute,
   listAgentSessions,
   listRevocations,
@@ -39,6 +40,7 @@ import {
 import {
   SUPERUSER_CHANNEL,
   canAdminChannel,
+  isSiteSuperuser,
   isValidChannelSlug,
   loadRbacState,
   type RbacState,
@@ -680,6 +682,187 @@ function visibleResourcesForContext(ctx: AuthorizedMcpContext) {
   return resources;
 }
 
+function wantsHtmlBrowserView(request: Request): boolean {
+  const accept = (request.headers.get("Accept") || "").toLowerCase();
+  return accept.includes("text/html");
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderMcpForbiddenHtml(origin: string, principal: string): string {
+  const hostLabel = origin.replace(/^https?:\/\//, "");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dialtone.earth/mcp — Access Restricted</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; color: #e2e8f0; background: #070b12; line-height: 1.6; }
+    main { max-width: 680px; margin: 56px auto; padding: 28px 32px; background: #0d1422; border: 1px solid #1e293b; border-radius: 12px; }
+    h1 { margin-top: 0; font-size: 22px; color: #f87171; }
+    code { font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; background: #1e293b; padding: 2px 6px; border-radius: 4px; color: #7dd3fc; }
+    .links { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 20px; }
+    .pill { padding: 8px 14px; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; text-decoration: none; font-weight: 700; font-size: 13px; background: #0f172a; }
+    .pill:hover { border-color: #38bdf8; color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Access Restricted — ${escapeHtml(hostLabel)} / mcp</h1>
+    <p>Signed in as <code>${escapeHtml(principal)}</code>, but this account has not been granted Dialtone channel, repository, or agent access control yet.</p>
+    <p>Ask the site superuser (<code>timcash@gmail.com</code>) or a channel admin to grant you access or send you an LLM invite from <code>/dialtone/admin</code>.</p>
+    <div class="links">
+      <a class="pill" href="/readme">Read /readme</a>
+      <a class="pill" href="/llms.txt">View /llms.txt</a>
+      <a class="pill" href="/auth/logout">Sign Out</a>
+      <a class="pill" href="/">Home</a>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+function renderMcpConsoleHtml(ctx: AuthorizedMcpContext): string {
+  const hostLabel = ctx.origin.replace(/^https?:\/\//, "");
+  const tools = visibleToolsForContext(ctx);
+  const resources = visibleResourcesForContext(ctx);
+  const roleLabel = ctx.actor.isSuperuser ? "SUPERUSER" : ctx.actor.kind.toUpperCase();
+  const mcpConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        "dialtone-earth": {
+          serverUrl: `${ctx.origin}/mcp`,
+          headers: {
+            Authorization: "Bearer <YOUR_DTCLI_OR_DTAGENT_TOKEN>",
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const toolRows = tools
+    .map((t) => {
+      const parity = MCP_TOOL_CLI_PARITY_MAP[t.name];
+      const tier = parity?.tier || "base";
+      return `<tr>
+        <td><code>${escapeHtml(t.name)}</code></td>
+        <td><span class="badge badge-${escapeHtml(tier)}">${escapeHtml(tier)}</span></td>
+        <td><code>${escapeHtml(parity?.cli || "")}</code></td>
+        <td><code>${escapeHtml(parity?.http || "")}</code></td>
+        <td>${escapeHtml(t.description)}</td>
+      </tr>`;
+    })
+    .join("\n");
+  const resourceRows = resources
+    .map(
+      (r) => `<tr>
+        <td><code>${escapeHtml(r.uri)}</code></td>
+        <td><code>${escapeHtml(r.mimeType)}</code></td>
+        <td>${escapeHtml(r.description)}</td>
+      </tr>`,
+    )
+    .join("\n");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dialtone.earth/mcp — Access-Controlled MCP Console</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; color: #e2e8f0; background: #070b12; line-height: 1.6; }
+    .topbar { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 24px; background: rgba(7,11,18,0.92); border-bottom: 1px solid #1e293b; backdrop-filter: blur(8px); font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 12px; }
+    .topbar .brand { font-weight: 800; letter-spacing: 0.06em; color: #38bdf8; text-decoration: none; }
+    .topbar .links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill { padding: 6px 11px; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; text-decoration: none; font-weight: 700; background: #0f172a; }
+    .pill:hover { border-color: #38bdf8; color: #38bdf8; }
+    .pill.primary { background: #0284c7; border-color: #0284c7; color: #ffffff; }
+    main { max-width: 1120px; margin: 24px auto 72px; padding: 0 20px; display: grid; gap: 20px; }
+    .card { padding: 22px 26px; background: #0d1422; border: 1px solid #1e293b; border-radius: 12px; }
+    h1 { margin: 0 0 8px; font-size: 24px; color: #f8fafc; }
+    h2 { margin: 0 0 12px; font-size: 15px; letter-spacing: 0.06em; text-transform: uppercase; color: #38bdf8; font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; }
+    .meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 12px; }
+    .chip { padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid #334155; color: #cbd5e1; }
+    .chip.ok { border-color: #16a34a; color: #4ade80; }
+    code { font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 12px; background: #1e293b; padding: 2px 5px; border-radius: 4px; color: #7dd3fc; }
+    pre { overflow-x: auto; padding: 14px 16px; background: #04070d; border: 1px solid #1e293b; border-radius: 8px; font-size: 12.5px; line-height: 1.5; margin: 10px 0 0; }
+    pre code { background: transparent; padding: 0; color: #e2e8f0; }
+    .tbl-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #1e293b; vertical-align: top; }
+    th { color: #94a3b8; font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; background: rgba(15,23,42,0.7); }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 11px; font-weight: 700; text-transform: uppercase; }
+    .badge-base { background: rgba(56,189,248,0.14); color: #38bdf8; }
+    .badge-admin { background: rgba(250,204,21,0.14); color: #facc15; }
+    .badge-superuser { background: rgba(244,114,182,0.16); color: #f472b6; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">${escapeHtml(hostLabel)} / mcp (${escapeHtml(MCP_SERVER_INFO.version)})</a>
+    <nav class="links">
+      ${ctx.actor.isSuperuser ? '<a class="pill primary" href="/dialtone/admin">Superuser Admin &amp; Invites</a>' : ""}
+      <a class="pill" href="/metal/logs">Metal Logs</a>
+      <a class="pill" href="/readme">/readme</a>
+      <a class="pill" href="/llms.txt">/llms.txt</a>
+      <a class="pill" href="/">Open Dialtone</a>
+    </nav>
+  </header>
+  <main>
+    <section class="card">
+      <h1>Dialtone Access-Controlled MCP Server</h1>
+      <p style="margin:0;color:#94a3b8;">Streamable HTTP JSON-RPC 2.0 endpoint (<code>POST ${escapeHtml(ctx.origin)}/mcp</code>, protocol <code>${escapeHtml(MCP_PROTOCOL_VERSION)}</code>) — locked strictly to users and LLM agents granted RBAC access control on <code>dialtone.earth</code>.</p>
+      <div class="meta">
+        <span class="chip ok">AUTHENTICATED: ${escapeHtml(ctx.actor.principal)}</span>
+        <span class="chip">ROLE: ${escapeHtml(roleLabel)}</span>
+        <span class="chip">VIA: ${escapeHtml(ctx.actor.via)}</span>
+        <span class="chip">CHANNELS: ${escapeHtml(ctx.visibleChannels.join(", ") || "none")}</span>
+        <span class="chip">TOOLS: ${tools.length}</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Connect Any MCP Client</h2>
+      <p style="margin:0;color:#94a3b8;">Use your <code>dtcli_...</code> token or mint a scoped collaborator/LLM <code>dtinv_...</code> email invite from <a style="color:#38bdf8;" href="/dialtone/admin">/dialtone/admin</a>.</p>
+      <pre><code>${escapeHtml(mcpConfigJson)}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>Authorized MCP Tools &amp; CLI / HTTP Parity (${tools.length})</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Tool</th><th>Tier</th><th>CLI Counterpart</th><th>HTTP Counterpart</th><th>Description</th></tr></thead>
+          <tbody>${toolRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Accessible MCP Resources (${resources.length})</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Resource URI</th><th>MIME</th><th>Description</th></tr></thead>
+          <tbody>${resourceRows}</tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>`;
+}
+
 async function authorizeMcpCaller(
   request: Request,
   env: GatewayEnv,
@@ -687,13 +870,40 @@ async function authorizeMcpCaller(
   nowSec: number,
   securityHeaders: Record<string, string>,
   rpcId: unknown,
-): Promise<{ ctx?: AuthorizedMcpContext; errorResponse?: Response }> {
+  verifyAccessSubject?: () => Promise<string | null>,
+): Promise<{
+  ctx?: AuthorizedMcpContext;
+  errorResponse?: Response;
+  unauthenticated?: boolean;
+  forbiddenPrincipal?: string;
+}> {
   const url = new URL(request.url);
   const origin = `${url.protocol}//${url.host}`.replace(/\/+$/, "");
-  const actor = await resolveUnifiedActor(request, env, host, nowSec);
+  let actor = await resolveUnifiedActor(request, env, host, nowSec);
+
+  // Also honor verified Cloudflare Access browser JWT sessions (e.g. timcash@gmail.com in Chrome).
+  if (!actor.authenticated && verifyAccessSubject) {
+    const cfEmail = await verifyAccessSubject().catch(() => null);
+    if (cfEmail) {
+      const normEmail = cfEmail.trim().toLowerCase();
+      const rbacForCf = await loadRbacState(env);
+      const isSuper = isSiteSuperuser(env, rbacForCf, normEmail);
+      actor = {
+        authenticated: true,
+        kind: "human",
+        principal: normEmail,
+        email: normEmail,
+        isSuperuser: isSuper,
+        effective_scopes: deriveHumanScopes(env, rbacForCf, normEmail),
+        via: "cookie",
+        status: 200,
+      };
+    }
+  }
 
   if (!actor.authenticated) {
     return {
+      unauthenticated: true,
       errorResponse: rpcError(
         rpcId,
         -32001,
@@ -723,6 +933,7 @@ async function authorizeMcpCaller(
 
   if (!hasExplicitAccess) {
     return {
+      forbiddenPrincipal: actor.principal,
       errorResponse: rpcError(
         rpcId,
         -32003,
@@ -1276,10 +1487,11 @@ export async function handleMcpRoute(opts: {
   env: GatewayEnv;
   deps?: MagicLinkDeps;
   fetchImpl?: typeof fetch;
+  verifyAccessSubject?: () => Promise<string | null>;
   securityHeaders: Record<string, string>;
   nowSec?: number;
 }): Promise<Response | null> {
-  const { request, env, deps, fetchImpl, securityHeaders } = opts;
+  const { request, env, deps, fetchImpl, verifyAccessSubject, securityHeaders } = opts;
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path !== "/mcp") {
@@ -1295,11 +1507,50 @@ export async function handleMcpRoute(opts: {
 
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
   const host = url.hostname.toLowerCase();
+  const origin = `${url.protocol}//${url.host}`.replace(/\/+$/, "");
 
   if (request.method === "GET") {
-    const auth = await authorizeMcpCaller(request, env, host, nowSec, securityHeaders, null);
-    if (auth.errorResponse) return auth.errorResponse;
+    const auth = await authorizeMcpCaller(
+      request,
+      env,
+      host,
+      nowSec,
+      securityHeaders,
+      null,
+      verifyAccessSubject,
+    );
+    const isBrowser = wantsHtmlBrowserView(request);
+    if (auth.errorResponse) {
+      if (isBrowser && auth.unauthenticated) {
+        const headers = new Headers(securityHeaders);
+        headers.set("Location", "/login?next=%2Fmcp");
+        headers.set("Cache-Control", "private, no-store");
+        return new Response(null, { status: 302, headers });
+      }
+      if (isBrowser && auth.forbiddenPrincipal) {
+        return new Response(renderMcpForbiddenHtml(origin, auth.forbiddenPrincipal), {
+          status: 403,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "private, no-store",
+            ...securityHeaders,
+          },
+        });
+      }
+      return auth.errorResponse;
+    }
     const ctx = auth.ctx!;
+    if (isBrowser) {
+      return new Response(renderMcpConsoleHtml(ctx), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "private, no-store",
+          Vary: "Accept, Cookie",
+          ...securityHeaders,
+        },
+      });
+    }
     const accept = (request.headers.get("Accept") || "").toLowerCase();
     if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
       return mcpJsonResp(
@@ -1344,7 +1595,15 @@ export async function handleMcpRoute(opts: {
   try {
     body = (await request.json()) as typeof body;
   } catch {
-    const auth = await authorizeMcpCaller(request, env, host, nowSec, securityHeaders, null);
+    const auth = await authorizeMcpCaller(
+      request,
+      env,
+      host,
+      nowSec,
+      securityHeaders,
+      null,
+      verifyAccessSubject,
+    );
     if (auth.errorResponse) return auth.errorResponse;
     return rpcError(null, -32700, "Parse error: invalid JSON body", securityHeaders, 400);
   }
@@ -1352,7 +1611,15 @@ export async function handleMcpRoute(opts: {
   const rpcId = body?.id ?? null;
 
   // Enforce authentication + explicit RBAC BEFORE handling ANY MCP method.
-  const auth = await authorizeMcpCaller(request, env, host, nowSec, securityHeaders, rpcId);
+  const auth = await authorizeMcpCaller(
+    request,
+    env,
+    host,
+    nowSec,
+    securityHeaders,
+    rpcId,
+    verifyAccessSubject,
+  );
   if (auth.errorResponse) return auth.errorResponse;
   const ctx = auth.ctx!;
 

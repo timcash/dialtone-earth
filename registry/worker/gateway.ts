@@ -153,6 +153,15 @@ export async function handleGatewayRequest(
       env,
       deps,
       fetchImpl,
+      verifyAccessSubject: async () => {
+        const audMap = parseStringMap(env.ACCESS_AUD_MAP);
+        const expectedAud = audMap[host] ?? "";
+        const teamDomain = (env.ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
+        const assertion = extractAccessAssertion(request);
+        if (!assertion || !expectedAud || !teamDomain) return null;
+        const verified = await verifyJwt(assertion, expectedAud, teamDomain, fetchImpl);
+        return verified.valid && verified.subject ? verified.subject : null;
+      },
       securityHeaders: SECURITY_HEADERS,
       nowSec: deps.nowSec ? deps.nowSec() : undefined,
     });

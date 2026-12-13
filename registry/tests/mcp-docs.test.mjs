@@ -113,9 +113,44 @@ test("/mcp strictly rejects unauthenticated callers (401) and authenticated user
   assert.equal(anonInit.status, 401);
   assert.match(anonInit.headers.get("WWW-Authenticate") || "", /Bearer/);
 
-  // 2. Unauthenticated GET /mcp -> 401
+  // 2. Unauthenticated GET /mcp (API client) -> 401 JSON; (Chrome browser) -> 302 /login?next=%2Fmcp
   const anonGet = await handleGatewayRequest(new Request("https://dialtone.earth/mcp"), env);
   assert.equal(anonGet.status, 401);
+
+  const browserAnonGet = await handleGatewayRequest(
+    new Request("https://dialtone.earth/mcp", {
+      headers: { Accept: "text/html,application/xhtml+xml" },
+    }),
+    env,
+  );
+  assert.equal(browserAnonGet.status, 302);
+  assert.equal(browserAnonGet.headers.get("Location"), "/login?next=%2Fmcp");
+
+  // 2b. Authenticated Chrome browser (via Cloudflare Access JWT for timcash@gmail.com) -> 200 HTML MCP Console
+  const cfEnv = {
+    ...env,
+    ACCESS_TEAM_DOMAIN: "https://dialtone.cloudflareaccess.com",
+    ACCESS_AUD_MAP: JSON.stringify({ "dialtone.earth": "aud-dialtone-test" }),
+  };
+  const browserOwnerGet = await handleGatewayRequest(
+    new Request("https://dialtone.earth/mcp", {
+      headers: {
+        Accept: "text/html,application/xhtml+xml",
+        "Cf-Access-Jwt-Assertion": "valid-cf-jwt",
+      },
+    }),
+    cfEnv,
+    {
+      verifyJwt: async () => ({ valid: true, subject: "timcash@gmail.com" }),
+    },
+  );
+  assert.equal(browserOwnerGet.status, 200);
+  assert.match(browserOwnerGet.headers.get("Content-Type") || "", /text\/html/);
+  const consoleHtml = await browserOwnerGet.text();
+  assert.match(consoleHtml, /timcash@gmail\.com/);
+  assert.match(consoleHtml, /SUPERUSER/);
+  assert.match(consoleHtml, /code_commit/);
+  assert.equal(consoleHtml.includes("<script"), false);
 
   // 3. Invalid bearer -> 401
   const badBearer = await mcpPost(
