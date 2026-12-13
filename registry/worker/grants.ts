@@ -1198,7 +1198,13 @@ function canApproveGrantRecord(
   return canAdminChannel(env, rbac, email, rec.channel);
 }
 
+const GRANT_PENDING_ITEM_PREFIX = "grant:pending:item:v1:";
+export const CLI_PENDING_ITEM_PREFIX = "cli:pending:item:v1:";
+
 async function addPendingGrantId(kv: KvNamespaceBinding, grantId: string): Promise<void> {
+  // Primary race-free per-item marker (immune to concurrent read-modify-write races on a single KV index key).
+  await kv.put(`${GRANT_PENDING_ITEM_PREFIX}${grantId}`, "1", { expirationTtl: PENDING_TTL_SEC });
+  // Keep legacy index updated for backward compatibility during rolling Worker deploys.
   const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
   const ids: string[] = raw ? ((JSON.parse(raw) as string[]) || []) : [];
   const next = [grantId, ...ids.filter((id) => id !== grantId)].slice(0, 100);
@@ -1206,6 +1212,7 @@ async function addPendingGrantId(kv: KvNamespaceBinding, grantId: string): Promi
 }
 
 async function removePendingGrantId(kv: KvNamespaceBinding, grantId: string): Promise<void> {
+  await kv.delete(`${GRANT_PENDING_ITEM_PREFIX}${grantId}`);
   const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
   if (!raw) return;
   try {
@@ -1220,32 +1227,52 @@ async function listPendingGrantRecords(
   kv: KvNamespaceBinding,
   nowSec: number,
 ): Promise<GrantRecord[]> {
-  const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
-  if (!raw) return [];
-  let ids: string[] = [];
-  try {
-    ids = JSON.parse(raw) as string[];
-  } catch {
-    return [];
+  const idSet = new Set<string>();
+  if (typeof kv.list === "function") {
+    try {
+      const listed = await kv.list({ prefix: GRANT_PENDING_ITEM_PREFIX });
+      for (const k of listed.keys || []) {
+        const id = k.name.slice(GRANT_PENDING_ITEM_PREFIX.length);
+        if (id) idSet.add(id);
+      }
+    } catch {
+      // fall back to legacy index below
+    }
   }
+  const raw = await kv.get(GRANT_PENDING_INDEX_KEY);
+  if (raw) {
+    try {
+      for (const id of (JSON.parse(raw) as string[]) || []) {
+        if (id) idSet.add(id);
+      }
+    } catch {
+      // ignore malformed legacy index
+    }
+  }
+  if (idSet.size === 0) return [];
+
   const out: GrantRecord[] = [];
-  const liveIds: string[] = [];
-  for (const id of ids) {
+  const definitivelyFinished: string[] = [];
+  for (const id of idSet) {
     const recRaw = await kv.get(`${GRANT_PREFIX}${id}`);
+    // CRITICAL: Never prune `id` just because `recRaw` is null (Cloudflare KV eventual consistency
+    // can transiently return null right after write; natural TTL expires orphaned keys safely).
     if (!recRaw) continue;
     try {
       const rec = JSON.parse(recRaw) as GrantRecord;
       if (rec.status === "pending" && Date.parse(rec.expires_at) > nowSec * 1000) {
         out.push(rec);
-        liveIds.push(id);
+      } else {
+        definitivelyFinished.push(id);
       }
     } catch {
       // ignore malformed
     }
   }
-  if (liveIds.length !== ids.length) {
-    await kv.put(GRANT_PENDING_INDEX_KEY, JSON.stringify(liveIds), { expirationTtl: PENDING_TTL_SEC * 2 });
+  for (const doneId of definitivelyFinished) {
+    await kv.delete(`${GRANT_PENDING_ITEM_PREFIX}${doneId}`);
   }
+  out.sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
   return out;
 }
 
@@ -1263,19 +1290,38 @@ async function listPendingCliLoginsForEmail(
   email: string,
 ): Promise<PendingCliLoginSummary[]> {
   const norm = normalizeEmail(email);
-  const raw = await kv.get(`${CLI_PENDING_INDEX_PREFIX}${norm}`);
-  if (!raw) return [];
-  let states: string[] = [];
-  try {
-    states = JSON.parse(raw) as string[];
-  } catch {
-    return [];
+  const stateSet = new Set<string>();
+  const itemPrefix = `${CLI_PENDING_ITEM_PREFIX}${norm}:`;
+  if (typeof kv.list === "function") {
+    try {
+      const listed = await kv.list({ prefix: itemPrefix });
+      for (const k of listed.keys || []) {
+        const st = k.name.slice(itemPrefix.length);
+        if (st) stateSet.add(st);
+      }
+    } catch {
+      // fall back to legacy index
+    }
   }
+  const raw = await kv.get(`${CLI_PENDING_INDEX_PREFIX}${norm}`);
+  if (raw) {
+    try {
+      for (const st of (JSON.parse(raw) as string[]) || []) {
+        if (st) stateSet.add(st);
+      }
+    } catch {
+      // ignore malformed index
+    }
+  }
+  if (stateSet.size === 0) return [];
+
   const out: PendingCliLoginSummary[] = [];
-  const liveStates: string[] = [];
-  for (const st of states) {
+  const finishedStates: string[] = [];
+  for (const st of stateSet) {
     const rec = await getPkceSession(kv, st);
-    if (rec && rec.status === "pending" && normalizeEmail(rec.email) === norm) {
+    // Never prune on transient null read (KV eventual consistency); TTL handles expiry.
+    if (!rec) continue;
+    if (rec.status === "pending" && normalizeEmail(rec.email) === norm) {
       out.push({
         state: rec.state,
         email: rec.email,
@@ -1284,12 +1330,14 @@ async function listPendingCliLoginsForEmail(
         channel: rec.channel,
         created_at: rec.created_at,
       });
-      liveStates.push(st);
+    } else {
+      finishedStates.push(st);
     }
   }
-  if (liveStates.length !== states.length) {
-    await kv.put(`${CLI_PENDING_INDEX_PREFIX}${norm}`, JSON.stringify(liveStates), { expirationTtl: 600 });
+  for (const doneSt of finishedStates) {
+    await kv.delete(`${itemPrefix}${doneSt}`);
   }
+  out.sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
   return out;
 }
 

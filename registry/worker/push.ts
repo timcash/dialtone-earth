@@ -206,15 +206,20 @@ export async function upsertPushDevice(
   const email = normalizeEmail(input.email);
   const token = input.apns_token.trim().toLowerCase();
   const existing = await listPushDevicesForEmail(kv, email);
+  const cleanDeviceName = input.device_name.trim().slice(0, 64) || "iPhone";
+  const normDeviceName = cleanDeviceName.toLowerCase();
   const match = existing.find(
     (d) =>
       (input.device_id && d.device_id === input.device_id) ||
-      d.apns_token.toLowerCase() === token,
+      d.apns_token.toLowerCase() === token ||
+      (d.device_name.trim().toLowerCase() === normDeviceName &&
+        d.bundle_id === input.bundle_id &&
+        d.environment === input.environment),
   );
   const rec: RegisteredPushDevice = {
     device_id: match?.device_id || input.device_id || `ios_${randomTokenHex(8)}`,
     email,
-    device_name: input.device_name.trim().slice(0, 64) || "iPhone",
+    device_name: cleanDeviceName,
     apns_token: token,
     environment: input.environment,
     bundle_id: input.bundle_id,
@@ -223,7 +228,14 @@ export async function upsertPushDevice(
     updated_at: input.nowIso,
   };
   const filtered = existing.filter(
-    (d) => d.device_id !== rec.device_id && d.apns_token.toLowerCase() !== token,
+    (d) =>
+      d.device_id !== rec.device_id &&
+      d.apns_token.toLowerCase() !== token &&
+      !(
+        d.device_name.trim().toLowerCase() === normDeviceName &&
+        d.bundle_id === input.bundle_id &&
+        d.environment === input.environment
+      ),
   );
   filtered.unshift(rec);
   await savePushDevicesForEmail(kv, email, filtered);
@@ -246,6 +258,54 @@ export async function removePushDevice(
 }
 
 /**
+ * Deduplicate registered devices so a single physical phone with multiple builds
+ * (e.g. TestFlight earth.dialtone.tasks + OTA earth.dialtone.tasks.dev, or old sandbox + prod)
+ * receives at most ONE approval notification per physical device (picking the most recently active registration).
+ */
+function selectTargetPushDevices(
+  devices: RegisteredPushDevice[],
+  kind: ApprovalPushPayload["kind"],
+): RegisteredPushDevice[] {
+  // First deduplicate exact tokens and (email, device_name, bundle_id, environment), keeping newest updated_at.
+  const sorted = [...devices].sort(
+    (a, b) => (Date.parse(b.updated_at || b.created_at || "0") || 0) - (Date.parse(a.updated_at || a.created_at || "0") || 0),
+  );
+  const seenTokens = new Set<string>();
+  const deduped: RegisteredPushDevice[] = [];
+  for (const d of sorted) {
+    const tok = d.apns_token.trim().toLowerCase();
+    if (!tok || seenTokens.has(tok)) continue;
+    seenTokens.add(tok);
+    deduped.push(d);
+  }
+  if (kind === "update") {
+    // For update announcements, collapse by (email, device_name, bundle_id) so each installed app build gets at most 1 push.
+    const seenApp = new Set<string>();
+    return deduped.filter((d) => {
+      const k = `${normalizeEmail(d.email)}|${d.device_name.trim().toLowerCase()}|${d.bundle_id}`;
+      if (seenApp.has(k)) return false;
+      seenApp.add(k);
+      return true;
+    });
+  }
+  // For approvals (grant / cli_login / test), send at most ONE push per (email, physical device_name)
+  // preferring the most recently active production registration over stale sandbox tokens.
+  const bestByDevice = new Map<string, RegisteredPushDevice>();
+  for (const d of deduped) {
+    const key = `${normalizeEmail(d.email)}|${d.device_name.trim().toLowerCase() || d.device_id}`;
+    const prev = bestByDevice.get(key);
+    if (!prev) {
+      bestByDevice.set(key, d);
+      continue;
+    }
+    if (prev.environment === "sandbox" && d.environment === "production") {
+      bestByDevice.set(key, d);
+    }
+  }
+  return Array.from(bestByDevice.values());
+}
+
+/**
  * Send time-sensitive interactive APNs notifications to all registered iOS devices
  * owned by the specified approver email(s). Auto-prunes dead APNs tokens (HTTP 410 / BadDeviceToken).
  */
@@ -265,11 +325,12 @@ export async function sendApprovalPushToEmails(opts: {
   const uniqueEmails = Array.from(
     new Set(opts.emails.map((e) => normalizeEmail(e)).filter((e) => isValidEmail(e))),
   );
-  const allDevices: RegisteredPushDevice[] = [];
+  const rawDevices: RegisteredPushDevice[] = [];
   for (const em of uniqueEmails) {
     const devs = await listPushDevicesForEmail(kv, em);
-    allDevices.push(...devs);
+    rawDevices.push(...devs);
   }
+  const allDevices = selectTargetPushDevices(rawDevices, payload.kind);
 
   const anyPreferAppOnly = allDevices.some((d) => d.prefer_app_only);
   if (allDevices.length === 0 || !configured) {
@@ -294,6 +355,14 @@ export async function sendApprovalPushToEmails(opts: {
       errors: [err instanceof Error ? err.message : String(err)],
     };
   }
+
+  const collapseId = payload.grant_id
+    ? `grant:${payload.grant_id}`.slice(0, 64)
+    : payload.state
+      ? `cli:${payload.state}`.slice(0, 64)
+      : payload.kind === "update"
+        ? `update:${payload.title}`.slice(0, 64)
+        : undefined;
 
   const apnsBody = JSON.stringify({
     aps: {
@@ -341,6 +410,7 @@ export async function sendApprovalPushToEmails(opts: {
           "apns-push-type": "alert",
           "apns-priority": "10",
           "apns-expiration": String(nowSec + 600),
+          ...(collapseId ? { "apns-collapse-id": collapseId } : {}),
           "content-type": "application/json",
         },
         body: apnsBody,

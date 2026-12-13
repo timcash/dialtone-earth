@@ -6,6 +6,7 @@ import {
 import { getOwnerEmail } from "./live.ts";
 import {
   CLI_PENDING_INDEX_PREFIX,
+  CLI_PENDING_ITEM_PREFIX,
   listActiveGrantsForChannels,
   listSigningKeysPublic,
   listVaultKeyServices,
@@ -1417,6 +1418,7 @@ export async function handlePlatformRoute({
         status: "pending",
         created_at: nowIso,
       });
+      await kv.put(`${CLI_PENDING_ITEM_PREFIX}${email}:${state}`, "1", { expirationTtl: 600 });
       const pendKey = `${CLI_PENDING_INDEX_PREFIX}${email}`;
       const existingPendRaw = await kv.get(pendKey);
       const existingPend: string[] = existingPendRaw ? ((JSON.parse(existingPendRaw) as string[]) || []) : [];
@@ -1482,6 +1484,7 @@ export async function handlePlatformRoute({
     if (normalizeEmail(rec.email) !== ident.email && !ident.isSuperuser) {
       return jsonResp({ error: "Forbidden: cannot decide CLI sign-in for another account" }, 403, securityHeaders);
     }
+    await kv.delete(`${CLI_PENDING_ITEM_PREFIX}${normalizeEmail(rec.email)}:${stateParam}`);
     const pendKey = `${CLI_PENDING_INDEX_PREFIX}${normalizeEmail(rec.email)}`;
     const existingPendRaw = await kv.get(pendKey);
     if (existingPendRaw) {
