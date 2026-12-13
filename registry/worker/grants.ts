@@ -5,6 +5,7 @@ import {
   type MagicLinkEnv,
   type SendEmailPayload,
 } from "./auth.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
 import { getOwnerEmail } from "./live.ts";
 import {
   isApnsConfigured,
@@ -1361,6 +1362,22 @@ async function commitGrantDecision(opts: {
   if (decision === "deny") {
     rec.status = "denied";
     await kv.put(`${GRANT_PREFIX}${rec.grant_id}`, JSON.stringify(rec), { expirationTtl: PICKUP_TTL_SEC });
+    await appendChannelLogEntries(
+      kv,
+      rec.channel,
+      [
+        {
+          level: "warn",
+          kind: "auth",
+          host: rec.node_name || "unknown",
+          plugin: "grants",
+          user: approver,
+          code: "GRANT_DENIED",
+          message: `Denied ${rec.grant_type} grant ${rec.grant_id} for ${rec.node_name} (${rec.scope})`,
+        },
+      ],
+      { nowIso },
+    );
     return { ok: true, status: "denied", rec };
   }
 
@@ -1471,6 +1488,24 @@ async function commitGrantDecision(opts: {
       if (!invRes.ok) {
         const errBody = await invRes.text().catch(() => "");
         await addPendingGrantId(kv, rec.grant_id);
+        await appendChannelLogEntries(
+          kv,
+          rec.channel,
+          [
+            {
+              level: "error",
+              kind: "error",
+              host: rec.node_name || "worker-edge",
+              plugin: "grants",
+              user: approver,
+              code: "GRANT_INVITE_ERROR",
+              http_status: invRes.status,
+              message: `Origin invite mint failed (HTTP ${invRes.status}) for ${rec.node_name} joining #${rec.channel}`,
+              detail: errBody.slice(0, 180) || undefined,
+            },
+          ],
+          { nowIso },
+        );
         return {
           ok: false,
           statusCode: 502,
@@ -1481,6 +1516,23 @@ async function commitGrantDecision(opts: {
       const inviteStr = String(invData.invite || invData.token || "").trim();
       if (!inviteStr.startsWith("dialtone-invite-v2:")) {
         await addPendingGrantId(kv, rec.grant_id);
+        await appendChannelLogEntries(
+          kv,
+          rec.channel,
+          [
+            {
+              level: "error",
+              kind: "error",
+              host: rec.node_name || "worker-edge",
+              plugin: "grants",
+              user: approver,
+              code: "GRANT_INVITE_INVALID",
+              http_status: 502,
+              message: `Origin invite mint returned invalid payload for ${rec.node_name} joining #${rec.channel}`,
+            },
+          ],
+          { nowIso },
+        );
         return {
           ok: false,
           statusCode: 502,
@@ -1505,10 +1557,29 @@ async function commitGrantDecision(opts: {
       }
     } catch (err) {
       await addPendingGrantId(kv, rec.grant_id);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await appendChannelLogEntries(
+        kv,
+        rec.channel,
+        [
+          {
+            level: "error",
+            kind: "error",
+            host: rec.node_name || "worker-edge",
+            plugin: "grants",
+            user: approver,
+            code: "GRANT_INVITE_UNREACHABLE",
+            http_status: 502,
+            message: `Origin invite bridge unreachable for ${rec.node_name} joining #${rec.channel}`,
+            detail: errMsg,
+          },
+        ],
+        { nowIso },
+      );
       return {
         ok: false,
         statusCode: 502,
-        error: `Origin invite bridge unreachable: ${err instanceof Error ? err.message : String(err)}`,
+        error: `Origin invite bridge unreachable: ${errMsg}`,
       };
     }
   }
@@ -1519,6 +1590,23 @@ async function commitGrantDecision(opts: {
       ? PICKUP_TTL_SEC
       : Math.max(PICKUP_TTL_SEC, rec.ttl_sec);
   await kv.put(`${GRANT_PREFIX}${rec.grant_id}`, JSON.stringify(rec), { expirationTtl: kvTtl });
+  await appendChannelLogEntries(
+    kv,
+    rec.channel,
+    [
+      {
+        level: "info",
+        kind: rec.grant_type === "channel_join" ? "install" : "auth",
+        host: rec.node_name || "unknown",
+        plugin: "grants",
+        user: approver,
+        code: "GRANT_APPROVED",
+        message: `Approved ${rec.grant_type} grant ${rec.grant_id} for ${rec.node_name} (${rec.scope})`,
+        detail: rec.reason || undefined,
+      },
+    ],
+    { nowIso },
+  );
 
   // Record nonsecret metadata in active channel grant index for /<channel>/admin.
   const idxKey = `${GRANT_ACTIVE_INDEX_PREFIX}${rec.channel}`;
@@ -2565,6 +2653,23 @@ export async function handleGrantsRoute(opts: {
     await kv.put(`${GRANT_PREFIX}${grantId}`, JSON.stringify(rec), { expirationTtl: PENDING_TTL_SEC });
     await kv.put(await clickTokenKvKey(clickToken), grantId, { expirationTtl: PENDING_TTL_SEC });
     await addPendingGrantId(kv, grantId);
+    await appendChannelLogEntries(
+      kv,
+      channel,
+      [
+        {
+          level: "info",
+          kind: grantType === "channel_join" ? "install" : "auth",
+          host: nodeName,
+          plugin: "grants",
+          user: nodeName,
+          code: "GRANT_REQUESTED",
+          message: `${nodeName} requested ${grantType} (${scope}) on #${channel}`,
+          detail: reason || undefined,
+        },
+      ],
+      { nowIso },
+    );
 
     // Determine target approver emails: site superuser + (for non-vault grants) channel admins.
     const ownerEmail = getOwnerEmail(env);

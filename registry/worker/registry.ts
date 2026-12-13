@@ -6,6 +6,7 @@ import {
   type UnifiedActor,
 } from "./agent-auth.ts";
 import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
 import { isPublicLiveHost } from "./live.ts";
 import {
   canReadRepo,
@@ -775,6 +776,17 @@ export async function handleRegistryRoute(
 
     await kv!.put(codeRepoKey(repo), JSON.stringify(existing));
     await addToIndex(kv!, CODE_INDEX_KEY, repo);
+    await appendChannelLogEntries(kv, "metal", [
+      {
+        level: "info",
+        kind: "event",
+        host: "worker-registry",
+        plugin: repo,
+        user: actorEmail || "system",
+        code: "CODE_PUSHED",
+        message: `Pushed ${repo}@${branch} (${sha.slice(0, 8)})${tag ? ` tag=${tag}` : ""}: ${subject}`,
+      },
+    ]);
 
     return jsonResp(
       {

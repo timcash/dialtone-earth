@@ -1229,12 +1229,120 @@ function renderScopedLogsHtml(opts: {
   checks: Array<{ check_id: string; status: string; duration_ms: number; test_id: string }>;
   singleLog?: { testId: string; text: string };
 }): string {
+  const chEnc = encodeURIComponent(opts.channel);
+  const liveLogsSection = opts.singleLog
+    ? ""
+    : `<section class="card" id="live-logs-card">
+  <h2>${escapeHtml(opts.channel.toUpperCase())} LIVE LOGS (LAZY-LOADED)</h2>
+  <p class="muted">Installs, errors, and events across hosts, plugins, and users. Queries lazily in pages of 30.</p>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin:10px 0">
+    <input id="log-q" type="search" placeholder="Search message, code, detail..." style="flex:1 1 200px;min-height:44px;padding:8px 10px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace">
+    <select id="log-host" style="min-height:44px;padding:8px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace"><option value="">All Hosts</option></select>
+    <select id="log-plugin" style="min-height:44px;padding:8px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace"><option value="">All Plugins</option></select>
+    <select id="log-user" style="min-height:44px;padding:8px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace"><option value="">All Users</option></select>
+    <select id="log-level" style="min-height:44px;padding:8px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace">
+      <option value="">All Levels</option><option value="error">ERROR</option><option value="warn">WARN</option><option value="info">INFO</option><option value="debug">DEBUG</option>
+    </select>
+    <select id="log-kind" style="min-height:44px;padding:8px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace">
+      <option value="">All Kinds</option><option value="install">INSTALL</option><option value="error">ERROR</option><option value="event">EVENT</option><option value="auth">AUTH</option><option value="plugin">PLUGIN</option><option value="video">VIDEO</option>
+    </select>
+    <select id="log-sort" style="min-height:44px;padding:8px;background:#111;color:#fff;border:1px solid #333;border-radius:8px;font-family:monospace">
+      <option value="ts_desc">Newest First</option><option value="ts_asc">Oldest First</option><option value="level_desc">Severity</option><option value="host_asc">Host A-Z</option><option value="plugin_asc">Plugin A-Z</option><option value="user_asc">User A-Z</option>
+    </select>
+    <label style="display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 10px;border:1px solid #333;border-radius:8px;font-size:12px"><input id="log-mesh" type="checkbox"> Include Mesh</label>
+    <button id="log-refresh" type="button" class="btn" style="min-height:44px">Query</button>
+  </div>
+  <div id="log-meta" class="muted" style="font-size:12px;margin-bottom:8px">Loading...</div>
+  <div class="table-wrap"><table class="mobile-cards"><thead><tr><th>TIME</th><th>LVL / KIND</th><th>HOST</th><th>PLUGIN</th><th>USER</th><th>MESSAGE</th></tr></thead><tbody id="log-tbody"><tr><td colspan="6" class="muted">Querying logs...</td></tr></tbody></table></div>
+  <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
+    <button id="log-more" type="button" class="btn" style="min-height:44px;display:none">Load More</button>
+  </div>
+</section>
+<script>
+(function(){
+  const apiBase = "/api/channels/${chEnc}/logs";
+  const qEl = document.getElementById("log-q");
+  const hostEl = document.getElementById("log-host");
+  const pluginEl = document.getElementById("log-plugin");
+  const userEl = document.getElementById("log-user");
+  const levelEl = document.getElementById("log-level");
+  const kindEl = document.getElementById("log-kind");
+  const sortEl = document.getElementById("log-sort");
+  const meshEl = document.getElementById("log-mesh");
+  const metaEl = document.getElementById("log-meta");
+  const tbody = document.getElementById("log-tbody");
+  const moreBtn = document.getElementById("log-more");
+  const refreshBtn = document.getElementById("log-refresh");
+  let nextCursor = null;
+  let loaded = [];
+  function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+  function syncSelect(el, label, values){
+    const cur = el.value;
+    el.innerHTML = '<option value="">' + label + '</option>' + (values||[]).map(v => '<option value="' + esc(v) + '">' + esc(v) + '</option>').join("");
+    if (cur) el.value = cur;
+  }
+  function renderRows(){
+    if (!loaded.length){
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="6" class="muted empty-cell">No matching logs.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = loaded.map(e => {
+      const lvlColor = e.level === "error" ? "#ff6b6b" : (e.level === "warn" ? "#ffd166" : "#4ade80");
+      const detail = e.detail ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(e.detail) + '</div>' : '';
+      const code = e.code ? '<code style="margin-right:6px">' + esc(e.code) + '</code>' : '';
+      return '<tr>' +
+        '<td data-label="TIME"><code>' + esc((e.ts||"").replace("T"," ").slice(0,19)) + '</code></td>' +
+        '<td data-label="LVL / KIND"><strong style="color:' + lvlColor + '">' + esc((e.level||"info").toUpperCase()) + '</strong> <span class="muted">' + esc((e.kind||"event").toUpperCase()) + '</span></td>' +
+        '<td data-label="HOST"><code>' + esc(e.host || e.source) + '</code></td>' +
+        '<td data-label="PLUGIN"><code>' + esc(e.plugin || e.component) + '</code></td>' +
+        '<td data-label="USER">' + esc(e.user || e.actor || "system") + '</td>' +
+        '<td data-label="MESSAGE">' + code + esc(e.message) + detail + '</td>' +
+      '</tr>';
+    }).join("");
+  }
+  async function fetchPage(append){
+    const p = new URLSearchParams();
+    p.set("limit", "30");
+    p.set("sort", sortEl.value || "ts_desc");
+    p.set("include_facets", append ? "0" : "1");
+    if (append && nextCursor) p.set("cursor", nextCursor);
+    if (qEl.value.trim()) p.set("q", qEl.value.trim());
+    if (hostEl.value) p.set("host", hostEl.value);
+    if (pluginEl.value) p.set("plugin", pluginEl.value);
+    if (userEl.value) p.set("user", userEl.value);
+    if (levelEl.value) p.set("level", levelEl.value);
+    if (kindEl.value) p.set("kind", kindEl.value);
+    if (meshEl.checked) p.set("include_mesh", "1");
+    metaEl.textContent = "Querying...";
+    const r = await fetch(apiBase + "?" + p.toString(), { credentials: "same-origin" });
+    if (!r.ok){ metaEl.textContent = "Query failed (HTTP " + r.status + ")"; return; }
+    const d = await r.json();
+    if (!append && d.facets){
+      syncSelect(hostEl, "All Hosts", d.facets.hosts);
+      syncSelect(pluginEl, "All Plugins", d.facets.plugins);
+      syncSelect(userEl, "All Users", d.facets.users);
+    }
+    loaded = append ? loaded.concat(d.entries || []) : (d.entries || []);
+    nextCursor = d.next_cursor || null;
+    moreBtn.style.display = d.has_more ? "inline-block" : "none";
+    metaEl.textContent = "Showing " + loaded.length + " of " + d.matched + " matched (" + d.total + " total in #${escapeHtml(opts.channel)})";
+    renderRows();
+  }
+  [hostEl, pluginEl, userEl, levelEl, kindEl, sortEl, meshEl].forEach(el => el.addEventListener("change", () => fetchPage(false)));
+  refreshBtn.addEventListener("click", () => fetchPage(false));
+  moreBtn.addEventListener("click", () => fetchPage(true));
+  let t = null;
+  qEl.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => fetchPage(false), 250); });
+  fetchPage(false);
+})();
+</script>`;
+
   const body = opts.singleLog
-    ? `<section class="card"><h2>LOG // ${escapeHtml(opts.singleLog.testId)}</h2><p><a class="link" href="/${encodeURIComponent(opts.channel)}/logs">All logs</a></p><pre>${escapeHtml(opts.singleLog.text)}</pre></section>`
-    : `<section class="card"><h2>${escapeHtml(opts.channel.toUpperCase())} LOGS &amp; TEST RUNS</h2><div class="table-wrap"><table class="mobile-cards"><thead><tr><th>STATUS</th><th>CHECK</th><th>DURATION</th><th>LOG</th></tr></thead><tbody>${
+    ? `<section class="card"><h2>LOG // ${escapeHtml(opts.singleLog.testId)}</h2><p><a class="link" href="/${chEnc}/logs">All logs</a></p><pre>${escapeHtml(opts.singleLog.text)}</pre></section>`
+    : `${liveLogsSection}<section class="card"><h2>${escapeHtml(opts.channel.toUpperCase())} TEST RUNS</h2><div class="table-wrap"><table class="mobile-cards"><thead><tr><th>STATUS</th><th>CHECK</th><th>DURATION</th><th>LOG</th></tr></thead><tbody>${
         opts.checks
           .map(
-            (c) => `<tr><td data-label="STATUS">${escapeHtml(c.status.toUpperCase())}</td><td data-label="CHECK"><code>${escapeHtml(c.check_id)}</code></td><td data-label="DURATION">${c.duration_ms}ms</td><td data-label="LOG"><a class="link" href="/${encodeURIComponent(opts.channel)}/logs/${encodeURIComponent(c.test_id)}"><code>${escapeHtml(c.test_id.slice(0, 12))}</code></a></td></tr>`,
+            (c) => `<tr><td data-label="STATUS">${escapeHtml(c.status.toUpperCase())}</td><td data-label="CHECK"><code>${escapeHtml(c.check_id)}</code></td><td data-label="DURATION">${c.duration_ms}ms</td><td data-label="LOG"><a class="link" href="/${chEnc}/logs/${encodeURIComponent(c.test_id)}"><code>${escapeHtml(c.test_id.slice(0, 12))}</code></a></td></tr>`,
           )
           .join("") || '<tr class="empty-row"><td colspan="4" class="muted empty-cell">No test logs stored in R2 yet.</td></tr>'
       }</tbody></table></div></section>`;
@@ -1243,7 +1351,7 @@ function renderScopedLogsHtml(opts: {
 <title>${escapeHtml(opts.channel)} Logs | dialtone.earth</title>
 <style>${PLATFORM_RESPONSIVE_CSS}</style></head><body>
 <header><div class="brand-bar"><strong>DIALTONE.EARTH // ${escapeHtml(opts.channel.toUpperCase())} LOGS</strong> <span class="brand-meta">(${escapeHtml(opts.actorEmail)})</span></div>
-<nav><a class="link" href="/${encodeURIComponent(opts.channel)}/admin">Admin</a><a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/deployments">Deployments</a></nav></header>
+<nav><a class="link" href="/${chEnc}/admin">Admin</a><a class="link" href="/dialtone/code">Code</a><a class="link" href="/dialtone/deployments">Deployments</a></nav></header>
 <main>${body}</main>
 ${renderPlatformBottomBar(opts.channel, opts.actorEmail)}
 </body></html>`;

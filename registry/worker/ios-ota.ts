@@ -1,4 +1,5 @@
 import type { KvNamespaceBinding } from "./auth.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
 import { isSiteSuperuser, loadRbacState, normalizeEmail, type RbacEnv } from "./rbac.ts";
 import type { R2BucketBinding } from "./registry.ts";
 
@@ -197,6 +198,24 @@ export async function handleIosOtaRoute(opts: {
       updated_by: email,
     };
     await kv.put(OTA_LATEST_KV_KEY, JSON.stringify(record));
+    await appendChannelLogEntries(
+      kv,
+      "metal",
+      [
+        {
+          level: "info",
+          kind: "install",
+          host: "worker-ota",
+          plugin: "dialtone-ios",
+          user: email,
+          code: "OTA_UPLOADED",
+          message: `Published iOS OTA ${record.bundle_id} Build ${record.build_number} (${(record.bytes / 1024 / 1024).toFixed(1)} MB)`,
+          detail: record.notes || undefined,
+          http_status: 200,
+        },
+      ],
+      { nowIso },
+    );
 
     const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(downloadToken)}`;
     const installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
@@ -297,7 +316,6 @@ export async function handleIosOtaRoute(opts: {
   }
 
   const OTA_PROGRESS_KV_KEY = "ios:ota:progress:v1";
-  const METAL_LOGS_KV_KEY = "channel:logs:v1:metal";
 
   interface IosOtaProgress {
     last_manifest_at?: string;
@@ -329,28 +347,23 @@ export async function handleIosOtaRoute(opts: {
     const next: IosOtaProgress = { ...prev, ...patch };
     await kv.put(OTA_PROGRESS_KV_KEY, JSON.stringify(next), { expirationTtl: 86400 });
     if (logItem) {
-      try {
-        const rawLogs = await kv.get(METAL_LOGS_KV_KEY);
-        const parsed = rawLogs ? (JSON.parse(rawLogs) as unknown[]) : [];
-        const list = Array.isArray(parsed) ? parsed : [];
-        const entry = {
-          id: `log_${randomTokenHex(6)}`,
-          ts: nowIso,
-          channel: "metal",
-          level: logItem.level,
-          source: "worker-ota",
-          component: "ota",
-          actor: email || "itunesstored",
-          message: logItem.message,
-          ...(logItem.http_status ? { http_status: logItem.http_status } : {}),
-          code: logItem.code,
-        };
-        await kv.put(METAL_LOGS_KV_KEY, JSON.stringify([entry, ...list].slice(0, 250)), {
-          expirationTtl: 7 * 86400,
-        });
-      } catch {
-        // Never fail an OTA download because of log bookkeeping.
-      }
+      await appendChannelLogEntries(
+        kv,
+        "metal",
+        [
+          {
+            level: logItem.level,
+            kind: logItem.level === "error" ? "error" : "install",
+            host: "worker-ota",
+            plugin: "dialtone-ios",
+            user: email || "itunesstored",
+            code: logItem.code,
+            message: logItem.message,
+            http_status: logItem.http_status,
+          },
+        ],
+        { nowIso },
+      );
     }
   };
 
@@ -392,7 +405,9 @@ export async function handleIosOtaRoute(opts: {
       );
       return jsonResp({ ok: false, error: "Invalid or expired OTA manifest token" }, 403, securityHeaders);
     }
-    const ipaUrl = `${url.origin}/api/ios/ota/Dialtone.ipa?tok=${encodeURIComponent(rec.download_token)}`;
+    // Unique attempt nonce prevents iOS itunesstored from skipping re-download on retry.
+    const attemptNonce = randomTokenHex(4);
+    const ipaUrl = `${url.origin}/api/ios/ota/Dialtone.ipa?tok=${encodeURIComponent(rec.download_token)}&b=${rec.build_number}&attempt=${attemptNonce}`;
     const plist = buildOtaManifestPlist({
       ipaUrl,
       bundleId: rec.bundle_id,

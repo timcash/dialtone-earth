@@ -5,6 +5,14 @@ import {
 } from "./agent-auth.ts";
 import type { KvNamespaceBinding } from "./auth.ts";
 import {
+  appendChannelLogEntries,
+  filterSortPaginateLogs,
+  loadChannelLogs as loadStoredChannelLogs,
+  normalizeStoredLogRecord,
+  type ChannelLogInput,
+  type ChannelLogRecord,
+} from "./channel-logs.ts";
+import {
   canViewChannel,
   isSiteSuperuser,
   loadRbacState,
@@ -13,6 +21,8 @@ import {
   type RbacEnv,
   type RbacState,
 } from "./rbac.ts";
+
+export type { ChannelLogRecord };
 
 export type VideoPriorityTier = "control" | "operator" | "audience";
 export type VideoRouteMode = "direct_p2p" | "direct_p2p_or_relay" | "cloudflare_moq_relay";
@@ -126,26 +136,10 @@ export interface VideoControlEnv extends RbacEnv {
   MESH_ORIGIN_TOKEN?: string;
 }
 
-export interface ChannelLogRecord {
-  id: string;
-  ts: string;
-  channel: string;
-  level: "debug" | "info" | "warn" | "error";
-  source: string;
-  component: string;
-  actor?: string;
-  message: string;
-  http_status?: number;
-  code?: string;
-  detail?: string;
-}
-
 const CONTROL_LEASE_PREFIX = "channel:control:lease:v1:";
 const VIDEO_GOV_PREFIX = "channel:video:gov:v1:";
 const ROBOT_CHAT_LOG_PREFIX = "channel:robotchat:log:v1:";
 const ROBOT_ESTOP_PREFIX = "channel:robotchat:estop:v1:";
-const CHANNEL_LOGS_PREFIX = "channel:logs:v1:";
-const MAX_CHANNEL_LOGS = 200;
 const MAX_CHAT_HISTORY = 50;
 const DEFAULT_LEASE_TTL_SEC = 900;
 const MAX_LEASE_TTL_SEC = 3600;
@@ -701,124 +695,93 @@ export async function handleVideoControlRoute(opts: {
   const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowMs).toISOString();
 
-  const sanitizeLogText = (raw: unknown, maxLen: number): string => {
-    const s = String(raw ?? "")
-      .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
-      .replace(/dtcli_[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
-      .replace(/authsec1_[A-Za-z0-9._-]+/g, "[REDACTED_KEY]")
-      .replace(/tok=[A-Za-z0-9._-]+/gi, "tok=[REDACTED]")
-      .trim();
-    return s.length > maxLen ? s.slice(0, maxLen) : s;
+  const loadChannelLogs = async (): Promise<ChannelLogRecord[]> => {
+    return loadStoredChannelLogs(kv, channel);
   };
 
-  const loadChannelLogs = async (): Promise<ChannelLogRecord[]> => {
-    if (!kv) return [];
-    const raw = await kv.get(`${CHANNEL_LOGS_PREFIX}${channel}`);
-    if (!raw) return [];
+  const appendChannelLogs = async (items: ChannelLogInput[]): Promise<ChannelLogRecord[]> => {
+    return appendChannelLogEntries(kv, channel, items, {
+      host: "worker-edge",
+      plugin: "core",
+      user: email,
+      nowIso,
+    });
+  };
+
+  // Lazy-load recent mesh gossip channel logs from the origin node only when queried with include_mesh=1.
+  const loadLiveMeshLogsOnDemand = async (): Promise<ChannelLogRecord[]> => {
+    if (!env.METAL_ORIGIN) return [];
     try {
-      const parsed = JSON.parse(raw) as ChannelLogRecord[];
-      return Array.isArray(parsed) ? parsed : [];
+      const originBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+      const headers = new Headers({ Accept: "application/json" });
+      if (env.MESH_ORIGIN_TOKEN) headers.set("Authorization", `Bearer ${env.MESH_ORIGIN_TOKEN}`);
+      const resp = await env.METAL_ORIGIN.fetch(`${originBase}/api/origin/state`, {
+        method: "GET",
+        headers,
+      });
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as {
+        channel_logs?: Array<{
+          id?: string;
+          hlc_ms?: number;
+          author_node?: string;
+          source?: string;
+          kind?: string;
+          level?: string;
+          message?: string;
+        }>;
+      };
+      if (!Array.isArray(data.channel_logs)) return [];
+      return data.channel_logs
+        .filter((e) => typeof e.message === "string" && e.message.trim().length > 0)
+        .map((e) =>
+          normalizeStoredLogRecord(
+            {
+              id: e.id || `mesh_${randomHex(5)}`,
+              ts:
+                typeof e.hlc_ms === "number" && e.hlc_ms > 0
+                  ? new Date(e.hlc_ms).toISOString()
+                  : nowIso,
+              channel,
+              level: (e.level as ChannelLogRecord["level"]) || "info",
+              kind: (e.kind as ChannelLogRecord["kind"]) || "event",
+              host: e.author_node || hostNode,
+              plugin: e.source || "mesh",
+              user: e.author_node || "mesh",
+              message: e.message || "",
+              code: "MESH_LOG",
+            },
+            channel,
+          ),
+        );
     } catch {
       return [];
     }
   };
 
-  const appendChannelLogs = async (
-    items: Array<{
-      level?: string;
-      source?: string;
-      component?: string;
-      message?: string;
-      http_status?: number;
-      code?: string;
-      detail?: string;
-    }>,
-  ): Promise<ChannelLogRecord[]> => {
-    if (!kv || items.length === 0) return [];
-    const prev = await loadChannelLogs();
-    const added: ChannelLogRecord[] = [];
-    for (const item of items.slice(0, 25)) {
-      const msg = sanitizeLogText(item.message, 400);
-      if (!msg) continue;
-      const rawLvl = String(item.level || "info").trim().toLowerCase();
-      const level: ChannelLogRecord["level"] =
-        rawLvl === "error" || rawLvl === "err"
-          ? "error"
-          : rawLvl === "warn" || rawLvl === "warning"
-            ? "warn"
-            : rawLvl === "debug"
-              ? "debug"
-              : "info";
-      const rec: ChannelLogRecord = {
-        id: `log_${randomHex(6)}`,
-        ts: nowIso,
-        channel,
-        level,
-        source: sanitizeLogText(item.source || "client", 48) || "client",
-        component: sanitizeLogText(item.component || "app", 48) || "app",
-        actor: email,
-        message: msg,
-        ...(typeof item.http_status === "number" && Number.isFinite(item.http_status)
-          ? { http_status: Math.trunc(item.http_status) }
-          : {}),
-        ...(item.code ? { code: sanitizeLogText(item.code, 64) } : {}),
-        ...(item.detail ? { detail: sanitizeLogText(item.detail, 500) } : {}),
-      };
-      added.push(rec);
-    }
-    if (added.length === 0) return prev;
-    const next = [...added.reverse(), ...prev].slice(0, MAX_CHANNEL_LOGS);
-    await kv.put(`${CHANNEL_LOGS_PREFIX}${channel}`, JSON.stringify(next));
-    return added;
-  };
-
-  // 0. Centralized Diagnostic & Error Logs API: GET & POST /api/channels/<ch>/logs (queried by `dialtone logs`)
+  // 0. Centralized Lazy-Loaded Diagnostic, Install & Event Logs API:
+  //    GET  /api/channels/<ch>/logs?q=&host=&plugin=&user=&level=&kind=&sort=&limit=30&cursor=0&include_facets=1&include_mesh=0
+  //    POST /api/channels/<ch>/logs
   if (subroute === "logs") {
     if (request.method === "GET" || request.method === "HEAD") {
-      const all = await loadChannelLogs();
-      const levelFilter = (url.searchParams.get("level") || "").trim().toLowerCase();
-      const compFilter = (url.searchParams.get("component") || "").trim().toLowerCase();
-      const srcFilter = (url.searchParams.get("source") || "").trim().toLowerCase();
-      const limitRaw = Number(url.searchParams.get("limit") || "50");
-      const limit = Math.max(1, Math.min(MAX_CHANNEL_LOGS, Number.isFinite(limitRaw) ? Math.trunc(limitRaw) : 50));
-      const filtered = all
-        .filter((e) => {
-          if (levelFilter && e.level !== levelFilter) return false;
-          if (compFilter && !e.component.toLowerCase().includes(compFilter)) return false;
-          if (srcFilter && !e.source.toLowerCase().includes(srcFilter)) return false;
-          return true;
-        })
-        .slice(0, limit);
-      return jsonResp(
-        {
-          ok: true,
-          channel,
-          total: all.length,
-          count: filtered.length,
-          entries: filtered,
-        },
-        200,
-        securityHeaders,
-      );
+      let all = await loadChannelLogs();
+      if (url.searchParams.get("include_mesh") === "1") {
+        const meshLogs = await loadLiveMeshLogsOnDemand();
+        if (meshLogs.length > 0) {
+          const seen = new Set(all.map((e) => e.id));
+          all = [...all, ...meshLogs.filter((m) => !seen.has(m.id))];
+        }
+      }
+      const result = filterSortPaginateLogs({
+        channel,
+        all,
+        searchParams: url.searchParams,
+      });
+      return jsonResp(result, 200, securityHeaders);
     }
     if (request.method === "POST") {
-      const body = (await request.json().catch(() => ({}))) as {
-        entries?: Array<{
-          level?: string;
-          source?: string;
-          component?: string;
-          message?: string;
-          http_status?: number;
-          code?: string;
-          detail?: string;
-        }>;
-        level?: string;
-        source?: string;
-        component?: string;
-        message?: string;
-        http_status?: number;
-        code?: string;
-        detail?: string;
+      const body = (await request.json().catch(() => ({}))) as ChannelLogInput & {
+        entries?: ChannelLogInput[];
       };
       const list = Array.isArray(body.entries)
         ? body.entries
