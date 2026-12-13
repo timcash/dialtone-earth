@@ -251,3 +251,136 @@ test("robot-chat proxies live Claude + MHS feed and prompts through METAL_ORIGIN
   assert.equal(chatJson.feed_entries.length, 3);
 });
 
+test("channel diagnostic logs ingest, redact tokens, filter by component/level, and record video failures", async () => {
+  const kv = makeMemoryKv();
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    OWNER_EMAIL: "timcash@gmail.com",
+  };
+  const postUrl = new URL("https://dialtone.earth/api/channels/metal/logs");
+  const postRes = await handleVideoControlRoute({
+    request: new Request(postUrl.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        level: "error",
+        source: "ios-b23",
+        component: "video",
+        http_status: 502,
+        code: "FRAME_DECODE_FAIL",
+        message: "Video failed with Bearer secret_abc123 and dtcli_xyz999",
+      }),
+    }),
+    url: postUrl,
+    env: env as any,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+    nowMs: 1_797_100_000_000,
+  });
+  assert.ok(postRes);
+  assert.equal(postRes.status, 200);
+
+  const getUrl = new URL("https://dialtone.earth/api/channels/metal/logs?level=error&component=video");
+  const getRes = await handleVideoControlRoute({
+    request: new Request(getUrl.toString(), { method: "GET" }),
+    url: getUrl,
+    env: env as any,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+    nowMs: 1_797_100_001_000,
+  });
+  assert.ok(getRes);
+  assert.equal(getRes.status, 200);
+  const json = (await getRes.json()) as any;
+  assert.equal(json.count, 1);
+  assert.equal(json.entries[0].component, "video");
+  assert.equal(json.entries[0].http_status, 502);
+  assert.doesNotMatch(json.entries[0].message, /secret_abc123|dtcli_xyz999/);
+  assert.match(json.entries[0].message, /\[REDACTED\]/);
+});
+
+test("iOS 1-tap OTA upload, latest, manifest.plist, and Dialtone.ipa capability token gating", async () => {
+  const { handleIosOtaRoute } = await import("../worker/ios-ota.ts");
+  const kv = makeMemoryKv();
+  const r2Store = new Map<string, Uint8Array>();
+  const r2 = {
+    async put(key: string, value: ArrayBuffer | Uint8Array) {
+      r2Store.set(key, value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value));
+    },
+    async get(key: string) {
+      const b = r2Store.get(key);
+      if (!b) return null;
+      return {
+        async arrayBuffer() {
+          return b.slice().buffer;
+        },
+      };
+    },
+  };
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+    OWNER_EMAIL: "timcash@gmail.com",
+  };
+  const fakeIpa = new Uint8Array(2048);
+  fakeIpa[0] = 0x50;
+  fakeIpa[1] = 0x4b;
+
+  const upUrl = new URL("https://dialtone.earth/api/ios/ota/upload");
+  const upRes = await handleIosOtaRoute({
+    request: new Request(upUrl.toString(), {
+      method: "PUT",
+      headers: {
+        "X-Dialtone-Build": "23",
+        "X-Dialtone-Version": "2.0.0",
+        "X-Dialtone-Notes": "Live video fix + dialtone logs + OTA",
+      },
+      body: fakeIpa,
+    }),
+    url: upUrl,
+    env: env as any,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+  });
+  assert.ok(upRes);
+  assert.equal(upRes.status, 200);
+  const upJson = (await upRes.json()) as any;
+  assert.equal(upJson.build_number, 23);
+  assert.match(upJson.install_url, /^itms-services:\/\/\?action=download-manifest&url=/);
+
+  const badManifest = await handleIosOtaRoute({
+    request: new Request("https://dialtone.earth/api/ios/ota/manifest.plist?tok=wrong"),
+    url: new URL("https://dialtone.earth/api/ios/ota/manifest.plist?tok=wrong"),
+    env: env as any,
+    actorEmail: "",
+    securityHeaders: {},
+  });
+  assert.equal(badManifest?.status, 403);
+
+  const manifestUrl = new URL(upJson.manifest_url);
+  const okManifest = await handleIosOtaRoute({
+    request: new Request(manifestUrl.toString()),
+    url: manifestUrl,
+    env: env as any,
+    actorEmail: "",
+    securityHeaders: {},
+  });
+  assert.equal(okManifest?.status, 200);
+  const plist = await okManifest!.text();
+  assert.match(plist, /earth\.dialtone\.tasks/);
+  assert.match(plist, /2\.0\.0\.23/);
+
+  const tok = manifestUrl.searchParams.get("tok")!;
+  const ipaUrl = new URL(`https://dialtone.earth/api/ios/ota/Dialtone.ipa?tok=${tok}`);
+  const okIpa = await handleIosOtaRoute({
+    request: new Request(ipaUrl.toString()),
+    url: ipaUrl,
+    env: env as any,
+    actorEmail: "",
+    securityHeaders: {},
+  });
+  assert.equal(okIpa?.status, 200);
+  const gotBytes = new Uint8Array(await okIpa!.arrayBuffer());
+  assert.equal(gotBytes.byteLength, 2048);
+});
+

@@ -126,10 +126,26 @@ export interface VideoControlEnv extends RbacEnv {
   MESH_ORIGIN_TOKEN?: string;
 }
 
+export interface ChannelLogRecord {
+  id: string;
+  ts: string;
+  channel: string;
+  level: "debug" | "info" | "warn" | "error";
+  source: string;
+  component: string;
+  actor?: string;
+  message: string;
+  http_status?: number;
+  code?: string;
+  detail?: string;
+}
+
 const CONTROL_LEASE_PREFIX = "channel:control:lease:v1:";
 const VIDEO_GOV_PREFIX = "channel:video:gov:v1:";
 const ROBOT_CHAT_LOG_PREFIX = "channel:robotchat:log:v1:";
 const ROBOT_ESTOP_PREFIX = "channel:robotchat:estop:v1:";
+const CHANNEL_LOGS_PREFIX = "channel:logs:v1:";
+const MAX_CHANNEL_LOGS = 200;
 const MAX_CHAT_HISTORY = 50;
 const DEFAULT_LEASE_TTL_SEC = 900;
 const MAX_LEASE_TTL_SEC = 3600;
@@ -640,7 +656,7 @@ export async function handleVideoControlRoute(opts: {
   const { request, url, env, securityHeaders } = opts;
   const path = url.pathname;
   const match =
-    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/([a-z0-9._-]+)\/(start|stop|restart|logs))?)$/.exec(
+    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/(control(?:\/(claim|release|heartbeat))?|video\/ticket|robot-chat\/(state|chat|estop)|cameras(?:\/([a-z0-9._-]+)\/frame\.jpg)?|agents(?:\/([a-z0-9._-]+)\/(start|stop|restart|logs))?|logs)$/.exec(
       path,
     );
   if (!match) return null;
@@ -684,6 +700,139 @@ export async function handleVideoControlRoute(opts: {
   const nowMs = opts.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowMs).toISOString();
+
+  const sanitizeLogText = (raw: unknown, maxLen: number): string => {
+    const s = String(raw ?? "")
+      .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+      .replace(/dtcli_[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
+      .replace(/authsec1_[A-Za-z0-9._-]+/g, "[REDACTED_KEY]")
+      .replace(/tok=[A-Za-z0-9._-]+/gi, "tok=[REDACTED]")
+      .trim();
+    return s.length > maxLen ? s.slice(0, maxLen) : s;
+  };
+
+  const loadChannelLogs = async (): Promise<ChannelLogRecord[]> => {
+    if (!kv) return [];
+    const raw = await kv.get(`${CHANNEL_LOGS_PREFIX}${channel}`);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as ChannelLogRecord[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const appendChannelLogs = async (
+    items: Array<{
+      level?: string;
+      source?: string;
+      component?: string;
+      message?: string;
+      http_status?: number;
+      code?: string;
+      detail?: string;
+    }>,
+  ): Promise<ChannelLogRecord[]> => {
+    if (!kv || items.length === 0) return [];
+    const prev = await loadChannelLogs();
+    const added: ChannelLogRecord[] = [];
+    for (const item of items.slice(0, 25)) {
+      const msg = sanitizeLogText(item.message, 400);
+      if (!msg) continue;
+      const rawLvl = String(item.level || "info").trim().toLowerCase();
+      const level: ChannelLogRecord["level"] =
+        rawLvl === "error" || rawLvl === "err"
+          ? "error"
+          : rawLvl === "warn" || rawLvl === "warning"
+            ? "warn"
+            : rawLvl === "debug"
+              ? "debug"
+              : "info";
+      const rec: ChannelLogRecord = {
+        id: `log_${randomHex(6)}`,
+        ts: nowIso,
+        channel,
+        level,
+        source: sanitizeLogText(item.source || "client", 48) || "client",
+        component: sanitizeLogText(item.component || "app", 48) || "app",
+        actor: email,
+        message: msg,
+        ...(typeof item.http_status === "number" && Number.isFinite(item.http_status)
+          ? { http_status: Math.trunc(item.http_status) }
+          : {}),
+        ...(item.code ? { code: sanitizeLogText(item.code, 64) } : {}),
+        ...(item.detail ? { detail: sanitizeLogText(item.detail, 500) } : {}),
+      };
+      added.push(rec);
+    }
+    if (added.length === 0) return prev;
+    const next = [...added.reverse(), ...prev].slice(0, MAX_CHANNEL_LOGS);
+    await kv.put(`${CHANNEL_LOGS_PREFIX}${channel}`, JSON.stringify(next));
+    return added;
+  };
+
+  // 0. Centralized Diagnostic & Error Logs API: GET & POST /api/channels/<ch>/logs (queried by `dialtone logs`)
+  if (subroute === "logs") {
+    if (request.method === "GET" || request.method === "HEAD") {
+      const all = await loadChannelLogs();
+      const levelFilter = (url.searchParams.get("level") || "").trim().toLowerCase();
+      const compFilter = (url.searchParams.get("component") || "").trim().toLowerCase();
+      const srcFilter = (url.searchParams.get("source") || "").trim().toLowerCase();
+      const limitRaw = Number(url.searchParams.get("limit") || "50");
+      const limit = Math.max(1, Math.min(MAX_CHANNEL_LOGS, Number.isFinite(limitRaw) ? Math.trunc(limitRaw) : 50));
+      const filtered = all
+        .filter((e) => {
+          if (levelFilter && e.level !== levelFilter) return false;
+          if (compFilter && !e.component.toLowerCase().includes(compFilter)) return false;
+          if (srcFilter && !e.source.toLowerCase().includes(srcFilter)) return false;
+          return true;
+        })
+        .slice(0, limit);
+      return jsonResp(
+        {
+          ok: true,
+          channel,
+          total: all.length,
+          count: filtered.length,
+          entries: filtered,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+    if (request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        entries?: Array<{
+          level?: string;
+          source?: string;
+          component?: string;
+          message?: string;
+          http_status?: number;
+          code?: string;
+          detail?: string;
+        }>;
+        level?: string;
+        source?: string;
+        component?: string;
+        message?: string;
+        http_status?: number;
+        code?: string;
+        detail?: string;
+      };
+      const list = Array.isArray(body.entries)
+        ? body.entries
+        : body.message
+          ? [body]
+          : [];
+      if (list.length === 0) {
+        return jsonResp({ ok: false, error: "message or entries[] is required" }, 400, securityHeaders);
+      }
+      const added = await appendChannelLogs(list);
+      return jsonResp({ ok: true, channel, accepted: added.length, entries: added }, 200, securityHeaders);
+    }
+    return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+  }
 
   // 0a. Symmetrical Cameras API: GET /api/channels/<ch>/cameras & /cameras/<camId>/frame.jpg
   if (subroute === "cameras" || subroute.startsWith("cameras/")) {
@@ -838,11 +987,12 @@ export async function handleVideoControlRoute(opts: {
             method: "GET",
             headers: { Accept: "image/jpeg" },
           });
-          if (upstream.ok && (upstream.headers.get("Content-Type") || "").includes("image/")) {
+          const upCT = upstream.headers.get("Content-Type") || "";
+          if (upstream.ok && upCT.includes("image/")) {
             return new Response(upstream.body, {
               status: 200,
               headers: {
-                "Content-Type": upstream.headers.get("Content-Type") || "image/jpeg",
+                "Content-Type": upCT || "image/jpeg",
                 "Cache-Control": "no-store",
                 "X-Dialtone-Camera": mappedId,
                 "X-Dialtone-Host": hostNode,
@@ -851,8 +1001,28 @@ export async function handleVideoControlRoute(opts: {
               },
             });
           }
-        } catch {
-          // Fallback to structured route ticket metadata when direct origin bridge is offline
+          await appendChannelLogs([
+            {
+              level: "error",
+              source: "worker",
+              component: "video",
+              http_status: upstream.status,
+              code: "VIDEO_UPSTREAM_INVALID",
+              message: `Video upstream returned HTTP ${upstream.status} (${upCT || "no content-type"}) for cam=${mappedId}`,
+              detail: `path=${upstreamBasePath}${qsSuffix} host=${hostNode}`,
+            },
+          ]).catch(() => {});
+        } catch (err) {
+          await appendChannelLogs([
+            {
+              level: "error",
+              source: "worker",
+              component: "video",
+              code: "VIDEO_UPSTREAM_UNREACHABLE",
+              message: `Video upstream fetch failed for cam=${mappedId}`,
+              detail: err instanceof Error ? err.message : String(err),
+            },
+          ]).catch(() => {});
         }
       }
 

@@ -10,6 +10,9 @@ import (
 	"flag"
 	"fmt"
 	"html"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/url"
@@ -714,35 +717,57 @@ func (s *cloudOriginServer) proxyVideoRoute(w http.ResponseWriter, r *http.Reque
 	target := s.cfg.VideoOrigin + cacheKey
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid video upstream URL"})
-		return
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Local video link upstream unavailable"})
-		return
-	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if err != nil {
-		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Failed reading video upstream"})
-		return
-	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		if strings.HasSuffix(upstreamPath, ".jpg") {
-			ct = "image/jpeg"
-		} else {
-			ct = "application/json; charset=utf-8"
+	expectImage := strings.HasSuffix(upstreamPath, ".jpg")
+	expectJSON := strings.HasSuffix(upstreamPath, ".json")
+	var status int
+	var ct string
+	var body []byte
+	sourceTag := "primary"
+
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil); err == nil {
+		if resp, err := s.httpClient.Do(req); err == nil {
+			rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+			resp.Body.Close()
+			if readErr == nil {
+				rawCT := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+				validPrimary := resp.StatusCode == http.StatusOK && len(rawBody) > 0 &&
+					(!expectImage || strings.Contains(rawCT, "image/")) &&
+					(!expectJSON || strings.Contains(rawCT, "json"))
+				if validPrimary {
+					status = resp.StatusCode
+					ct = resp.Header.Get("Content-Type")
+					if ct == "" {
+						if expectImage {
+							ct = "image/jpeg"
+						} else {
+							ct = "application/json; charset=utf-8"
+						}
+					}
+					body = rawBody
+				}
+			}
 		}
 	}
-	if resp.StatusCode == http.StatusOK && cacheTTL > 0 && len(body) > 0 {
+
+	if len(body) == 0 {
+		fbStatus, fbCT, fbBody, ok := s.serveWatchPortsVideoFallback(ctx, upstreamPath)
+		if !ok {
+			writeCloudJSON(w, http.StatusBadGateway, map[string]string{
+				"error": "Video upstream unavailable on both primary origin and local watch ports 9731-9735",
+			})
+			return
+		}
+		status = fbStatus
+		ct = fbCT
+		body = fbBody
+		sourceTag = "watch-ports-9731-9735"
+	}
+
+	if status == http.StatusOK && cacheTTL > 0 && len(body) > 0 {
 		s.videoMu.Lock()
 		s.videoCache[cacheKey] = cachedVideoResponse{
-			status:      resp.StatusCode,
+			status:      status,
 			contentType: ct,
 			body:        body,
 			fetchedAt:   time.Now(),
@@ -754,10 +779,181 @@ func (s *cloudOriginServer) proxyVideoRoute(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Dialtone-Video-Cache", "miss")
-	w.WriteHeader(resp.StatusCode)
+	w.Header().Set("X-Dialtone-Video-Source", sourceTag)
+	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
+}
+
+func (s *cloudOriginServer) fetchWatchPortFrame(ctx context.Context, camNum int) ([]byte, bool) {
+	port := 9730 + camNum
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/frame.jpg", port), nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "image/") {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil || len(data) < 256 {
+		return nil, false
+	}
+	return data, true
+}
+
+func blitScaledNearest(dst *image.RGBA, dstRect image.Rectangle, src image.Image) {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	dw, dh := dstRect.Dx(), dstRect.Dy()
+	if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+		return
+	}
+	for y := 0; y < dh; y++ {
+		sy := sb.Min.Y + (y*sh)/dh
+		for x := 0; x < dw; x++ {
+			sx := sb.Min.X + (x*sw)/dw
+			dst.Set(dstRect.Min.X+x, dstRect.Min.Y+y, src.At(sx, sy))
+		}
+	}
+}
+
+func (s *cloudOriginServer) serveWatchPortsVideoFallback(ctx context.Context, upstreamPath string) (int, string, []byte, bool) {
+	if upstreamPath == "/cameras.json" {
+		type camDesc struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Backend string `json:"backend"`
+			Width   int    `json:"width"`
+			Height  int    `json:"height"`
+			Active  bool   `json:"active"`
+			Seq     int    `json:"seq"`
+		}
+		names := map[int]string{
+			1: "RealSense 435i RGB",
+			2: "CAM3 Wrist/Bench",
+			3: "Arducam OV9281 #3",
+			4: "Arducam OV9281 #4",
+			5: "Arducam OV9281 #5",
+		}
+		results := make([]camDesc, 5)
+		var wg sync.WaitGroup
+		for i := 1; i <= 5; i++ {
+			wg.Add(1)
+			go func(cam int) {
+				defer wg.Done()
+				d := camDesc{
+					ID:      strconv.Itoa(cam),
+					Name:    names[cam],
+					Backend: "dialtone-video-watch",
+					Width:   1280,
+					Height:  800,
+					Active:  false,
+				}
+				if raw, ok := s.fetchWatchPortFrame(ctx, cam); ok {
+					d.Active = true
+					d.Seq = 1
+					if cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw)); err == nil {
+						d.Width = cfg.Width
+						d.Height = cfg.Height
+					}
+				}
+				results[cam-1] = d
+			}(i)
+		}
+		wg.Wait()
+		anyActive := false
+		for _, c := range results {
+			if c.Active {
+				anyActive = true
+				break
+			}
+		}
+		if !anyActive {
+			return 0, "", nil, false
+		}
+		out, err := json.Marshal(map[string]any{
+			"ok":      true,
+			"node":    "build-1",
+			"cameras": results,
+		})
+		if err != nil {
+			return 0, "", nil, false
+		}
+		return http.StatusOK, "application/json; charset=utf-8", out, true
+	}
+
+	if m := cloudVideoCamFrameRe.FindStringSubmatch(upstreamPath); m != nil {
+		camNum, err := strconv.Atoi(m[1])
+		if err != nil {
+			return 0, "", nil, false
+		}
+		if camNum == 0 {
+			camNum = 1
+		}
+		if camNum < 1 || camNum > 5 {
+			return 0, "", nil, false
+		}
+		if raw, ok := s.fetchWatchPortFrame(ctx, camNum); ok {
+			return http.StatusOK, "image/jpeg", raw, true
+		}
+		return 0, "", nil, false
+	}
+
+	if upstreamPath == "/mosaic.jpg" {
+		frames := make([]image.Image, 5)
+		var wg sync.WaitGroup
+		for i := 1; i <= 5; i++ {
+			wg.Add(1)
+			go func(cam int) {
+				defer wg.Done()
+				if raw, ok := s.fetchWatchPortFrame(ctx, cam); ok {
+					if img, err := jpeg.Decode(bytes.NewReader(raw)); err == nil {
+						frames[cam-1] = img
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		count := 0
+		for _, f := range frames {
+			if f != nil {
+				count++
+			}
+		}
+		if count == 0 {
+			return 0, "", nil, false
+		}
+		const tileW, tileH = 320, 240
+		canvas := image.NewRGBA(image.Rect(0, 0, tileW*3, tileH*2))
+		bg := color.RGBA{R: 12, G: 14, B: 18, A: 255}
+		for y := 0; y < tileH*2; y++ {
+			for x := 0; x < tileW*3; x++ {
+				canvas.SetRGBA(x, y, bg)
+			}
+		}
+		for idx, img := range frames {
+			if img == nil {
+				continue
+			}
+			col := idx % 3
+			row := idx / 3
+			rect := image.Rect(col*tileW+2, row*tileH+2, (col+1)*tileW-2, (row+1)*tileH-2)
+			blitScaledNearest(canvas, rect, img)
+		}
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 74}); err != nil {
+			return 0, "", nil, false
+		}
+		return http.StatusOK, "image/jpeg", buf.Bytes(), true
+	}
+
+	return 0, "", nil, false
 }
 
 func (s *cloudOriginServer) proxyMeshRoute(w http.ResponseWriter, r *http.Request, path string) {

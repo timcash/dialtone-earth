@@ -38,6 +38,7 @@ import {
   listChannelEnabledPlugins,
   type VideoControlEnv,
 } from "./video-control.ts";
+import { handleIosOtaRoute, type IosOtaEnv } from "./ios-ota.ts";
 import {
   buildRedactedShellAuditLog,
   listNetworkPresence,
@@ -316,14 +317,17 @@ export async function handleGatewayRequest(
     (request.method === "PUT" || request.method === "DELETE");
   const isVideoControlMutation =
     request.method === "POST" &&
-    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop)|agents\/[a-z0-9._-]+\/(start|stop|restart))$/.test(
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop)|agents\/[a-z0-9._-]+\/(start|stop|restart)|logs)$/.test(
       url.pathname,
     );
+  const isIosOtaUpload =
+    url.pathname === "/api/ios/ota/upload" && request.method === "PUT";
 
   if (
     !isPresenceUpdate &&
     !isUserUiConfigMutation &&
     !isVideoControlMutation &&
+    !isIosOtaUpload &&
     request.method !== "GET" &&
     request.method !== "HEAD"
   ) {
@@ -575,7 +579,28 @@ export async function handleGatewayRequest(
     );
   }
 
-  // Channel-scoped P0/P1/P2 Video Priority, Control Lease, Cameras, Agents, and Robot-Chat Plugin APIs
+  // 1-Tap Direct Ad-Hoc OTA iOS App Self-Update endpoints (/api/ios/ota/*)
+  if (url.pathname.startsWith("/api/ios/ota/")) {
+    const unified = await resolveUnifiedActor(request, env, host, nowSec);
+    const actorEmail = unified.authenticated
+      ? unified.kind === "agent"
+        ? unified.principal
+        : unified.email
+      : auth.valid && auth.subject
+        ? auth.subject.toLowerCase()
+        : "";
+    const otaResp = await handleIosOtaRoute({
+      request,
+      url,
+      env: env as IosOtaEnv,
+      actorEmail,
+      securityHeaders: SECURITY_HEADERS,
+      nowMs: nowSec * 1000,
+    });
+    if (otaResp) return otaResp;
+  }
+
+  // Channel-scoped P0/P1/P2 Video Priority, Control Lease, Cameras, Agents, Logs, and Robot-Chat Plugin APIs
   if (url.pathname.startsWith("/api/channels/")) {
     const unified = await resolveUnifiedActor(request, env, host, nowSec);
     const actorEmail = unified.authenticated

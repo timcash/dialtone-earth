@@ -142,6 +142,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runDiag(args[1:], stdout, stderr)
 	case "cloud":
 		err = runCloud(args[1:], stdout, stderr)
+	case "logs":
+		err = runLogs(args[1:], stdout, stderr)
 	case "tunnel":
 		err = runTunnel(args[1:], stdout, stderr)
 	case "mesh":

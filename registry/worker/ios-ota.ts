@@ -1,0 +1,351 @@
+import type { KvNamespaceBinding } from "./auth.ts";
+import { isSiteSuperuser, loadRbacState, normalizeEmail, type RbacEnv } from "./rbac.ts";
+import type { R2BucketBinding } from "./registry.ts";
+
+export interface IosOtaRecord {
+  build_number: number;
+  version: string;
+  bundle_id: string;
+  title: string;
+  notes: string;
+  r2_key: string;
+  sha256: string;
+  bytes: number;
+  download_token: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface IosOtaEnv extends RbacEnv {
+  DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
+  DIALTONE_REGISTRY?: R2BucketBinding;
+}
+
+const OTA_LATEST_KV_KEY = "ios:ota:latest:v1";
+
+function jsonResp(
+  body: unknown,
+  status: number,
+  securityHeaders: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body, null, 2) + "\n", {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...securityHeaders,
+    },
+  });
+}
+
+function randomTokenHex(bytes = 24): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+export function buildOtaManifestPlist(opts: {
+  ipaUrl: string;
+  bundleId: string;
+  version: string;
+  buildNumber: number;
+  title: string;
+}): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>items</key>
+  <array>
+    <dict>
+      <key>assets</key>
+      <array>
+        <dict>
+          <key>kind</key>
+          <string>software-package</string>
+          <key>url</key>
+          <string>${escapeXml(opts.ipaUrl)}</string>
+        </dict>
+      </array>
+      <key>metadata</key>
+      <dict>
+        <key>bundle-identifier</key>
+        <string>${escapeXml(opts.bundleId)}</string>
+        <key>bundle-version</key>
+        <string>${escapeXml(`${opts.version}.${opts.buildNumber}`)}</string>
+        <key>kind</key>
+        <string>software</string>
+        <key>title</key>
+        <string>${escapeXml(opts.title)}</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+`;
+}
+
+/**
+ * Handles 1-tap Ad-Hoc Over-The-Air (OTA) iOS app self-updates directly from dialtone.earth R2:
+ *   PUT /api/ios/ota/upload                  (superuser only: uploads signed Ad-Hoc Dialtone.ipa)
+ *   GET /api/ios/ota/latest                  (authenticated user: returns latest build + itms-services:// install_url)
+ *   GET /api/ios/ota/manifest.plist?tok=...  (iOS itunesstored: capability-token-gated OTA manifest)
+ *   GET /api/ios/ota/Dialtone.ipa?tok=...    (iOS itunesstored: capability-token-gated signed IPA)
+ */
+export async function handleIosOtaRoute(opts: {
+  request: Request;
+  url: URL;
+  env: IosOtaEnv;
+  actorEmail: string;
+  securityHeaders: Record<string, string>;
+  nowMs?: number;
+}): Promise<Response | null> {
+  const { request, url, env, securityHeaders } = opts;
+  const path = url.pathname;
+  if (!path.startsWith("/api/ios/ota/")) return null;
+
+  const kv = env.DIALTONE_AUTH_TOKENS;
+  const r2 = env.DIALTONE_REGISTRY;
+  const email = normalizeEmail(opts.actorEmail || "");
+  const rbac = email ? await loadRbacState(env) : undefined;
+  const isSuper = Boolean(email && rbac) && isSiteSuperuser(env, rbac!, email);
+  const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString();
+
+  // 1. PUT /api/ios/ota/upload — Superuser uploads signed Ad-Hoc Dialtone.ipa to Cloudflare R2
+  if (path === "/api/ios/ota/upload" && request.method === "PUT") {
+    if (!isSuper) {
+      return jsonResp({ ok: false, error: "Superuser authentication required" }, email ? 403 : 401, securityHeaders);
+    }
+    if (!kv || !r2) {
+      return jsonResp({ ok: false, error: "KV and R2 bindings required" }, 503, securityHeaders);
+    }
+    const buildNum = Number(request.headers.get("X-Dialtone-Build") || url.searchParams.get("build") || "0");
+    if (!Number.isInteger(buildNum) || buildNum < 1 || buildNum > 1_000_000) {
+      return jsonResp({ ok: false, error: "Valid X-Dialtone-Build integer header is required" }, 400, securityHeaders);
+    }
+    const version = (request.headers.get("X-Dialtone-Version") || "2.0.0").trim().slice(0, 32) || "2.0.0";
+    const bundleId = (request.headers.get("X-Dialtone-Bundle-Id") || "earth.dialtone.tasks").trim().slice(0, 96);
+    const title = (request.headers.get("X-Dialtone-Title") || "Dialtone").trim().slice(0, 64) || "Dialtone";
+    const notes = (request.headers.get("X-Dialtone-Notes") || `Dialtone Build ${buildNum}`).trim().slice(0, 300);
+
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength < 1024 || buf.byteLength > 100 * 1024 * 1024) {
+      return jsonResp({ ok: false, error: "IPA payload must be between 1KB and 100MB" }, 400, securityHeaders);
+    }
+    const sha = await sha256Hex(buf);
+    const r2Key = `ios/ota/Dialtone-b${buildNum}.ipa`;
+    await r2.put(r2Key, buf, {
+      httpMetadata: { contentType: "application/octet-stream", cacheControl: "no-store" },
+      customMetadata: {
+        build_number: String(buildNum),
+        version,
+        bundle_id: bundleId,
+        sha256: sha,
+        uploaded_by: email,
+      },
+    });
+
+    const downloadToken = randomTokenHex(24);
+    const record: IosOtaRecord = {
+      build_number: buildNum,
+      version,
+      bundle_id: bundleId,
+      title,
+      notes,
+      r2_key: r2Key,
+      sha256: sha,
+      bytes: buf.byteLength,
+      download_token: downloadToken,
+      updated_at: nowIso,
+      updated_by: email,
+    };
+    await kv.put(OTA_LATEST_KV_KEY, JSON.stringify(record));
+
+    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(downloadToken)}`;
+    const installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
+    return jsonResp(
+      {
+        ok: true,
+        build_number: record.build_number,
+        version: record.version,
+        bundle_id: record.bundle_id,
+        notes: record.notes,
+        bytes: record.bytes,
+        sha256: record.sha256,
+        updated_at: record.updated_at,
+        manifest_url: manifestUrl,
+        install_url: installUrl,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // Helper to read latest OTA record
+  const loadLatest = async (): Promise<IosOtaRecord | null> => {
+    if (!kv) return null;
+    const raw = await kv.get(OTA_LATEST_KV_KEY);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as IosOtaRecord;
+    } catch {
+      return null;
+    }
+  };
+
+  // 2. GET /api/ios/ota/latest — Authenticated Dialtone user checks for newer OTA build
+  if (path === "/api/ios/ota/latest" && (request.method === "GET" || request.method === "HEAD")) {
+    if (!email) {
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    const rec = await loadLatest();
+    if (!rec) {
+      return jsonResp({ ok: true, available: false, build_number: 0 }, 200, securityHeaders);
+    }
+    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(rec.download_token)}`;
+    const installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
+    return jsonResp(
+      {
+        ok: true,
+        available: true,
+        build_number: rec.build_number,
+        version: rec.version,
+        bundle_id: rec.bundle_id,
+        title: rec.title,
+        notes: rec.notes,
+        bytes: rec.bytes,
+        sha256: rec.sha256,
+        updated_at: rec.updated_at,
+        manifest_url: manifestUrl,
+        install_url: installUrl,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  // 2b. GET /api/ios/ota/install — 1-tap Safari install page for authenticated Dialtone users
+  if (path === "/api/ios/ota/install" && (request.method === "GET" || request.method === "HEAD")) {
+    if (!email) {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "/login?next=%2Fapi%2Fios%2Fota%2Finstall", ...securityHeaders },
+      });
+    }
+    const rec = await loadLatest();
+    if (!rec) {
+      return new Response(
+        `<!doctype html><html><body style="background:#0c0c0c;color:#fff;font-family:ui-monospace,monospace;padding:32px"><h2>No OTA build uploaded yet</h2></body></html>`,
+        { status: 404, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...securityHeaders } },
+      );
+    }
+    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(rec.download_token)}`;
+    const installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Install Dialtone Build ${rec.build_number}</title>
+<style>
+  body { margin:0; background:#0b0d10; color:#f2f5f7; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
+  .card { max-width:420px; width:100%; background:#14181f; border:1px solid #2b3240; border-radius:16px; padding:24px; text-align:center; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  p { font-size:13px; color:#9aa4b2; line-height:1.5; margin:0 0 18px; }
+  .btn { display:block; background:#38e089; color:#06110a; text-decoration:none; font-weight:800; font-size:16px; padding:18px 20px; border-radius:12px; }
+  .meta { margin-top:14px; font-size:11px; color:#778294; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Dialtone iOS · Build ${rec.build_number}</h1>
+    <p>${escapeXml(rec.notes)}</p>
+    <a class="btn" href="${escapeXml(installUrl)}">INSTALL BUILD ${rec.build_number} (1-TAP OTA)</a>
+    <div class="meta">v${escapeXml(rec.version)} · ${Math.round(rec.bytes / 1024 / 1024 * 10) / 10} MB · Zero TestFlight · ${escapeXml(email)}</div>
+  </div>
+</body>
+</html>`;
+    return new Response(request.method === "HEAD" ? null : html, {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...securityHeaders },
+    });
+  }
+
+  // 3. GET /api/ios/ota/manifest.plist?tok=<download_token> — Fetched by iOS itunesstored
+  if (path === "/api/ios/ota/manifest.plist" && (request.method === "GET" || request.method === "HEAD")) {
+    const rec = await loadLatest();
+    const tok = (url.searchParams.get("tok") || "").trim();
+    if (!rec || !constantTimeEqual(tok, rec.download_token)) {
+      return jsonResp({ ok: false, error: "Invalid or expired OTA manifest token" }, 403, securityHeaders);
+    }
+    const ipaUrl = `${url.origin}/api/ios/ota/Dialtone.ipa?tok=${encodeURIComponent(rec.download_token)}`;
+    const plist = buildOtaManifestPlist({
+      ipaUrl,
+      bundleId: rec.bundle_id,
+      version: rec.version,
+      buildNumber: rec.build_number,
+      title: rec.title,
+    });
+    return new Response(request.method === "HEAD" ? null : plist, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/xml; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...securityHeaders,
+      },
+    });
+  }
+
+  // 4. GET /api/ios/ota/Dialtone.ipa?tok=<download_token> — Streamed by iOS itunesstored
+  if (path === "/api/ios/ota/Dialtone.ipa" && (request.method === "GET" || request.method === "HEAD")) {
+    const rec = await loadLatest();
+    const tok = (url.searchParams.get("tok") || "").trim();
+    if (!rec || !constantTimeEqual(tok, rec.download_token)) {
+      return jsonResp({ ok: false, error: "Invalid or expired OTA IPA token" }, 403, securityHeaders);
+    }
+    if (!r2) {
+      return jsonResp({ ok: false, error: "R2 binding required" }, 503, securityHeaders);
+    }
+    const obj = await r2.get(rec.r2_key);
+    if (!obj) {
+      return jsonResp({ ok: false, error: "OTA IPA object missing in R2" }, 404, securityHeaders);
+    }
+    const bytes = request.method === "HEAD" ? null : await obj.arrayBuffer();
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="Dialtone-b${rec.build_number}.ipa"`,
+        "Cache-Control": "no-store",
+        "X-Dialtone-Build": String(rec.build_number),
+        "X-Dialtone-Sha256": rec.sha256,
+        ...securityHeaders,
+      },
+    });
+  }
+
+  return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+}
