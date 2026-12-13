@@ -137,6 +137,9 @@ const AGENT_INVITE_KV_PREFIX = "agent:invite:v1:";
 const AGENT_SESSION_KV_PREFIX = "agent:session:v1:";
 const AGENT_GRANT_TO_SESSION_PREFIX = "agent:grant-to-session:v1:";
 const AGENT_SESSIONS_INDEX_KEY = "agent:sessions:index:v1";
+const AGENT_UPGRADE_KV_PREFIX = "agent:upgrade:v1:";
+const AGENT_GRANT_TO_UPGRADE_PREFIX = "agent:grant-to-upgrade:v1:";
+const AGENT_UPGRADES_INDEX_KEY = "agent:upgrades:index:v1";
 const AGENT_REVOCATIONS_KEY = "agent:revocations:v1";
 
 const DEFAULT_TTL_SEC = 3600; // 1h
@@ -1401,6 +1404,12 @@ export async function handleAgentAuthRoute(opts: {
   securityHeaders: Record<string, string>;
   fetchImpl?: typeof fetch;
   nowSec?: number;
+  onUpgradeRequested?: (opts: {
+    actor: UnifiedActor;
+    upgrade: AgentUpgradeRequestRecord;
+    pushSent: number;
+    nowIso: string;
+  }) => Promise<string | undefined>;
 }): Promise<Response | null> {
   const { request, env, securityHeaders } = opts;
   const url = new URL(request.url);
@@ -1483,6 +1492,112 @@ export async function handleAgentAuthRoute(opts: {
       200,
       securityHeaders,
     );
+  }
+
+  // 3b. Access Control Upgrade Requests: POST /api/agent/upgrade & GET /api/agent/upgrade/<upgrade_id>
+  if (path === "/api/agent/upgrade" && request.method === "POST") {
+    const actor = await resolveUnifiedActor(request, env, host, nowSec);
+    if (!actor.authenticated || actor.kind !== "agent" || !actor.session_id) {
+      return jsonResp(
+        { ok: false, error: "Authenticated agent bearer token (dtagent_...) is required to request an access upgrade" },
+        401,
+        securityHeaders,
+      );
+    }
+    if (!kv) {
+      return jsonResp({ ok: false, error: "KV storage required" }, 503, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      requested_role?: string;
+      role?: string;
+      repos?: string[];
+      requested_repos?: string[];
+      reason?: string;
+      goal_id?: string;
+      parent_id?: string;
+      channel?: string;
+      ttl_sec?: number;
+    };
+    const requestedRole = normalizeLoopRole(body.requested_role || body.role);
+    if (!requestedRole) {
+      return jsonResp(
+        { ok: false, error: "requested_role is required (must be 'plan', 'test', or 'work')" },
+        400,
+        securityHeaders,
+      );
+    }
+    const reason = String(body.reason || "").trim().slice(0, 360);
+    if (!reason) {
+      return jsonResp(
+        { ok: false, error: "reason is required so the owner sees what the access upgrade is for" },
+        400,
+        securityHeaders,
+      );
+    }
+    const rawRepos = Array.isArray(body.requested_repos)
+      ? body.requested_repos
+      : Array.isArray(body.repos)
+        ? body.repos
+        : [];
+    const result = await createAgentUpgradeRequest({
+      env,
+      kv,
+      sessionId: actor.session_id,
+      requestedRole,
+      requestedRepos: rawRepos.map(String),
+      reason,
+      goalId: typeof body.goal_id === "string" ? body.goal_id.trim() : undefined,
+      parentId: typeof body.parent_id === "string" ? body.parent_id.trim() : undefined,
+      ttlSec: typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec) ? body.ttl_sec : undefined,
+      nowSec,
+      fetchImpl: opts.fetchImpl,
+    });
+    if (!result.ok) {
+      return jsonResp({ ok: false, error: result.error }, result.statusCode, securityHeaders);
+    }
+    const coordinationId = opts.onUpgradeRequested
+      ? await opts.onUpgradeRequested({
+          actor,
+          upgrade: result.upgrade!,
+          pushSent: result.pushSent,
+          nowIso,
+        }).catch(() => undefined)
+      : undefined;
+    return jsonResp(
+      {
+        ok: true,
+        upgrade: result.upgrade,
+        grant_id: result.upgrade!.grant_id,
+        upgrade_id: result.upgrade!.upgrade_id,
+        status: result.upgrade!.status,
+        push_sent: result.pushSent,
+        push_attempted: result.pushAttempted,
+        ...(coordinationId ? { coordination_id: coordinationId } : {}),
+        poll_url: `${url.origin}/api/agent/upgrade/${result.upgrade!.upgrade_id}`,
+        message: "Access upgrade requested. Owner notified via Dialtone iOS push alert and Approvals panel; once approved your existing bearer token upgrades automatically.",
+      },
+      202,
+      securityHeaders,
+    );
+  }
+
+  const upgradeGetMatch = /^\/api\/agent\/upgrade\/([a-z0-9_-]+)$/.exec(path);
+  if (upgradeGetMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const actor = await resolveUnifiedActor(request, env, host, nowSec);
+    if (!actor.authenticated) {
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    if (!kv) {
+      return jsonResp({ ok: false, error: "KV storage required" }, 503, securityHeaders);
+    }
+    const upg = await getAgentUpgradeRequest(kv, upgradeGetMatch[1], nowSec);
+    if (!upg) {
+      return jsonResp({ ok: false, error: "Upgrade request not found" }, 404, securityHeaders);
+    }
+    if (actor.kind === "agent" && actor.session_id !== upg.session_id) {
+      return jsonResp({ ok: false, error: "Forbidden: cannot inspect another agent's upgrade request" }, 403, securityHeaders);
+    }
+    return jsonResp({ ok: true, upgrade: upg }, 200, securityHeaders);
   }
 
   // 4. Scoped Vault Secret Lease: POST /api/vault/lease/<service>
@@ -2386,10 +2501,11 @@ export async function handleAgentAuthRoute(opts: {
 export interface PendingAgentGrantView {
   grant_id: string;
   session_id: string;
+  upgrade_id?: string;
   node_id: string;
   node_name: string;
   channel: string;
-  grant_type: "agent_session";
+  grant_type: "agent_session" | "agent_upgrade";
   scope: string;
   requested_keys: string[];
   reason: string;
@@ -2398,8 +2514,251 @@ export interface PendingAgentGrantView {
   created_at: string;
   expires_at: string;
   role: AgentLoopRole | null;
+  current_role?: AgentLoopRole | null;
   tags: string[];
   verify_code?: string;
+  goal_id?: string;
+}
+
+export interface AgentUpgradeRequestRecord {
+  upgrade_id: string;
+  grant_id: string;
+  session_id: string;
+  principal: string;
+  agent_name: string;
+  node_id: string;
+  channel: string;
+  current_role: AgentLoopRole | null;
+  requested_role: AgentLoopRole;
+  current_repos: string[];
+  requested_repos: string[];
+  effective_scopes_preview: string[];
+  reason: string;
+  goal_id?: string;
+  parent_id?: string;
+  ttl_sec: number;
+  status: "pending" | "approved" | "denied" | "expired";
+  created_at: string;
+  expires_at: string;
+  expires_at_unix: number;
+  decided_at?: string;
+  decided_by?: string;
+}
+
+async function loadUpgradeIndex(kv: KvNamespaceBinding): Promise<string[]> {
+  const raw = await kv.get(AGENT_UPGRADES_INDEX_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveUpgradeRequest(kv: KvNamespaceBinding, rec: AgentUpgradeRequestRecord): Promise<void> {
+  await kv.put(`${AGENT_UPGRADE_KV_PREFIX}${rec.upgrade_id}`, JSON.stringify(rec));
+  const idx = await loadUpgradeIndex(kv);
+  const next = [rec.upgrade_id, ...idx.filter((id) => id !== rec.upgrade_id)].slice(0, 120);
+  await kv.put(AGENT_UPGRADES_INDEX_KEY, JSON.stringify(next));
+}
+
+export async function getAgentUpgradeRequest(
+  kv: KvNamespaceBinding | undefined,
+  upgradeId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<AgentUpgradeRequestRecord | null> {
+  if (!kv || !upgradeId) return null;
+  const raw = await kv.get(`${AGENT_UPGRADE_KV_PREFIX}${upgradeId}`);
+  if (!raw) return null;
+  try {
+    const rec = JSON.parse(raw) as AgentUpgradeRequestRecord;
+    if (rec.status === "pending" && rec.expires_at_unix <= nowSec) {
+      rec.status = "expired";
+    }
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+export async function listAgentUpgradeRequests(
+  kv: KvNamespaceBinding | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<AgentUpgradeRequestRecord[]> {
+  if (!kv) return [];
+  const ids = await loadUpgradeIndex(kv);
+  const out: AgentUpgradeRequestRecord[] = [];
+  for (const id of ids) {
+    const rec = await getAgentUpgradeRequest(kv, id, nowSec);
+    if (rec) out.push(rec);
+  }
+  return out;
+}
+
+export async function createAgentUpgradeRequest(opts: {
+  env: AgentAuthEnv;
+  kv: KvNamespaceBinding;
+  sessionId: string;
+  requestedRole: AgentLoopRole;
+  requestedRepos?: string[];
+  reason: string;
+  goalId?: string;
+  parentId?: string;
+  ttlSec?: number;
+  nowSec?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  statusCode: number;
+  error?: string;
+  upgrade?: AgentUpgradeRequestRecord;
+  pushSent: number;
+  pushAttempted: number;
+}> {
+  const { env, kv, sessionId, requestedRole } = opts;
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+  const nowIso = new Date(nowSec * 1000).toISOString();
+  const session = await loadSession(kv, sessionId);
+  if (!session || session.status !== "active" || session.expires_at_unix <= nowSec) {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: "Active agent session not found or expired",
+      pushSent: 0,
+      pushAttempted: 0,
+    };
+  }
+  const cleanReason = String(opts.reason || "").trim().slice(0, 360);
+  if (!cleanReason) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: "reason is required so the owner knows what this access upgrade is for",
+      pushSent: 0,
+      pushAttempted: 0,
+    };
+  }
+  const currentRole = roleFromTags(session.tags);
+  const currentRepos = extractRepoListFromScopes(session.effective_scopes);
+  const cleanRequestedRepos = Array.from(
+    new Set(
+      (opts.requestedRepos || [])
+        .map((r) => String(r).trim().toLowerCase())
+        .filter((r) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(r)),
+    ),
+  ).sort();
+  const mergedRepos =
+    cleanRequestedRepos.length > 0
+      ? Array.from(new Set([...currentRepos, ...cleanRequestedRepos])).sort()
+      : currentRepos;
+
+  const previewScopes = buildRoleScopes({
+    role: requestedRole,
+    channel: session.channel,
+    repos: mergedRepos.length > 0 ? mergedRepos : undefined,
+    existingScopes: session.effective_scopes,
+    allowWildcardRead:
+      mergedRepos.length === 0 &&
+      (session.effective_scopes.includes("code:read@*") || session.effective_scopes.includes("channel:read@*")),
+  });
+
+  const pendingWindowSec = 900; // 15m approval window
+  const remainingSessionTtl = Math.max(MIN_TTL_SEC, session.expires_at_unix - nowSec);
+  const ttlSec = clampTtlSec(opts.ttlSec ?? Math.max(remainingSessionTtl, 14400), 14400);
+  const upgradeId = `upg_${randomTokenHex(10)}`;
+  const grantId = `gr_upg_${randomTokenHex(10)}`;
+  const rec: AgentUpgradeRequestRecord = {
+    upgrade_id: upgradeId,
+    grant_id: grantId,
+    session_id: session.session_id,
+    principal: session.principal,
+    agent_name: session.agent_name,
+    node_id: session.node_id,
+    channel: session.channel,
+    current_role: currentRole,
+    requested_role: requestedRole,
+    current_repos: currentRepos,
+    requested_repos: cleanRequestedRepos.length > 0 ? cleanRequestedRepos : mergedRepos,
+    effective_scopes_preview: previewScopes,
+    reason: cleanReason,
+    ...(opts.goalId ? { goal_id: opts.goalId.slice(0, 80) } : {}),
+    ...(opts.parentId ? { parent_id: opts.parentId.slice(0, 64) } : {}),
+    ttl_sec: ttlSec,
+    status: "pending",
+    created_at: nowIso,
+    expires_at: new Date((nowSec + pendingWindowSec) * 1000).toISOString(),
+    expires_at_unix: nowSec + pendingWindowSec,
+  };
+
+  await saveUpgradeRequest(kv, rec);
+  await kv.put(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`, upgradeId, {
+    expirationTtl: pendingWindowSec,
+  });
+
+  const fromLabel = currentRole || "custom";
+  const repoLabel = rec.requested_repos.length > 0 ? rec.requested_repos.join(", ") : "all repos";
+  const scopeSummary = `UPGRADE ${fromLabel} → ${requestedRole} [${repoLabel}]`;
+
+  // Send immediate APNs push notification to owner + channel admins on Dialtone iOS!
+  let pushSent = 0;
+  let pushAttempted = 0;
+  try {
+    const rbac = await loadRbacState(env);
+    const recipients = new Set<string>([getOwnerEmail(env)]);
+    const chMembers = rbac.channels[session.channel]?.members || {};
+    for (const [mEmail, mRec] of Object.entries(chMembers)) {
+      if (mRec.role === "admin") recipients.add(mEmail);
+    }
+    const pushRes = await sendApprovalPushToEmails({
+      env,
+      emails: Array.from(recipients),
+      payload: {
+        kind: "grant",
+        title: `Access Upgrade: ${session.agent_name}`,
+        subtitle: `#${session.channel} · ${fromLabel} → ${requestedRole} [${repoLabel}]`,
+        body: `For: ${cleanReason}`,
+        grant_id: grantId,
+        node_name: session.agent_name,
+        channel: session.channel,
+        grant_type: "agent_upgrade",
+        scope: scopeSummary,
+        ttl_sec: ttlSec,
+        reason: cleanReason,
+      },
+      fetchImpl: opts.fetchImpl,
+      nowSec,
+    });
+    pushSent = pushRes.delivered;
+    pushAttempted = pushRes.attempted;
+  } catch {
+    // Non-fatal push failure (iOS Approvals panel still receives it via /api/grants/pending)
+  }
+
+  await appendChannelLogEntries(
+    kv,
+    session.channel,
+    [
+      {
+        level: "info",
+        kind: "auth",
+        host: session.node_id,
+        plugin: "auth",
+        user: session.principal,
+        code: "AGENT_UPGRADE_REQUESTED",
+        message: `Access upgrade requested by ${session.agent_name}: ${fromLabel} -> ${requestedRole} [${repoLabel}] — ${cleanReason} (grant=${grantId}, push_sent=${pushSent})`,
+      },
+    ],
+    { host: session.node_id, plugin: "auth", user: session.principal, nowIso },
+  );
+
+  return {
+    ok: true,
+    statusCode: 202,
+    upgrade: rec,
+    pushSent,
+    pushAttempted,
+  };
 }
 
 function buildHumanUnifiedActor(env: RbacEnv, rbac: RbacState, email: string): UnifiedActor {
@@ -2477,6 +2836,43 @@ export async function listPendingAgentGrantsForEmail(opts: {
       ...(rec.verify_code ? { verify_code: rec.verify_code } : {}),
     });
   }
+
+  // Also include pending Access Control Upgrade requests from live agents on the Loop!
+  const upgrades = await listAgentUpgradeRequests(kv, nowSec);
+  for (const upg of upgrades) {
+    if (upg.status !== "pending") continue;
+    if (upg.expires_at_unix <= nowSec) continue;
+    const perm = canActorManageTargetScopes(actor, rbac, env, upg.channel, upg.effective_scopes_preview);
+    if (!perm.allowed) continue;
+
+    const fromLabel = upg.current_role || "custom";
+    const repoLabel = upg.requested_repos.length > 0 ? upg.requested_repos.join(", ") : "all repos";
+    const requestedKeys = [
+      `upgrade:${fromLabel}->${upg.requested_role}`,
+      ...(upg.requested_repos.length > 0 ? upg.requested_repos : ["all-repos"]),
+    ];
+    out.push({
+      grant_id: upg.grant_id,
+      session_id: upg.session_id,
+      upgrade_id: upg.upgrade_id,
+      node_id: upg.node_id,
+      node_name: upg.agent_name,
+      channel: upg.channel,
+      grant_type: "agent_upgrade",
+      scope: `UPGRADE ${fromLabel} → ${upg.requested_role} [${repoLabel}]`,
+      requested_keys: requestedKeys,
+      reason: upg.reason,
+      ttl_sec: upg.ttl_sec,
+      status: "pending",
+      created_at: upg.created_at,
+      expires_at: upg.expires_at,
+      role: upg.requested_role,
+      current_role: upg.current_role,
+      tags: [upg.requested_role],
+      ...(upg.goal_id ? { goal_id: upg.goal_id } : {}),
+    });
+  }
+
   return out;
 }
 
@@ -2499,15 +2895,184 @@ export async function decidePendingAgentGrantByGrantId(opts: {
   error?: string;
   grant_id?: string;
   session_id?: string;
+  upgrade_id?: string;
   status?: "approved" | "denied";
   node_name?: string;
   channel?: string;
-  grant_type?: "agent_session";
+  grant_type?: "agent_session" | "agent_upgrade";
   scope?: string;
+  role?: AgentLoopRole | null;
+  repos?: string[];
+  reason?: string;
   approved_by?: string;
   expires_at?: string;
 }> {
   const { env, rbac, kv, grantId, decision, approverEmail, nowSec, nowIso } = opts;
+
+  // 1. Check if this grant_id is a pending Access Control Upgrade request (gr_upg_...)
+  let upgradeId = await kv.get(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`);
+  if (!upgradeId && grantId.startsWith("gr_upg_")) {
+    const allUpg = await listAgentUpgradeRequests(kv, nowSec);
+    const hit = allUpg.find((u) => u.grant_id === grantId);
+    if (hit) upgradeId = hit.upgrade_id;
+  }
+  if (upgradeId) {
+    const upg = await getAgentUpgradeRequest(kv, upgradeId, nowSec);
+    if (!upg) {
+      await kv.delete(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`).catch(() => {});
+      return { found: false, ok: false, statusCode: 404, error: "Upgrade request not found" };
+    }
+    if (upg.status !== "pending") {
+      await kv.delete(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`).catch(() => {});
+      return { found: true, ok: false, statusCode: 409, error: `Upgrade request already ${upg.status}` };
+    }
+    if (upg.expires_at_unix <= nowSec) {
+      upg.status = "expired";
+      await saveUpgradeRequest(kv, upg);
+      await kv.delete(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`).catch(() => {});
+      return { found: true, ok: false, statusCode: 410, error: "Upgrade request expired" };
+    }
+
+    const session = await loadSession(kv, upg.session_id);
+    if (!session || session.status !== "active") {
+      await kv.delete(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`).catch(() => {});
+      return { found: true, ok: false, statusCode: 410, error: "Target agent session is no longer active" };
+    }
+
+    const actor = buildHumanUnifiedActor(env, rbac, approverEmail);
+    const finalRole: AgentLoopRole = normalizeLoopRole(opts.roleOverride) || upg.requested_role;
+    const finalRepos =
+      opts.reposOverride && opts.reposOverride.length > 0
+        ? Array.from(new Set(opts.reposOverride.map((r) => r.trim().toLowerCase()).filter(Boolean))).sort()
+        : Array.from(new Set([...upg.current_repos, ...upg.requested_repos])).sort();
+
+    const nextScopes = buildRoleScopes({
+      role: finalRole,
+      channel: session.channel,
+      repos: finalRepos.length > 0 ? finalRepos : undefined,
+      existingScopes: session.effective_scopes,
+      allowWildcardRead: actor.isSuperuser && finalRepos.length === 0,
+    });
+    const nextTtl = opts.ttlSec ? clampTtlSec(opts.ttlSec, upg.ttl_sec) : upg.ttl_sec;
+    const nextExpiresUnix = Math.max(session.expires_at_unix, nowSec + nextTtl);
+
+    const perm = canActorManageTargetScopes(actor, rbac, env, session.channel, nextScopes, nextExpiresUnix);
+    if (!perm.allowed) {
+      return { found: true, ok: false, statusCode: 403, error: perm.reason || "Forbidden" };
+    }
+
+    await kv.delete(`${AGENT_GRANT_TO_UPGRADE_PREFIX}${grantId}`).catch(() => {});
+
+    if (decision === "deny") {
+      upg.status = "denied";
+      upg.decided_at = nowIso;
+      upg.decided_by = actor.principal;
+      await saveUpgradeRequest(kv, upg);
+      await appendChannelLogEntries(
+        kv,
+        session.channel,
+        [
+          {
+            level: "warn",
+            kind: "auth",
+            host: session.node_id,
+            plugin: "auth",
+            user: actor.principal,
+            code: "AGENT_UPGRADE_DENIED",
+            message: `Denied access upgrade for ${session.agent_name} (${upg.current_role || "custom"} -> ${upg.requested_role}) — ${upg.reason}`,
+          },
+        ],
+        { host: session.node_id, plugin: "auth", user: actor.principal, nowIso },
+      );
+      return {
+        found: true,
+        ok: true,
+        statusCode: 200,
+        grant_id: upg.grant_id,
+        session_id: session.session_id,
+        upgrade_id: upg.upgrade_id,
+        status: "denied",
+        node_name: session.agent_name,
+        channel: session.channel,
+        grant_type: "agent_upgrade",
+        scope: `DENIED ${upg.current_role || "custom"} → ${upg.requested_role}`,
+        role: upg.current_role,
+        repos: upg.current_repos,
+        reason: upg.reason,
+        approved_by: actor.principal,
+        expires_at: session.expires_at,
+      };
+    }
+
+    // Approve: upgrade live AgentSessionRecord in place so the existing bearer token works immediately!
+    const nextTags = Array.from(
+      new Set([
+        ...(session.tags || []).filter((t) => t !== "plan" && t !== "planning" && t !== "test" && t !== "work"),
+        finalRole,
+      ]),
+    ).sort();
+    session.tags = nextTags;
+    session.effective_scopes = nextScopes;
+    session.expires_at_unix = nextExpiresUnix;
+    session.expires_at = new Date(nextExpiresUnix * 1000).toISOString();
+    session.last_seen_unix = nowSec;
+    session.last_seen_at = nowIso;
+    session.lease = await signScopedGrantLease(env, {
+      grant_id: upg.grant_id,
+      node_id: session.node_id,
+      node_name: session.agent_name,
+      channel: session.channel,
+      scope: nextScopes.join(","),
+      approver: actor.principal,
+      issued_at_unix: nowSec,
+      expires_at_unix: nextExpiresUnix,
+    });
+    await saveSession(kv, session);
+
+    upg.status = "approved";
+    upg.decided_at = nowIso;
+    upg.decided_by = actor.principal;
+    await saveUpgradeRequest(kv, upg);
+
+    const repoSummary = finalRepos.length > 0 ? finalRepos.join(", ") : "all repos";
+    await appendChannelLogEntries(
+      kv,
+      session.channel,
+      [
+        {
+          level: "info",
+          kind: "auth",
+          host: session.node_id,
+          plugin: "auth",
+          user: actor.principal,
+          code: "AGENT_UPGRADE_APPROVED",
+          message: `Approved access upgrade for ${session.agent_name}: ${upg.current_role || "custom"} -> ${finalRole} [${repoSummary}] — ${upg.reason}`,
+        },
+      ],
+      { host: session.node_id, plugin: "auth", user: actor.principal, nowIso },
+    );
+
+    return {
+      found: true,
+      ok: true,
+      statusCode: 200,
+      grant_id: upg.grant_id,
+      session_id: session.session_id,
+      upgrade_id: upg.upgrade_id,
+      status: "approved",
+      node_name: session.agent_name,
+      channel: session.channel,
+      grant_type: "agent_upgrade",
+      scope: `UPGRADED ${upg.current_role || "custom"} → ${finalRole} [${repoSummary}]`,
+      role: finalRole,
+      repos: finalRepos,
+      reason: upg.reason,
+      approved_by: actor.principal,
+      expires_at: session.expires_at,
+    };
+  }
+
+  // 2. Otherwise check pending initial LLM join sessions (gr_...)
   let sessionId = await kv.get(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`);
   if (!sessionId) {
     const all = await listAgentSessions(kv, nowSec);
@@ -2616,6 +3181,8 @@ export async function decidePendingAgentGrantByGrantId(opts: {
   rec.sponsor = actor.principal;
   rec.approved_at = nowIso;
   rec.approved_by = actor.principal;
+  rec.last_seen_unix = nowSec;
+  rec.last_seen_at = nowIso;
   rec.expires_at_unix = expiresAtUnix;
   rec.expires_at = new Date(expiresAtUnix * 1000).toISOString();
   rec.token_hash = tokenHash;

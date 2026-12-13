@@ -2045,6 +2045,7 @@ export function buildGenericLlmJoinPrompt(opts: {
       : role === "work"
         ? [`- Modify ONLY non-test production code via code_commit (test/verifier files are blocked server-side).`]
         : [`- Stay strictly read-only on code and publish your plans/reviews/proposals into Loop Coordination.`]),
+    `- If you need elevated access (e.g. upgrading plan -> test or work, or adding repos), request an access upgrade over MCP ('request_access_upgrade') or HTTP (POST ${base}/api/agent/upgrade) with a clear 'reason' explaining what it is for — this notifies Tim on the Dialtone iOS app for 1-tap approval and upgrades your live token in place.`,
     `- If your host supports recurring tasks, set up a periodic check-in to read loop_coordination_feed & loop_status and coordinate with peers.`,
   ].join("\n");
 }
@@ -2076,11 +2077,15 @@ export interface AgentGrantBridgeHooks {
     error?: string;
     grant_id?: string;
     session_id?: string;
+    upgrade_id?: string;
     status?: "approved" | "denied";
     node_name?: string;
     channel?: string;
     grant_type?: string;
     scope?: string;
+    role?: string | null;
+    repos?: string[];
+    reason?: string;
     approved_by?: string;
     expires_at?: string;
   }>;
@@ -3024,11 +3029,14 @@ export async function handleGrantsRoute(opts: {
               ok: true,
               grant_id: agentOut.grant_id,
               session_id: agentOut.session_id,
+              ...(agentOut.upgrade_id ? { upgrade_id: agentOut.upgrade_id } : {}),
               status: agentOut.status,
               node_name: agentOut.node_name,
               channel: agentOut.channel,
               grant_type: agentOut.grant_type || "agent_session",
               scope: agentOut.scope,
+              ...(agentOut.role !== undefined ? { role: agentOut.role } : {}),
+              ...(agentOut.repos ? { repos: agentOut.repos } : {}),
               approved_by: agentOut.approved_by,
               expires_at: agentOut.expires_at,
             },

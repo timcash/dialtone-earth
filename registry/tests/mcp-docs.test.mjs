@@ -1774,5 +1774,258 @@ test("code_tree and code_read serve full tracked tree from canonical R2 main.tar
   assert.equal(updatedReadme.source, "overlay");
 });
 
+test("agents can request access control upgrades over MCP/HTTP -> iOS /api/grants/pending + Loop feed -> 1-tap approve upgrades live token in place (and deny preserves role)", async () => {
+  const kv = makeKv();
+  const r2 = makeR2();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-999999",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+  };
+
+  // Seed dialtone-earth with both prod + test files
+  const seed = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: {
+          repo: "dialtone-earth",
+          message: "seed",
+          files: [
+            { path: "src/app.ts", content: "export const v = 1;\n" },
+            { path: "tests/verifier.test.mjs", content: "// initial test\n" },
+          ],
+        },
+      },
+    },
+    env.LIVE_CONTROL_TOKEN,
+  );
+  assert.equal((await seed.json()).result.structuredContent.ok, true);
+
+  // Mint a plan-only agent token on #metal scoped to dialtone-earth
+  const invRes = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "create_llm_invite",
+        arguments: {
+          agent_name: "claude-planner",
+          channel: "metal",
+          role: "plan",
+          repos: ["dialtone-earth"],
+          send_email: false,
+        },
+      },
+    },
+    env.LIVE_CONTROL_TOKEN,
+  );
+  const inv = (await invRes.json()).result.structuredContent;
+  assert.equal(inv.ok, true);
+  const exRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ invite_code: inv.invite_code }),
+    }),
+    env,
+  );
+  assert.equal(exRes.status, 200);
+  const agentToken = (await exRes.json()).token;
+
+  // 1. As 'plan', code_commit is blocked, while request_access_upgrade IS listed and callable
+  const toolsList = (await (await mcpPost(env, { jsonrpc: "2.0", id: 3, method: "tools/list" }, agentToken)).json()).result.tools;
+  assert.ok(toolsList.some((t) => t.name === "request_access_upgrade"), "plan agents must see request_access_upgrade");
+
+  const blockedCommit = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: { repo: "dialtone-earth", message: "blocked", files: [{ path: "tests/verifier.test.mjs", content: "// blocked\n" }] },
+      },
+    },
+    agentToken,
+  );
+  assert.equal((await blockedCommit.json()).result.isError, true);
+
+  // 2. Agent requests upgrade plan -> test over MCP with a clear reason
+  const upgRes = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "request_access_upgrade",
+        arguments: {
+          requested_role: "test",
+          repos: ["dialtone-earth"],
+          reason: "Lock 4-repo code_tree verifier test before work agents start",
+          goal_id: "code-tree-ssot",
+        },
+      },
+    },
+    agentToken,
+  );
+  const upgData = (await upgRes.json()).result.structuredContent;
+  assert.equal(upgData.ok, true);
+  assert.equal(upgData.status, "pending");
+  assert.equal(upgData.requested_role, "test");
+  assert.match(upgData.grant_id, /^gr_upg_/);
+  assert.match(upgData.upgrade_id, /^upg_/);
+  assert.ok(upgData.coordination_id, "upgrade request must record a Loop Coordination proposal");
+
+  // 3. Owner's Dialtone iOS app sees the pending upgrade card with what it's for via GET /api/grants/pending
+  const pendingRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/pending", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(pendingRes.status, 200);
+  const pendingData = await pendingRes.json();
+  const grantCard = pendingData.grants.find((g) => g.grant_id === upgData.grant_id);
+  assert.ok(grantCard, "upgrade request must appear in /api/grants/pending for iOS Approvals panel");
+  assert.equal(grantCard.grant_type, "agent_upgrade");
+  assert.equal(grantCard.node_name, "claude-planner");
+  assert.match(grantCard.scope, /UPGRADE plan → test/);
+  assert.match(grantCard.reason, /Lock 4-repo code_tree verifier/);
+  assert.ok(grantCard.requested_keys.includes("upgrade:plan->test"));
+
+  // Loop coordination feed also contains the upgrade proposal
+  const feedBefore = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/channels/metal/loops/coordinate", {
+        headers: { Authorization: `Bearer ${agentToken}` },
+      }),
+      env,
+    )
+  ).json();
+  assert.ok(
+    feedBefore.entries.some((e) => e.id === upgData.coordination_id && e.kind === "proposal" && /Lock 4-repo code_tree verifier/.test(e.summary)),
+    "Loop feed must contain the upgrade proposal",
+  );
+
+  // Agent can check its own upgrade status via GET /api/agent/upgrade/<id>
+  const statusPending = await (
+    await handleGatewayRequest(
+      new Request(`https://dialtone.earth/api/agent/upgrade/${upgData.upgrade_id}`, {
+        headers: { Authorization: `Bearer ${agentToken}` },
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(statusPending.upgrade.status, "pending");
+
+  // 4. Owner taps Approve on Dialtone iOS -> POST /api/grants/decide
+  const approveRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: upgData.grant_id, decision: "approve" }),
+    }),
+    env,
+  );
+  assert.equal(approveRes.status, 200);
+  const approveData = await approveRes.json();
+  assert.equal(approveData.ok, true);
+  assert.equal(approveData.status, "approved");
+  assert.equal(approveData.grant_type, "agent_upgrade");
+  assert.equal(approveData.role, "test");
+
+  // 5. Agent's SAME bearer token is immediately upgraded to 'test' in place!
+  const whoamiAfter = (await (await mcpPost(env, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "whoami", arguments: {} } }, agentToken)).json()).result.structuredContent;
+  assert.equal(whoamiAfter.role, "test");
+  assert.deepEqual(whoamiAfter.tags, ["test"]);
+
+  // Can now commit test file, still blocked on production code!
+  const testCommitOk = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: { repo: "dialtone-earth", message: "test: lock verifier", files: [{ path: "tests/verifier.test.mjs", content: "// locked!\n" }] },
+      },
+    },
+    agentToken,
+  );
+  assert.equal((await testCommitOk.json()).result.structuredContent.ok, true);
+
+  const prodStillBlocked = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: { repo: "dialtone-earth", message: "should fail", files: [{ path: "src/app.ts", content: "export const v = 2;\n" }] },
+      },
+    },
+    agentToken,
+  );
+  assert.equal((await prodStillBlocked.json()).result.isError, true);
+
+  // 6. Agent requests another upgrade (test -> work) over HTTP POST /api/agent/upgrade, and owner DENIES it
+  const httpUpgRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/upgrade", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requested_role: "work",
+        repos: ["dialtone-earth"],
+        reason: "Need work role to patch src/app.ts",
+      }),
+    }),
+    env,
+  );
+  assert.equal(httpUpgRes.status, 202);
+  const httpUpg = await httpUpgRes.json();
+  assert.ok(httpUpg.coordination_id, "HTTP /api/agent/upgrade must also post Loop Coordination proposal");
+
+  const denyRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: httpUpg.grant_id, decision: "deny" }),
+    }),
+    env,
+  );
+  assert.equal(denyRes.status, 200);
+  const denyData = await denyRes.json();
+  assert.equal(denyData.status, "denied");
+  assert.equal(denyData.role, "test");
+
+  // Agent stays at role 'test' and Loop feed records both approval handoff and denial note
+  const whoamiDenied = (await (await mcpPost(env, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "whoami", arguments: {} } }, agentToken)).json()).result.structuredContent;
+  assert.equal(whoamiDenied.role, "test");
+
+  const feedAfter = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/channels/metal/loops/coordinate", {
+        headers: { Authorization: `Bearer ${agentToken}` },
+      }),
+      env,
+    )
+  ).json();
+  assert.ok(feedAfter.entries.some((e) => e.kind === "handoff" && /Access upgrade approved: claude-planner/.test(e.title)));
+  assert.ok(feedAfter.entries.some((e) => e.kind === "note" && /Access upgrade denied: claude-planner/.test(e.title)));
+});
+
+
 
 

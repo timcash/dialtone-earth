@@ -3,11 +3,13 @@ import {
   actorCanWriteRepo,
   actorHasScope,
   actorVisibleChannels,
+  createAgentUpgradeRequest,
   deriveHumanScopes,
   handleAgentAuthRoute,
   isPlanOnlyActor,
   listAgentSessions,
   listRevocations,
+  normalizeLoopRole,
   resolveAgentLoopRole,
   resolveUnifiedActor,
   touchAgentSessionActivity,
@@ -89,6 +91,7 @@ export const MCP_TOOL_CLI_PARITY_MAP: Record<
 > = {
   whoami: { cli: "dialtone-earth agent whoami", http: "GET /api/agent/whoami", tier: "base" },
   agent_ping: { cli: "dialtone-earth agent ping", http: "POST /api/channels/<ch>/agents/ping", tier: "base" },
+  request_access_upgrade: { cli: "dialtone-earth agent upgrade", http: "POST /api/agent/upgrade", tier: "base" },
   get_readme: { cli: "dialtone-earth help", http: "GET /readme.md", tier: "base" },
   loop_prompt: { cli: "dialtone loop prompt", http: "GET /readme?topic=loop", tier: "base" },
   list_channels: { cli: "dialtone channel list", http: "GET /api/agent/whoami", tier: "base" },
@@ -134,6 +137,34 @@ const BASE_TOOLS: McpToolDef[] = [
       properties: {
         channel: { type: "string", description: "Channel slug (default: metal)" },
       },
+    },
+  },
+  {
+    name: "request_access_upgrade",
+    description:
+      "Request an access control upgrade for this agent session over the Loop (e.g. upgrading role plan -> test or work, or adding target repos). Sends an immediate push notification + 1-tap approval card to the owner on Dialtone iOS showing what the upgrade is for, and records a proposal in the channel Loop Coordination feed. Once approved, your existing bearer token upgrades in place.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        requested_role: {
+          type: "string",
+          enum: ["plan", "test", "work"],
+          description: "Target role requested ('plan', 'test', or 'work').",
+        },
+        repos: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of repo slugs to include in the upgraded access (e.g. ['dialtone-earth', 'dialtone']).",
+        },
+        reason: {
+          type: "string",
+          description: "Clear, concise explanation of what this access upgrade is for (shown directly in the Dialtone iOS push notification and Approvals card).",
+        },
+        goal_id: { type: "string", description: "Optional Loop goal_id this upgrade supports." },
+        parent_id: { type: "string", description: "Optional parent Loop coordination entry ID." },
+        ttl_sec: { type: "integer", description: "Optional requested lease duration in seconds (default: preserves or extends to 4h)." },
+      },
+      required: ["requested_role", "reason"],
     },
   },
   {
@@ -1206,6 +1237,89 @@ async function executeMcpTool(
       });
     }
 
+    case "request_access_upgrade": {
+      if (ctx.actor.kind !== "agent" || !ctx.actor.session_id) {
+        return toolErr("Only authenticated agent sessions (dtagent_...) can request an access control upgrade.");
+      }
+      if (!kv) {
+        return toolErr("KV storage required for access upgrade requests.");
+      }
+      const requestedRole = normalizeLoopRole(args.requested_role ?? args.role);
+      if (!requestedRole) {
+        return toolErr("requested_role is required (must be 'plan', 'test', or 'work').");
+      }
+      const reason = typeof args.reason === "string" ? args.reason.trim().slice(0, 360) : "";
+      if (!reason) {
+        return toolErr("reason is required so the owner sees what this access upgrade is for.");
+      }
+      const rawRepos = Array.isArray(args.repos)
+        ? args.repos.map(String)
+        : Array.isArray(args.requested_repos)
+          ? args.requested_repos.map(String)
+          : [];
+      const goalId = typeof args.goal_id === "string" && args.goal_id.trim() ? args.goal_id.trim() : undefined;
+      const parentId = typeof args.parent_id === "string" && args.parent_id.trim() ? args.parent_id.trim() : undefined;
+      const ttlSec = typeof args.ttl_sec === "number" && Number.isFinite(args.ttl_sec) ? args.ttl_sec : undefined;
+
+      const result = await createAgentUpgradeRequest({
+        env,
+        kv,
+        sessionId: ctx.actor.session_id,
+        requestedRole,
+        requestedRepos: rawRepos,
+        reason,
+        goalId,
+        parentId,
+        ttlSec,
+        nowSec,
+        fetchImpl,
+      });
+      if (!result.ok || !result.upgrade) {
+        return toolErr(result.error || `Failed to create access upgrade request (${result.statusCode})`);
+      }
+
+      const upg = result.upgrade;
+      const fromLabel = upg.current_role || "custom";
+      const repoLabel = upg.requested_repos.length > 0 ? upg.requested_repos.join(", ") : "all repos";
+      const coordRes = await recordChannelLoopCoordination({
+        kv,
+        channel: upg.channel,
+        actor: ctx.actor,
+        nowIso,
+        input: {
+          goal_id: upg.goal_id,
+          parent_id: upg.parent_id,
+          kind: "proposal",
+          status: "open",
+          title: `Access upgrade: ${upg.agent_name} (${fromLabel} -> ${upg.requested_role})`,
+          summary: `Requested ${fromLabel} -> ${upg.requested_role} [${repoLabel}] — For: ${upg.reason} (grant=${upg.grant_id}, upgrade=${upg.upgrade_id}, push_sent=${result.pushSent})`,
+          target_repos: upg.requested_repos,
+          host: upg.agent_name,
+          transport: "mcp",
+        },
+      }).catch(() => null);
+
+      return toolOk({
+        ok: true,
+        upgrade_id: upg.upgrade_id,
+        grant_id: upg.grant_id,
+        status: upg.status,
+        channel: upg.channel,
+        agent_name: upg.agent_name,
+        current_role: upg.current_role,
+        requested_role: upg.requested_role,
+        requested_repos: upg.requested_repos,
+        reason: upg.reason,
+        push_sent: result.pushSent,
+        push_attempted: result.pushAttempted,
+        ...(coordRes?.ok && coordRes.entry?.id ? { coordination_id: coordRes.entry.id } : {}),
+        poll_url: `${ctx.origin}/api/agent/upgrade/${upg.upgrade_id}`,
+        expires_at: upg.expires_at,
+        next_step:
+          "Owner notified on Dialtone iOS (push alert + Approvals panel) and recorded in the channel Loop feed. Once approved, your existing bearer token upgrades in place — call whoami or poll poll_url to confirm.",
+      });
+    }
+
     case "get_readme": {
       const topic = typeof args.topic === "string" ? args.topic : "overview";
       return toolOk(buildReadmeMarkdown(ctx.origin, topic));
@@ -1935,6 +2049,7 @@ export async function handleMcpRoute(opts: {
           `Visible channels: ${ctx.visibleChannels.join(", ") || "none"}.`,
           `MANDATORY WORKFLOW: Operate inside the Dialtone Loop (init/plan -> adapt -> simplify -> speed -> research -> compare/promote).`,
           roleNotice,
+          `ACCESS UPGRADES: Whenever you need a higher role (plan -> test or work) or additional repos, call request_access_upgrade(requested_role, repos, reason) with a clear explanation of what it is for — this sends an immediate Dialtone iOS approval notification and upgrades your live token in place once approved.`,
           `RECURRING CHECK-IN: On recurring ticks, call loop_coordination_feed + loop_status + query_logs first, claim unclaimed work via loop_coordinate without colliding, and report concise empirical findings.`,
         ].join(" "),
       },

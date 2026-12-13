@@ -20,7 +20,7 @@ import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
 import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
-import { handleLoopsAndInviteRoute } from "./loops.ts";
+import { handleLoopsAndInviteRoute, recordChannelLoopCoordination } from "./loops.ts";
 import { handleMcpRoute } from "./mcp.ts";
 import { handlePlatformRoute } from "./platform.ts";
 import { handlePushRoute } from "./push.ts";
@@ -213,6 +213,30 @@ export async function handleGatewayRequest(
       securityHeaders: SECURITY_HEADERS,
       fetchImpl,
       nowSec: deps.nowSec ? deps.nowSec() : undefined,
+      onUpgradeRequested: async ({ actor, upgrade, pushSent, nowIso }) => {
+        const kv = env.DIALTONE_AUTH_TOKENS;
+        if (!kv) return undefined;
+        const fromLabel = upgrade.current_role || "custom";
+        const repoLabel = upgrade.requested_repos.length > 0 ? upgrade.requested_repos.join(", ") : "all repos";
+        const coord = await recordChannelLoopCoordination({
+          kv,
+          channel: upgrade.channel,
+          actor,
+          nowIso,
+          input: {
+            goal_id: upgrade.goal_id,
+            parent_id: upgrade.parent_id,
+            kind: "proposal",
+            status: "open",
+            title: `Access upgrade: ${upgrade.agent_name} (${fromLabel} -> ${upgrade.requested_role})`,
+            summary: `Requested ${fromLabel} -> ${upgrade.requested_role} [${repoLabel}] — For: ${upgrade.reason} (grant=${upgrade.grant_id}, upgrade=${upgrade.upgrade_id}, push_sent=${pushSent})`,
+            target_repos: upgrade.requested_repos,
+            host: upgrade.agent_name,
+            transport: "http",
+          },
+        }).catch(() => null);
+        return coord?.ok ? coord.entry?.id : undefined;
+      },
     });
     if (agentResp) {
       return agentResp;
@@ -235,7 +259,38 @@ export async function handleGatewayRequest(
       agentHooks: {
         listPendingAgentGrants: async (hOpts) =>
           (await listPendingAgentGrantsForEmail(hOpts)) as unknown as Array<Record<string, unknown>>,
-        decidePendingAgentGrant: (hOpts) => decidePendingAgentGrantByGrantId(hOpts),
+        decidePendingAgentGrant: async (hOpts) => {
+          const out = await decidePendingAgentGrantByGrantId(hOpts);
+          if (out.found && out.ok && out.grant_type === "agent_upgrade" && out.channel) {
+            const approved = out.status === "approved";
+            const repoLabel = out.repos && out.repos.length > 0 ? out.repos.join(", ") : "all repos";
+            await recordChannelLoopCoordination({
+              kv: hOpts.kv,
+              channel: out.channel,
+              actor: {
+                authenticated: true,
+                kind: "human",
+                principal: hOpts.approverEmail,
+                email: hOpts.approverEmail,
+                isSuperuser: true,
+                effective_scopes: ["*"],
+                via: "cli-token",
+                status: 200,
+              },
+              nowIso: hOpts.nowIso,
+              input: {
+                kind: approved ? "handoff" : "note",
+                status: approved ? "done" : "blocked",
+                title: `Access upgrade ${approved ? "approved" : "denied"}: ${out.node_name || out.session_id || "agent"}`,
+                summary: `${out.scope || out.status} [${repoLabel}] by ${hOpts.approverEmail}${out.reason ? ` — For: ${out.reason}` : ""} (grant=${out.grant_id || hOpts.grantId})`,
+                target_repos: out.repos,
+                host: "dialtone-ios",
+                transport: "http",
+              },
+            }).catch(() => {});
+          }
+          return out;
+        },
       },
       nowSec: deps.nowSec ? deps.nowSec() : undefined,
     });
