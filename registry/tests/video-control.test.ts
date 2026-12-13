@@ -134,3 +134,120 @@ test("P0 control lease preempts watchers onto Cloudflare MoQ Relay and gates liv
   const disabledCh = await call("GET", "/api/channels/test/robot-chat/state", "timcash@gmail.com");
   assert.equal(disabledCh.status, 403);
 });
+
+test("robot-chat proxies live Claude + MHS feed and prompts through METAL_ORIGIN", async () => {
+  const kv = makeMemoryKv();
+  const seenCalls: Array<{ method: string; url: string; auth: string | null; body?: any }> = [];
+  const feed: Array<{ seq: number; ts: string; target: string; source: string; level: string; text: string }> = [
+    {
+      seq: 1,
+      ts: "2026-12-13T01:00:00Z",
+      target: "jetson-13",
+      source: "web",
+      level: "info",
+      text: "r0005_arm connected (6 axes, wkc 18/18)",
+    },
+  ];
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    OWNER_EMAIL: "timcash@gmail.com",
+    MESH_ORIGIN_TOKEN: "origin-secret-token-123456",
+    METAL_ORIGIN: {
+      async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        const auth = req.headers.get("Authorization");
+        let parsedBody: any = undefined;
+        if (req.method === "POST") {
+          parsedBody = await req.json();
+        }
+        seenCalls.push({ method: req.method, url: url.pathname + url.search, auth, body: parsedBody });
+        if (url.pathname === "/api/robot-chat/history") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              backend: "build-1:mhs+claude",
+              target: "jetson-13",
+              busy: false,
+              busySource: null,
+              entries: feed,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname === "/api/robot-chat/prompt") {
+          feed.push(
+            {
+              seq: feed.length + 1,
+              ts: "2026-12-13T01:01:00Z",
+              target: "jetson-13",
+              source: parsedBody.source || "ios",
+              level: "cmd",
+              text: parsedBody.prompt || "confirm",
+            },
+            {
+              seq: feed.length + 2,
+              ts: "2026-12-13T01:01:01Z",
+              target: "jetson-13",
+              source: parsedBody.source || "ios",
+              level: "ok",
+              text: "r0005_arm: drives_enabled=false estop=false wkc=18/18",
+            },
+          );
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              backend: "build-1:mhs+claude",
+              target: "jetson-13",
+              deviceId: "r0005_arm",
+              via: "claude",
+              level: "ok",
+              lines: ["r0005_arm: drives_enabled=false estop=false wkc=18/18"],
+              confirmToken: parsedBody.prompt === "enable" ? "cfm_test_123" : undefined,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  };
+
+  const stateUrl = new URL("https://dialtone.earth/api/channels/metal/robot-chat/state");
+  const stateRes = await handleVideoControlRoute({
+    request: new Request(stateUrl.toString(), { method: "GET" }),
+    url: stateUrl,
+    env: env as any,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+    nowMs: 1_797_100_000_000,
+  });
+  assert.ok(stateRes);
+  assert.equal(stateRes.status, 200);
+  const stateJson = (await stateRes.json()) as any;
+  assert.equal(stateJson.backend, "build-1:mhs+claude");
+  assert.equal(stateJson.feed_entries.length, 1);
+  assert.equal(seenCalls[0].auth, "Bearer origin-secret-token-123456");
+
+  const chatUrl = new URL("https://dialtone.earth/api/channels/metal/robot-chat/chat");
+  const chatRes = await handleVideoControlRoute({
+    request: new Request(chatUrl.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "enable", source: "ios" }),
+    }),
+    url: chatUrl,
+    env: env as any,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+    nowMs: 1_797_100_000_000,
+  });
+  assert.ok(chatRes);
+  assert.equal(chatRes.status, 200);
+  const chatJson = (await chatRes.json()) as any;
+  assert.equal(chatJson.backend, "build-1:mhs+claude");
+  assert.equal(chatJson.via, "claude");
+  assert.equal(chatJson.confirm_token, "cfm_test_123");
+  assert.equal(chatJson.feed_entries.length, 3);
+});
+

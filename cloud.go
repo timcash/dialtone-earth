@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -85,21 +87,22 @@ type cachedVideoResponse struct {
 
 // CloudServerConfig configures the lightweight GCP VM origin and test runner.
 type CloudServerConfig struct {
-	ListenAddr     string
-	MeshOrigin     string
-	VideoOrigin    string
-	Token          string
-	DataDir        string
-	Nodes          []string
-	DialtoneBin    string
-	TaskBin        string
-	DiagInterval   time.Duration
-	PublishURL     string
-	PublishLive    bool
-	LiveToken      string
-	NoTasks        bool
-	HTTPClient     *http.Client
-	DiagRunnerFunc func(ctx context.Context) (*DiagLoopReport, error)
+	ListenAddr      string
+	MeshOrigin      string
+	VideoOrigin     string
+	RobotChatOrigin string
+	Token           string
+	DataDir         string
+	Nodes           []string
+	DialtoneBin     string
+	TaskBin         string
+	DiagInterval    time.Duration
+	PublishURL      string
+	PublishLive     bool
+	LiveToken       string
+	NoTasks         bool
+	HTTPClient      *http.Client
+	DiagRunnerFunc  func(ctx context.Context) (*DiagLoopReport, error)
 }
 
 type cloudOriginServer struct {
@@ -158,6 +161,7 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 	listen := fs.String("listen", "127.0.0.1:8795", "Loopback listen address")
 	meshOrigin := fs.String("mesh-origin", "http://127.0.0.1:8788", "Local dialtone daemon URL")
 	videoOrigin := fs.String("video-origin", "http://127.0.0.1:9730", "Local dialtone-video link import URL (build-1/video)")
+	robotChatOrigin := fs.String("robot-chat-origin", "http://127.0.0.1:5174", "Local robot-chat MHS+Claude backend URL (build-1/robot-chat)")
 	tokenFile := fs.String("token-file", "", "Path to MESH_ORIGIN_TOKEN file")
 	dataDirFlag := fs.String("data-dir", "", "Directory for local logs/diag output")
 	nodesCSV := fs.String("nodes", strings.Join(defaultCloudFleetNodes, ","), "Comma-separated cloud VM nodes")
@@ -221,19 +225,20 @@ func runCloudServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	srvObj, err := newCloudOriginServer(CloudServerConfig{
-		ListenAddr:   strings.TrimSpace(*listen),
-		MeshOrigin:   strings.TrimRight(strings.TrimSpace(*meshOrigin), "/"),
-		VideoOrigin:  strings.TrimRight(strings.TrimSpace(*videoOrigin), "/"),
-		Token:        token,
-		DataDir:      dataDir,
-		Nodes:        nodes,
-		DialtoneBin:  strings.TrimSpace(*dialtoneBin),
-		TaskBin:      strings.TrimSpace(*taskBin),
-		DiagInterval: *diagInterval,
-		PublishURL:   strings.TrimSpace(*publishURL),
-		PublishLive:  *publishLive,
-		LiveToken:    liveToken,
-		NoTasks:      *noTasks,
+		ListenAddr:      strings.TrimSpace(*listen),
+		MeshOrigin:      strings.TrimRight(strings.TrimSpace(*meshOrigin), "/"),
+		VideoOrigin:     strings.TrimRight(strings.TrimSpace(*videoOrigin), "/"),
+		RobotChatOrigin: strings.TrimRight(strings.TrimSpace(*robotChatOrigin), "/"),
+		Token:           token,
+		DataDir:         dataDir,
+		Nodes:           nodes,
+		DialtoneBin:     strings.TrimSpace(*dialtoneBin),
+		TaskBin:         strings.TrimSpace(*taskBin),
+		DiagInterval:    *diagInterval,
+		PublishURL:      strings.TrimSpace(*publishURL),
+		PublishLive:     *publishLive,
+		LiveToken:       liveToken,
+		NoTasks:         *noTasks,
 	})
 	if err != nil {
 		return err
@@ -326,6 +331,11 @@ func newCloudOriginServer(cfg CloudServerConfig) (*cloudOriginServer, error) {
 	} else {
 		cfg.VideoOrigin = strings.TrimRight(strings.TrimSpace(cfg.VideoOrigin), "/")
 	}
+	if strings.TrimSpace(cfg.RobotChatOrigin) == "" {
+		cfg.RobotChatOrigin = "http://127.0.0.1:5174"
+	} else {
+		cfg.RobotChatOrigin = strings.TrimRight(strings.TrimSpace(cfg.RobotChatOrigin), "/")
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -387,9 +397,10 @@ func sanitizeMeshStatePayload(raw map[string]any) map[string]any {
 func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	isStaging := path == "/__staging" || strings.HasPrefix(path, "/__staging/")
+	isRobotChatWrite := path == "/api/robot-chat/prompt" || path == "/api/robot-chat/estop"
 
-	// Non-staging routes are strictly read-only.
-	if !isStaging && r.Method != http.MethodGet && r.Method != http.MethodHead {
+	// Non-staging routes are strictly read-only except authenticated robot-chat prompt/estop proxy.
+	if !isStaging && !isRobotChatWrite && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeCloudJSON(w, http.StatusMethodNotAllowed, map[string]string{
 			"error": "Method not allowed; cloud origin bridge is read-only",
 		})
@@ -422,6 +433,20 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Live Claude + MHS robot-chat backend proxy (build-1:5174).
+	if path == "/api/robot-chat/history" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		s.proxyRobotChatHistory(w, r)
+		return
+	}
+	if path == "/api/robot-chat/prompt" && r.Method == http.MethodPost {
+		s.proxyRobotChatPrompt(w, r, false)
+		return
+	}
+	if path == "/api/robot-chat/estop" && r.Method == http.MethodPost {
+		s.proxyRobotChatPrompt(w, r, true)
+		return
+	}
+
 	// Read-only mesh & test routes for metal.dialtone.earth
 	if cloudAllowedMeshRoutes[path] {
 		s.proxyMeshRoute(w, r, path)
@@ -445,6 +470,137 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCloudJSON(w, http.StatusNotFound, map[string]string{"error": "Route not allowlisted"})
+}
+
+func (s *cloudOriginServer) proxyRobotChatHistory(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(s.cfg.RobotChatOrigin) == "" {
+		writeCloudJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Robot-chat origin not configured"})
+		return
+	}
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	if target == "" {
+		target = "jetson-13"
+	}
+	if !cloudSafeNodeIDRe.MatchString(target) {
+		writeCloudJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid target"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	upstreamURL := s.cfg.RobotChatOrigin + "/api/cell/chat/stream?target=" + url.QueryEscape(target)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL, nil)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid robot-chat upstream URL"})
+		return
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	// Use a client without a short global timeout for SSE reading; ctx controls cancellation.
+	sseClient := &http.Client{Transport: s.httpClient.Transport}
+	resp, err := sseClient.Do(req)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Robot-chat SSE upstream unreachable"})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("Robot-chat SSE returned HTTP %d", resp.StatusCode)})
+		return
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	eventName := ""
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") && (eventName == "snapshot" || eventName == "") {
+			rawJSON := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			var snap map[string]any
+			if err := json.Unmarshal([]byte(rawJSON), &snap); err == nil && snap != nil {
+				snap["ok"] = true
+				snap["backend"] = "build-1:mhs+claude"
+				writeCloudJSON(w, http.StatusOK, snap)
+				return
+			}
+		}
+	}
+	writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Robot-chat SSE snapshot timed out"})
+}
+
+func (s *cloudOriginServer) proxyRobotChatPrompt(w http.ResponseWriter, r *http.Request, forceEstop bool) {
+	if strings.TrimSpace(s.cfg.RobotChatOrigin) == "" {
+		writeCloudJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Robot-chat origin not configured"})
+		return
+	}
+	var in map[string]any
+	if !forceEstop {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+		if err != nil {
+			writeCloudJSON(w, http.StatusBadRequest, map[string]string{"error": "Failed reading prompt body"})
+			return
+		}
+		if err := json.Unmarshal(raw, &in); err != nil || in == nil {
+			writeCloudJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+			return
+		}
+	} else {
+		in = map[string]any{
+			"prompt": "estop",
+			"target": "jetson-13",
+			"source": "ios",
+		}
+	}
+	if _, ok := in["target"]; !ok || strings.TrimSpace(fmt.Sprint(in["target"])) == "" {
+		in["target"] = "jetson-13"
+	}
+	if _, ok := in["source"]; !ok || strings.TrimSpace(fmt.Sprint(in["source"])) == "" {
+		in["source"] = "ios"
+	}
+	in["stream"] = false
+
+	encoded, err := json.Marshal(in)
+	if err != nil {
+		writeCloudJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed encoding prompt payload"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 95*time.Second)
+	defer cancel()
+	upstreamURL := s.cfg.RobotChatOrigin + "/api/cell/prompt"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(encoded))
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Invalid robot-chat prompt URL"})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	// Long-timeout client for Claude + MHS MCP tool calls.
+	promptClient := &http.Client{Transport: s.httpClient.Transport, Timeout: 100 * time.Second}
+	resp, err := promptClient.Do(req)
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Robot-chat backend unreachable: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		writeCloudJSON(w, http.StatusBadGateway, map[string]string{"error": "Failed reading robot-chat backend response"})
+		return
+	}
+	var parsed map[string]any
+	if json.Unmarshal(respBody, &parsed) == nil && parsed != nil {
+		parsed["backend"] = "build-1:mhs+claude"
+		writeCloudJSON(w, resp.StatusCode, parsed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
 }
 
 func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Request) {

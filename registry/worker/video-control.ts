@@ -108,9 +108,22 @@ export interface RobotChatMessageRecord {
   error?: string;
 }
 
+export interface MhsChatFeedEntry {
+  seq: number;
+  ts: string;
+  target: string;
+  source: string;
+  clientId?: string;
+  level: "cmd" | "ok" | "info" | "warn" | "err" | string;
+  text: string;
+}
+
 export interface VideoControlEnv extends RbacEnv {
   CLOUDFLARE_MOQ_RELAY_URL?: string;
   METAL_VIDEO_HOST_NODE?: string;
+  METAL_ORIGIN?: { fetch: typeof fetch };
+  METAL_ORIGIN_URL?: string;
+  MESH_ORIGIN_TOKEN?: string;
 }
 
 const CONTROL_LEASE_PREFIX = "channel:control:lease:v1:";
@@ -1362,6 +1375,89 @@ export async function handleVideoControlRoute(opts: {
       return next;
     };
 
+    const urlObj = new URL(request.url);
+    const defaultTarget = (urlObj.searchParams.get("target") || "jetson-13").trim() || "jetson-13";
+    const metalOriginBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+    const canProxyMetalMhs =
+      channel === "metal" &&
+      Boolean(env.METAL_ORIGIN) &&
+      typeof env.MESH_ORIGIN_TOKEN === "string" &&
+      env.MESH_ORIGIN_TOKEN.trim().length > 0;
+
+    interface MetalChatSnapshot {
+      ok?: boolean;
+      backend?: string;
+      target?: string;
+      busy?: boolean;
+      busySource?: string | null;
+      entries?: MhsChatFeedEntry[];
+    }
+
+    const fetchMetalMhsHistory = async (target: string): Promise<MetalChatSnapshot | null> => {
+      if (!canProxyMetalMhs || !env.METAL_ORIGIN) return null;
+      try {
+        const res = await env.METAL_ORIGIN.fetch(
+          new Request(`${metalOriginBase}/api/robot-chat/history?target=${encodeURIComponent(target)}`, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${env.MESH_ORIGIN_TOKEN!.trim()}`,
+              Accept: "application/json",
+            },
+          }),
+        );
+        if (!res.ok) return null;
+        const parsed = (await res.json().catch(() => null)) as MetalChatSnapshot | null;
+        if (!parsed || !Array.isArray(parsed.entries)) return null;
+        return {
+          ...parsed,
+          entries: parsed.entries.slice(-120),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    interface MetalPromptResponse {
+      ok?: boolean;
+      target?: string;
+      deviceId?: string;
+      via?: string;
+      level?: string;
+      lines?: string[];
+      confirmToken?: string;
+      backend?: string;
+      error?: string;
+    }
+
+    const postMetalMhsPrompt = async (payload: {
+      prompt: string;
+      target: string;
+      confirmToken?: string;
+      source: string;
+      clientId: string;
+    }): Promise<{ status: number; data: MetalPromptResponse } | null> => {
+      if (!canProxyMetalMhs || !env.METAL_ORIGIN) return null;
+      try {
+        const res = await env.METAL_ORIGIN.fetch(
+          new Request(`${metalOriginBase}/api/robot-chat/prompt`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${env.MESH_ORIGIN_TOKEN!.trim()}`,
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              "X-Dialtone-Actor": email,
+            },
+            body: JSON.stringify(payload),
+          }),
+        );
+        const parsed = (await res.json().catch(() => null)) as MetalPromptResponse | null;
+        if (!parsed) return null;
+        return { status: res.status, data: parsed };
+      } catch {
+        return null;
+      }
+    };
+
     if (subroute === "robot-chat/state" && request.method === "GET") {
       const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
       const ticket = buildVideoRouteTicket({
@@ -1373,13 +1469,21 @@ export async function handleVideoControlRoute(opts: {
         relayUrl,
         nowMs,
       });
-      const messages = await loadMessages();
+      const [messages, mhsSnap] = await Promise.all([
+        loadMessages(),
+        fetchMetalMhsHistory(defaultTarget),
+      ]);
       return jsonResp(
         {
           ok: true,
           channel,
           plugin: "robot-chat",
           enabled: true,
+          backend: mhsSnap ? mhsSnap.backend || "build-1:mhs+claude" : "edge-fallback",
+          target: mhsSnap?.target || defaultTarget,
+          busy: Boolean(mhsSnap?.busy),
+          busy_source: mhsSnap?.busySource ?? null,
+          feed_entries: mhsSnap?.entries ?? [],
           viewer_email: email,
           is_superuser: isSuper,
           has_control: hasControl,
@@ -1397,6 +1501,17 @@ export async function handleVideoControlRoute(opts: {
       if (kv) {
         await kv.put(`${ROBOT_ESTOP_PREFIX}${channel}`, "1");
       }
+      const upstream = await postMetalMhsPrompt({
+        prompt: "estop",
+        target: defaultTarget,
+        source: "ios",
+        clientId: email,
+      });
+      const mhsSnap = upstream ? await fetchMetalMhsHistory(defaultTarget) : null;
+      const summary =
+        upstream?.data?.lines && upstream.data.lines.length > 0
+          ? upstream.data.lines.join("\n")
+          : `E-STOP engaged on #${channel} (${hostNode}) by ${email}.`;
       const rec: RobotChatMessageRecord = {
         id: `rc_${randomHex(6)}`,
         ts: nowIso,
@@ -1408,12 +1523,23 @@ export async function handleVideoControlRoute(opts: {
         had_control: hasControl,
         ok: true,
         action: "estop",
-        summary: `E-STOP engaged on #${channel} (${hostNode}) by ${email}.`,
+        summary,
         safety_note: "Emergency stop always permitted.",
       };
       const messages = await appendMessage(rec);
       return jsonResp(
-        { ok: true, channel, estop_active: true, message: rec, messages },
+        {
+          ok: true,
+          channel,
+          backend: upstream ? "build-1:mhs+claude" : "edge-fallback",
+          target: defaultTarget,
+          estop_active: true,
+          lines: upstream?.data?.lines ?? [summary],
+          feed_entries: mhsSnap?.entries ?? [],
+          busy: Boolean(mhsSnap?.busy),
+          message: rec,
+          messages,
+        },
         200,
         securityHeaders,
       );
@@ -1422,14 +1548,113 @@ export async function handleVideoControlRoute(opts: {
     if (subroute === "robot-chat/chat" && request.method === "POST") {
       const body = (await request.json().catch(() => ({}))) as {
         prompt?: string;
+        target?: string;
+        confirm_token?: string;
+        confirmToken?: string;
+        source?: string;
+        client_id?: string;
+        clientId?: string;
         dry_run?: boolean;
       };
-      const prompt = String(body.prompt || "").trim().slice(0, 500);
-      const dryRun = body.dry_run !== false; // default safe dry-run unless explicitly false
+      const prompt = String(body.prompt || "").trim().slice(0, 2000);
+      const target = String(body.target || defaultTarget).trim() || "jetson-13";
+      const confirmToken = String(body.confirm_token || body.confirmToken || "").trim().slice(0, 128);
+      const source = String(body.source || "ios").trim().slice(0, 32) || "ios";
+      const clientId = String(body.client_id || body.clientId || email).trim().slice(0, 120) || email;
+      const dryRun = body.dry_run === true;
+
+      if (!prompt && !confirmToken) {
+        return jsonResp({ ok: false, error: "prompt or confirm_token is required" }, 400, securityHeaders);
+      }
+
+      if (confirmToken && !hasControl && !isSuper) {
+        return jsonResp(
+          {
+            ok: false,
+            error: "Take Control (P0) before confirming a live robot action.",
+          },
+          403,
+          securityHeaders,
+        );
+      }
+
+      // Live Claude + MHS backend on build-1 via Cloudflare METAL_ORIGIN tunnel.
+      if (canProxyMetalMhs) {
+        const upstream = await postMetalMhsPrompt({
+          prompt,
+          target,
+          confirmToken: confirmToken || undefined,
+          source,
+          clientId,
+        });
+        if (upstream) {
+          const data = upstream.data;
+          const lines = Array.isArray(data.lines)
+            ? data.lines.map((l) => String(l))
+            : data.error
+              ? [String(data.error)]
+              : [];
+          const ok = data.ok !== false && upstream.status < 400;
+          const via = String(data.via || "claude");
+          const level = String(data.level || (ok ? "ok" : "err"));
+          const nextConfirmToken = typeof data.confirmToken === "string" && data.confirmToken ? data.confirmToken : null;
+          const lowerPrompt = prompt.toLowerCase();
+          if (lowerPrompt === "estop" || lowerPrompt === "e-stop") {
+            if (kv) await kv.put(`${ROBOT_ESTOP_PREFIX}${channel}`, "1");
+          } else if (confirmToken && lines.some((l) => l.includes("clear_estop"))) {
+            if (kv) await kv.delete(`${ROBOT_ESTOP_PREFIX}${channel}`);
+          }
+          const summary = lines.join("\n") || (ok ? "OK" : "Backend returned an error");
+          const rec: RobotChatMessageRecord = {
+            id: `rc_${randomHex(6)}`,
+            ts: nowIso,
+            channel,
+            sender_email: email,
+            sender_role: isSuper ? "superuser" : hasControl ? "control" : "member",
+            prompt: prompt || (confirmToken ? "confirm" : ""),
+            dry_run: dryRun,
+            had_control: hasControl,
+            ok,
+            action: via,
+            summary,
+            ...(nextConfirmToken ? { safety_note: "Awaiting operator confirmation before executing action." } : {}),
+            ...(!ok ? { error: summary } : {}),
+          };
+          const [messages, mhsSnap] = await Promise.all([
+            appendMessage(rec),
+            fetchMetalMhsHistory(target),
+          ]);
+          return jsonResp(
+            {
+              ok,
+              channel,
+              backend: data.backend || "build-1:mhs+claude",
+              target: data.target || target,
+              device_id: data.deviceId || "r0005_arm",
+              via,
+              level,
+              lines,
+              confirm_token: nextConfirmToken,
+              busy: Boolean(mhsSnap?.busy),
+              busy_source: mhsSnap?.busySource ?? null,
+              feed_entries: mhsSnap?.entries ?? [],
+              has_control: hasControl,
+              estop_active: lowerPrompt === "estop" || lowerPrompt === "e-stop" ? true : estopActive,
+              message: rec,
+              messages,
+            },
+            ok ? 200 : upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502,
+            securityHeaders,
+          );
+        }
+      }
+
+      // Offline / non-metal deterministic fallback.
+      const fallbackDryRun = body.dry_run !== false;
       const evalRes = evaluateRobotChatPrompt(prompt, {
         channel,
         hostNode,
-        dryRun,
+        dryRun: fallbackDryRun,
         hasControl,
         estopActive,
       });
@@ -1445,7 +1670,7 @@ export async function handleVideoControlRoute(opts: {
         sender_email: email,
         sender_role: isSuper ? "superuser" : hasControl ? "control" : "member",
         prompt,
-        dry_run: dryRun,
+        dry_run: fallbackDryRun,
         had_control: hasControl,
         ok: evalRes.ok,
         action: evalRes.action,
@@ -1458,6 +1683,12 @@ export async function handleVideoControlRoute(opts: {
         {
           ok: evalRes.ok,
           channel,
+          backend: "edge-fallback",
+          target,
+          lines: [evalRes.summary],
+          confirm_token: null,
+          busy: false,
+          feed_entries: [],
           has_control: hasControl,
           estop_active: evalRes.action === "estop" ? true : evalRes.action === "clear-estop" && evalRes.ok ? false : estopActive,
           message: rec,

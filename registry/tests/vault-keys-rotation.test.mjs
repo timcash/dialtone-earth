@@ -181,6 +181,36 @@ test("Superuser timcash@gmail.com can add, rotate, roll back, cancel, and delete
   assert.deepEqual(cancelOldJson.revoked_versions, [2]);
   assert.equal(r2.store.has("vault/cloudflare/v2.bin"), false);
 
+  // 5b. Superuser can unseal worker-sealed secrets directly from Cloudflare (zero vm-us/rosie dependency).
+  const unauthRead = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/vault/keys/cloudflare"),
+    env,
+  );
+  assert.equal(unauthRead.status, 401);
+
+  const readV3 = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/vault/keys/cloudflare", { headers: ownerAuth }),
+    env,
+  );
+  assert.equal(readV3.status, 200);
+  const readV3Json = await readV3.json();
+  assert.equal(readV3Json.ok, true);
+  assert.equal(readV3Json.format, "worker-sealed-aes256gcm");
+  assert.equal(readV3Json.version, 3);
+  assert.equal(readV3Json.plaintext, "SUPER_SECRET_CF_TOKEN_V3");
+
+  const postUnsealV3 = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/vault/keys/cloudflare/unseal", {
+      method: "POST",
+      headers: { ...ownerAuth, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    }),
+    env,
+  );
+  assert.equal(postUnsealV3.status, 200);
+  const postUnsealJson = await postUnsealV3.json();
+  assert.equal(postUnsealJson.plaintext, "SUPER_SECRET_CF_TOKEN_V3");
+
   // 6. Superuser admin HTML renders #vault-keys-table & #signing-keys-table WITHOUT leaking any secret text.
   const adminResp = await handleGatewayRequest(
     new Request("https://dialtone.earth/dialtone/admin", { headers: ownerAuth }),

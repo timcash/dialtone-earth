@@ -2063,6 +2063,7 @@ export async function handleGrantsRoute(opts: {
     const body = (await request.json().catch(() => ({}))) as {
       service?: string;
       secret_text?: string;
+      secret_raw_b64?: string;
       secret_b64?: string;
       note?: string;
       cancel_previous?: boolean;
@@ -2078,11 +2079,17 @@ export async function handleGrantsRoute(opts: {
       rawBytes = new Uint8Array(new ArrayBuffer(bin.length));
       for (let i = 0; i < bin.length; i++) rawBytes[i] = bin.charCodeAt(i);
       format = "client-encrypted";
+    } else if (typeof body.secret_raw_b64 === "string" && body.secret_raw_b64.trim()) {
+      const bin = atob(body.secret_raw_b64.trim());
+      const plainBytes = new Uint8Array(new ArrayBuffer(bin.length));
+      for (let i = 0; i < bin.length; i++) plainBytes[i] = bin.charCodeAt(i);
+      rawBytes = await sealAtRest(env, `vault-secret:${service}`, plainBytes);
+      format = "worker-sealed-aes256gcm";
     } else if (typeof body.secret_text === "string" && body.secret_text.length > 0) {
       rawBytes = await sealAtRest(env, `vault-secret:${service}`, new TextEncoder().encode(body.secret_text));
       format = "worker-sealed-aes256gcm";
     } else {
-      return jsonResp({ error: "secret_text or secret_b64 is required" }, 400, securityHeaders);
+      return jsonResp({ error: "secret_text, secret_raw_b64, or secret_b64 is required" }, 400, securityHeaders);
     }
     if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_VAULT_BLOB_BYTES) {
       return jsonResp({ error: `Secret payload must be 1..${MAX_VAULT_BLOB_BYTES} bytes` }, 400, securityHeaders);
@@ -2096,6 +2103,34 @@ export async function handleGrantsRoute(opts: {
       actor: superuser,
     });
     return jsonResp({ ok: true, ...meta }, 200, securityHeaders);
+  }
+
+  // Superuser-only Cloudflare-native secret unseal:
+  //   GET  /api/vault/keys/<service>[?x25519_pubkey=authpub1_...]
+  //   POST /api/vault/keys/<service>/unseal  (optional JSON body { x25519_pubkey })
+  const vaultKeyReadMatch = /^\/api\/vault\/keys\/([^/]+?)(?:\/(unseal))?$/.exec(path);
+  if (vaultKeyReadMatch) {
+    const service = vaultKeyReadMatch[1].trim().toLowerCase();
+    const isUnsealPost = vaultKeyReadMatch[2] === "unseal";
+    if ((isUnsealPost && request.method !== "POST") || (!isUnsealPost && request.method !== "GET")) {
+      return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+    }
+    const superuser = await resolveSuperuserEmail(request, env, host, nowSec);
+    if (!superuser) {
+      return jsonResp({ error: "Superuser authentication required" }, 401, securityHeaders);
+    }
+    let recipientX25519Pub = (url.searchParams.get("x25519_pubkey") || "").trim() || undefined;
+    if (isUnsealPost) {
+      const body = (await request.json().catch(() => ({}))) as { x25519_pubkey?: string };
+      if (typeof body.x25519_pubkey === "string" && body.x25519_pubkey.trim()) {
+        recipientX25519Pub = body.x25519_pubkey.trim();
+      }
+    }
+    const res = await readVaultBlobForLease(env, service, recipientX25519Pub);
+    if (!res.ok) {
+      return jsonResp({ ok: false, error: res.error }, res.status, securityHeaders);
+    }
+    return jsonResp(res, 200, securityHeaders);
   }
 
   if (path === "/api/vault/rollback" && request.method === "POST") {
