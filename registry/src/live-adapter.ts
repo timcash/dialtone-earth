@@ -118,7 +118,37 @@ export function adaptLiveMeshToNetwork(input: LiveMeshPayloads): MeshNetwork {
         : rttValues.length > 0
           ? Math.round((rttValues.reduce((a, b) => a + b, 0) / rttValues.length) * 10) / 10
           : null;
-    const pathMode = classifyPathMode(isSelf, n.observed_remote_addrs);
+    const rawRoute = asRecord(n.route_metrics);
+    const routeMetrics =
+      typeof rawRoute.route === "string" && rawRoute.route
+        ? {
+            route: rawRoute.route,
+            ...(typeof rawRoute.relay_url === "string" ? { relay_url: rawRoute.relay_url } : {}),
+            ...(typeof rawRoute.relay_region === "string" ? { relay_region: rawRoute.relay_region } : {}),
+            last_rtt_ms: asNumber(rawRoute.last_rtt_ms) ?? 0,
+            p50_rtt_ms: asNumber(rawRoute.p50_rtt_ms) ?? 0,
+            p95_rtt_ms: asNumber(rawRoute.p95_rtt_ms) ?? 0,
+            sample_count: asNumber(rawRoute.sample_count) ?? 0,
+          }
+        : null;
+    const rawPresence = asRecord(n.presence);
+    const presence =
+      asNumber(rawPresence.first_seen_unix) !== null
+        ? {
+            first_seen_unix: asNumber(rawPresence.first_seen_unix) ?? 0,
+            last_heartbeat_unix: asNumber(rawPresence.last_heartbeat_unix) ?? 0,
+            heartbeat_count: asNumber(rawPresence.heartbeat_count) ?? 0,
+            missed_heartbeats: asNumber(rawPresence.missed_heartbeats) ?? 0,
+            status: asString(rawPresence.status) || (online ? "online" : "offline"),
+          }
+        : null;
+
+    const pathMode =
+      routeMetrics?.route === "direct"
+        ? "direct"
+        : routeMetrics?.route === "relay"
+          ? "relay"
+          : classifyPathMode(isSelf, n.observed_remote_addrs);
 
     const nodeProcesses =
       Array.isArray(n.processes) && n.processes.length > 0
@@ -131,6 +161,7 @@ export function adaptLiveMeshToNetwork(input: LiveMeshPayloads): MeshNetwork {
       ? (asRecord(n.iroh_transport).advertised_relay_urls as unknown[])
       : [];
     const relayRegion =
+      routeMetrics?.relay_region ||
       asString(geo.label) ||
       extractRelayLabel(asString(relayUrls[0])) ||
       "iroh-relay";
@@ -151,6 +182,8 @@ export function adaptLiveMeshToNetwork(input: LiveMeshPayloads): MeshNetwork {
       rtt_ms: rttMs,
       peer_rtt_ms: cleanPeerRtt,
       path_mode: pathMode,
+      route_metrics: routeMetrics,
+      presence,
       gpuName: null,
       gpuLoadPercent: null,
       probeSummary,
