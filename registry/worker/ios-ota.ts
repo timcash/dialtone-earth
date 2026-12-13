@@ -296,11 +296,100 @@ export async function handleIosOtaRoute(opts: {
     });
   }
 
+  const OTA_PROGRESS_KV_KEY = "ios:ota:progress:v1";
+  const METAL_LOGS_KV_KEY = "channel:logs:v1:metal";
+
+  interface IosOtaProgress {
+    last_manifest_at?: string;
+    last_manifest_build?: number;
+    last_ipa_at?: string;
+    last_ipa_build?: number;
+    last_ipa_bytes?: number;
+    last_error?: string;
+    last_error_at?: string;
+  }
+
+  const loadProgress = async (): Promise<IosOtaProgress> => {
+    if (!kv) return {};
+    const raw = await kv.get(OTA_PROGRESS_KV_KEY);
+    if (!raw) return {};
+    try {
+      return (JSON.parse(raw) as IosOtaProgress) || {};
+    } catch {
+      return {};
+    }
+  };
+
+  const recordOtaEvent = async (
+    patch: Partial<IosOtaProgress>,
+    logItem?: { level: "info" | "warn" | "error"; code: string; message: string; http_status?: number },
+  ): Promise<void> => {
+    if (!kv) return;
+    const prev = await loadProgress();
+    const next: IosOtaProgress = { ...prev, ...patch };
+    await kv.put(OTA_PROGRESS_KV_KEY, JSON.stringify(next), { expirationTtl: 86400 });
+    if (logItem) {
+      try {
+        const rawLogs = await kv.get(METAL_LOGS_KV_KEY);
+        const parsed = rawLogs ? (JSON.parse(rawLogs) as unknown[]) : [];
+        const list = Array.isArray(parsed) ? parsed : [];
+        const entry = {
+          id: `log_${randomTokenHex(6)}`,
+          ts: nowIso,
+          channel: "metal",
+          level: logItem.level,
+          source: "worker-ota",
+          component: "ota",
+          actor: email || "itunesstored",
+          message: logItem.message,
+          ...(logItem.http_status ? { http_status: logItem.http_status } : {}),
+          code: logItem.code,
+        };
+        await kv.put(METAL_LOGS_KV_KEY, JSON.stringify([entry, ...list].slice(0, 250)), {
+          expirationTtl: 7 * 86400,
+        });
+      } catch {
+        // Never fail an OTA download because of log bookkeeping.
+      }
+    }
+  };
+
+  // 2c. GET /api/ios/ota/status — Live server-observed OTA download progress for the iOS Update Mode overlay
+  if (path === "/api/ios/ota/status" && (request.method === "GET" || request.method === "HEAD")) {
+    if (!email) {
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    const [rec, prog] = await Promise.all([loadLatest(), loadProgress()]);
+    return jsonResp(
+      {
+        ok: true,
+        build_number: rec?.build_number ?? 0,
+        bundle_id: rec?.bundle_id ?? "earth.dialtone.tasks.dev",
+        title: rec?.title ?? "Dialtone Dev",
+        ipa_bytes: rec?.bytes ?? 0,
+        last_manifest_at: prog.last_manifest_at ?? null,
+        last_manifest_build: prog.last_manifest_build ?? 0,
+        last_ipa_at: prog.last_ipa_at ?? null,
+        last_ipa_build: prog.last_ipa_build ?? 0,
+        last_ipa_bytes: prog.last_ipa_bytes ?? 0,
+        last_error: prog.last_error ?? null,
+        last_error_at: prog.last_error_at ?? null,
+        server_now: nowIso,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
   // 3. GET /api/ios/ota/manifest.plist?tok=<download_token> — Fetched by iOS itunesstored
   if (path === "/api/ios/ota/manifest.plist" && (request.method === "GET" || request.method === "HEAD")) {
     const rec = await loadLatest();
     const tok = (url.searchParams.get("tok") || "").trim();
     if (!rec || !constantTimeEqual(tok, rec.download_token)) {
+      await recordOtaEvent(
+        { last_error: "manifest_token_mismatch", last_error_at: nowIso },
+        { level: "warn", code: "OTA_MANIFEST_403", message: "iOS OTA manifest.plist rejected (invalid/stale token)", http_status: 403 },
+      );
       return jsonResp({ ok: false, error: "Invalid or expired OTA manifest token" }, 403, securityHeaders);
     }
     const ipaUrl = `${url.origin}/api/ios/ota/Dialtone.ipa?tok=${encodeURIComponent(rec.download_token)}`;
@@ -311,6 +400,17 @@ export async function handleIosOtaRoute(opts: {
       buildNumber: rec.build_number,
       title: rec.title,
     });
+    if (request.method === "GET") {
+      await recordOtaEvent(
+        { last_manifest_at: nowIso, last_manifest_build: rec.build_number, last_error: undefined },
+        {
+          level: "info",
+          code: "OTA_MANIFEST_SERVED",
+          message: `Served manifest.plist for ${rec.bundle_id} Build ${rec.build_number} to iOS`,
+          http_status: 200,
+        },
+      );
+    }
     return new Response(request.method === "HEAD" ? null : plist, {
       status: 200,
       headers: {
@@ -326,6 +426,10 @@ export async function handleIosOtaRoute(opts: {
     const rec = await loadLatest();
     const tok = (url.searchParams.get("tok") || "").trim();
     if (!rec || !constantTimeEqual(tok, rec.download_token)) {
+      await recordOtaEvent(
+        { last_error: "ipa_token_mismatch", last_error_at: nowIso },
+        { level: "warn", code: "OTA_IPA_403", message: "iOS OTA Dialtone.ipa rejected (invalid/stale token)", http_status: 403 },
+      );
       return jsonResp({ ok: false, error: "Invalid or expired OTA IPA token" }, 403, securityHeaders);
     }
     if (!r2) {
@@ -333,9 +437,24 @@ export async function handleIosOtaRoute(opts: {
     }
     const obj = await r2.get(rec.r2_key);
     if (!obj) {
+      await recordOtaEvent(
+        { last_error: "ipa_missing_r2", last_error_at: nowIso },
+        { level: "error", code: "OTA_IPA_404", message: `OTA IPA missing in R2 for Build ${rec.build_number}`, http_status: 404 },
+      );
       return jsonResp({ ok: false, error: "OTA IPA object missing in R2" }, 404, securityHeaders);
     }
     const bytes = request.method === "HEAD" ? null : await obj.arrayBuffer();
+    if (request.method === "GET") {
+      await recordOtaEvent(
+        { last_ipa_at: nowIso, last_ipa_build: rec.build_number, last_ipa_bytes: rec.bytes, last_error: undefined },
+        {
+          level: "info",
+          code: "OTA_IPA_SERVED",
+          message: `Streamed Dialtone.ipa (${(rec.bytes / 1024 / 1024).toFixed(1)} MB) for ${rec.bundle_id} Build ${rec.build_number} to iOS`,
+          http_status: 200,
+        },
+      );
+    }
     return new Response(bytes, {
       status: 200,
       headers: {
