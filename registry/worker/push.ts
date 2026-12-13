@@ -33,11 +33,12 @@ export interface RegisteredPushDevice {
 }
 
 export interface ApprovalPushPayload {
-  kind: "grant" | "cli_login" | "test";
+  kind: "grant" | "cli_login" | "test" | "update";
   title: string;
   subtitle?: string;
   body: string;
   badge?: number;
+  url?: string;
   grant_id?: string;
   state?: string;
   node_name?: string;
@@ -303,13 +304,14 @@ export async function sendApprovalPushToEmails(opts: {
       },
       sound: "default",
       ...(typeof payload.badge === "number" ? { badge: payload.badge } : {}),
-      category: "DIALTONE_APPROVAL",
+      category: payload.kind === "update" ? "DIALTONE_UPDATE" : "DIALTONE_APPROVAL",
       "interruption-level": "time-sensitive",
       "mutable-content": 1,
       "content-available": 1,
     },
     dialtone: {
       kind: payload.kind,
+      ...(payload.url ? { url: payload.url } : {}),
       ...(payload.grant_id ? { grant_id: payload.grant_id } : {}),
       ...(payload.state ? { state: payload.state } : {}),
       ...(payload.node_name ? { node_name: payload.node_name } : {}),
@@ -402,7 +404,8 @@ export async function handlePushRoute(opts: {
   if (
     path !== "/api/push/register" &&
     path !== "/api/push/devices" &&
-    path !== "/api/push/test"
+    path !== "/api/push/test" &&
+    path !== "/api/push/send"
   ) {
     return null;
   }
@@ -505,6 +508,47 @@ export async function handlePushRoute(opts: {
         title: "Dialtone Approvals Ready",
         subtitle: host,
         body: `Push notifications are active for ${email}. Future approvals can be tapped right here.`,
+      },
+      fetchImpl: opts.fetchImpl,
+      nowSec,
+    });
+    return jsonResp({ ok: true, ...result }, 200, securityHeaders);
+  }
+
+  if (path === "/api/push/send" && request.method === "POST") {
+    const body = (await request.json().catch(() => ({}))) as {
+      title?: string;
+      subtitle?: string;
+      body?: string;
+      kind?: string;
+      url?: string;
+      badge?: number;
+      emails?: string[];
+    };
+    const title = String(body.title || "").trim().slice(0, 120);
+    const msgBody = String(body.body || "").trim().slice(0, 400);
+    if (!title || !msgBody) {
+      return jsonResp({ error: "title and body are required" }, 400, securityHeaders);
+    }
+    const subtitle = body.subtitle ? String(body.subtitle).trim().slice(0, 120) : host;
+    const rawKind = String(body.kind || "update").trim().toLowerCase();
+    const kind: ApprovalPushPayload["kind"] =
+      rawKind === "grant" || rawKind === "cli_login" || rawKind === "test" ? rawKind : "update";
+    const pushUrl = body.url ? String(body.url).trim().slice(0, 512) : undefined;
+    const targetEmails =
+      Array.isArray(body.emails) && body.emails.length > 0 && email === "timcash@gmail.com"
+        ? body.emails.map((e) => normalizeEmail(String(e))).filter((e) => isValidEmail(e))
+        : [email];
+    const result = await sendApprovalPushToEmails({
+      env,
+      emails: targetEmails.length > 0 ? targetEmails : [email],
+      payload: {
+        kind,
+        title,
+        subtitle,
+        body: msgBody,
+        ...(typeof body.badge === "number" ? { badge: body.badge } : {}),
+        ...(pushUrl ? { url: pushUrl } : {}),
       },
       fetchImpl: opts.fetchImpl,
       nowSec,
