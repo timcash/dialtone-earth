@@ -4,6 +4,19 @@ import { getOwnerEmail } from "./live.ts";
 
 export type RbacRole = "admin" | "editor" | "viewer";
 export type RepoRole = "admin" | "write" | "read";
+export type PlatformCodeLevel = "none" | "read" | "write" | "promote";
+export type PlatformDeployLevel = "none" | "build_verify" | "deploy_staging" | "deploy_prod";
+export type PlatformScopeKey = "core:dialtone" | "core:video" | "core:assembler" | "core:plugins";
+
+export interface PlatformRbacGrant {
+  email: string;
+  scopes: Record<PlatformScopeKey, PlatformCodeLevel>;
+  plugin_publish: PlatformDeployLevel;
+  fleet_deploy: PlatformDeployLevel;
+  added_by: string;
+  updated_at: string;
+  note?: string;
+}
 
 export interface RbacMember {
   email: string;
@@ -45,6 +58,8 @@ export interface RbacState {
   channels: Record<string, RbacChannel>;
   /** Per-repo/plugin collaborator permissions: repo slug (or "*") -> email -> RepoPermission. */
   repos?: Record<string, Record<string, RepoPermission>>;
+  /** Platform capability scopes (core:dialtone, core:video, core:assembler, core:plugins, plugin_publish, fleet_deploy). */
+  platform_grants?: Record<string, PlatformRbacGrant>;
 }
 
 export interface CliDeviceRecord {
@@ -250,7 +265,58 @@ function defaultRbacState(env: RbacEnv): RbacState {
       },
     },
     repos: {},
+    platform_grants: {},
   };
+}
+
+export const PLATFORM_SCOPE_KEYS: PlatformScopeKey[] = [
+  "core:dialtone",
+  "core:video",
+  "core:assembler",
+  "core:plugins",
+];
+
+export function isValidPlatformCodeLevel(raw: string): raw is PlatformCodeLevel {
+  return raw === "none" || raw === "read" || raw === "write" || raw === "promote";
+}
+
+export function isValidPlatformDeployLevel(raw: string): raw is PlatformDeployLevel {
+  return raw === "none" || raw === "build_verify" || raw === "deploy_staging" || raw === "deploy_prod";
+}
+
+function platformCodeLevelToRepoRole(level: PlatformCodeLevel): RepoRole | null {
+  if (level === "promote") return "admin";
+  if (level === "write") return "write";
+  if (level === "read") return "read";
+  return null;
+}
+
+function platformDeployRank(level: PlatformDeployLevel): number {
+  if (level === "deploy_prod") return 3;
+  if (level === "deploy_staging") return 2;
+  if (level === "build_verify") return 1;
+  return 0;
+}
+
+export function platformScopeForRepo(repo: string): PlatformScopeKey | null {
+  const clean = normalizeRepoTarget(repo);
+  if (!clean || clean === "*") return null;
+  if (clean === "dialtone-video" || clean === "video") return "core:video";
+  if (clean === "assembler" || clean === "dialtone-assembler") return "core:assembler";
+  if (
+    clean === "dialtone" ||
+    clean === "dialtone-earth" ||
+    clean === "dialtone-shell" ||
+    clean === "dialtone-loop" ||
+    clean === "dialtone-agent" ||
+    clean === "net"
+  ) {
+    return "core:dialtone";
+  }
+  if (clean.startsWith("dialtone-") || clean === "robot-chat" || clean === "autoscreen" || clean === "template") {
+    return "core:plugins";
+  }
+  return null;
 }
 
 export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
@@ -292,6 +358,42 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
         }
       }
     }
+    const platform_grants: Record<string, PlatformRbacGrant> = {};
+    if (parsed.platform_grants && typeof parsed.platform_grants === "object") {
+      for (const [emailKey, rawGrant] of Object.entries(parsed.platform_grants)) {
+        const normEmail = normalizeEmail(rawGrant?.email || emailKey);
+        if (!isValidEmail(normEmail) || !rawGrant || typeof rawGrant !== "object") continue;
+        const scopes: Record<PlatformScopeKey, PlatformCodeLevel> = {
+          "core:dialtone": isValidPlatformCodeLevel(String(rawGrant.scopes?.["core:dialtone"] || ""))
+            ? rawGrant.scopes!["core:dialtone"]
+            : "none",
+          "core:video": isValidPlatformCodeLevel(String(rawGrant.scopes?.["core:video"] || ""))
+            ? rawGrant.scopes!["core:video"]
+            : "none",
+          "core:assembler": isValidPlatformCodeLevel(String(rawGrant.scopes?.["core:assembler"] || ""))
+            ? rawGrant.scopes!["core:assembler"]
+            : "none",
+          "core:plugins": isValidPlatformCodeLevel(String(rawGrant.scopes?.["core:plugins"] || ""))
+            ? rawGrant.scopes!["core:plugins"]
+            : "none",
+        };
+        const plugin_publish = isValidPlatformDeployLevel(String(rawGrant.plugin_publish || ""))
+          ? rawGrant.plugin_publish
+          : "none";
+        const fleet_deploy = isValidPlatformDeployLevel(String(rawGrant.fleet_deploy || ""))
+          ? rawGrant.fleet_deploy
+          : "none";
+        platform_grants[normEmail] = {
+          email: normEmail,
+          scopes,
+          plugin_publish,
+          fleet_deploy,
+          added_by: String(rawGrant.added_by || "system"),
+          updated_at: String(rawGrant.updated_at || fallback.channels[SUPERUSER_CHANNEL].updated_at),
+          ...(rawGrant.note ? { note: String(rawGrant.note).slice(0, 240) } : {}),
+        };
+      }
+    }
     // Always keep owner guaranteed in superuser & test channels so owner can never be locked out.
     const owner = getOwnerEmail(env);
     const superCh = channels[SUPERUSER_CHANNEL] || fallback.channels[SUPERUSER_CHANNEL];
@@ -327,7 +429,7 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
       metalCh.default_plugins = [...(fallback.channels.metal.default_plugins || [])];
     }
     channels.metal = metalCh;
-    return { channels, repos };
+    return { channels, repos, platform_grants };
   } catch {
     return fallback;
   }
@@ -453,8 +555,147 @@ export function getRepoRole(
       const direct = repoMap[candidate]?.[clean]?.role ?? null;
       best = maxRepoRole(best, direct);
     }
+    const scopeKey = platformScopeForRepo(target);
+    if (scopeKey) {
+      const pGrant = state.platform_grants?.[clean];
+      if (pGrant) {
+        best = maxRepoRole(best, platformCodeLevelToRepoRole(pGrant.scopes[scopeKey]));
+      }
+    }
   }
   return best;
+}
+
+export function getEffectivePlatformGrant(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+): {
+  email: string;
+  is_superuser: boolean;
+  scopes: Record<PlatformScopeKey, PlatformCodeLevel>;
+  plugin_publish: PlatformDeployLevel;
+  fleet_deploy: PlatformDeployLevel;
+  updated_at?: string;
+  added_by?: string;
+  note?: string;
+} {
+  const clean = normalizeEmail(email);
+  const isSuper = isSiteSuperuser(env, state, clean);
+  if (isSuper) {
+    return {
+      email: clean,
+      is_superuser: true,
+      scopes: {
+        "core:dialtone": "promote",
+        "core:video": "promote",
+        "core:assembler": "promote",
+        "core:plugins": "promote",
+      },
+      plugin_publish: "deploy_prod",
+      fleet_deploy: "deploy_prod",
+      added_by: "system",
+    };
+  }
+  const existing = state.platform_grants?.[clean];
+  return {
+    email: clean,
+    is_superuser: false,
+    scopes: existing
+      ? { ...existing.scopes }
+      : {
+          "core:dialtone": "none",
+          "core:video": "none",
+          "core:assembler": "none",
+          "core:plugins": "none",
+        },
+    plugin_publish: existing?.plugin_publish || "none",
+    fleet_deploy: existing?.fleet_deploy || "none",
+    updated_at: existing?.updated_at,
+    added_by: existing?.added_by,
+    note: existing?.note,
+  };
+}
+
+export function canPublishCorePlugin(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+  minLevel: PlatformDeployLevel = "build_verify",
+): boolean {
+  const eff = getEffectivePlatformGrant(env, state, email);
+  return platformDeployRank(eff.plugin_publish) >= platformDeployRank(minLevel);
+}
+
+export function canDeployFleet(
+  env: RbacEnv,
+  state: RbacState,
+  email: string,
+  minLevel: PlatformDeployLevel = "deploy_staging",
+): boolean {
+  const eff = getEffectivePlatformGrant(env, state, email);
+  return platformDeployRank(eff.fleet_deploy) >= platformDeployRank(minLevel);
+}
+
+export function upsertPlatformGrantInState(
+  state: RbacState,
+  actor: string,
+  input: {
+    email: string;
+    scopes?: Partial<Record<PlatformScopeKey, PlatformCodeLevel>>;
+    plugin_publish?: PlatformDeployLevel;
+    fleet_deploy?: PlatformDeployLevel;
+    note?: string;
+  },
+  nowIso = new Date().toISOString(),
+): PlatformRbacGrant {
+  const clean = normalizeEmail(input.email);
+  if (!isValidEmail(clean)) {
+    throw new Error("Valid email required for platform RBAC grant");
+  }
+  const prev = state.platform_grants?.[clean];
+  const scopes: Record<PlatformScopeKey, PlatformCodeLevel> = {
+    "core:dialtone": input.scopes?.["core:dialtone"] ?? prev?.scopes["core:dialtone"] ?? "none",
+    "core:video": input.scopes?.["core:video"] ?? prev?.scopes["core:video"] ?? "none",
+    "core:assembler": input.scopes?.["core:assembler"] ?? prev?.scopes["core:assembler"] ?? "none",
+    "core:plugins": input.scopes?.["core:plugins"] ?? prev?.scopes["core:plugins"] ?? "none",
+  };
+  for (const k of PLATFORM_SCOPE_KEYS) {
+    if (!isValidPlatformCodeLevel(scopes[k])) {
+      throw new Error(`Invalid level for ${k}: ${scopes[k]}`);
+    }
+  }
+  const plugin_publish = input.plugin_publish ?? prev?.plugin_publish ?? "none";
+  const fleet_deploy = input.fleet_deploy ?? prev?.fleet_deploy ?? "none";
+  if (!isValidPlatformDeployLevel(plugin_publish)) {
+    throw new Error(`Invalid plugin_publish level: ${plugin_publish}`);
+  }
+  if (!isValidPlatformDeployLevel(fleet_deploy)) {
+    throw new Error(`Invalid fleet_deploy level: ${fleet_deploy}`);
+  }
+  const grant: PlatformRbacGrant = {
+    email: clean,
+    scopes,
+    plugin_publish,
+    fleet_deploy,
+    added_by: normalizeEmail(actor) || actor,
+    updated_at: nowIso,
+    ...(input.note !== undefined
+      ? (input.note.trim() ? { note: input.note.trim().slice(0, 240) } : {})
+      : prev?.note
+        ? { note: prev.note }
+        : {}),
+  };
+  if (!state.platform_grants) state.platform_grants = {};
+  state.platform_grants[clean] = grant;
+  return grant;
+}
+
+export function revokePlatformGrantInState(state: RbacState, email: string): boolean {
+  const clean = normalizeEmail(email);
+  if (!clean || !state.platform_grants || !state.platform_grants[clean]) return false;
+  delete state.platform_grants[clean];
+  return true;
 }
 
 export function canReadRepo(
@@ -507,6 +748,23 @@ export function listUserRepos(
     const next = maxRepoRole(prev, perm.role);
     if (next) merged.set(repoKey, next);
   }
+  const pGrant = state.platform_grants?.[clean];
+  if (pGrant) {
+    const scopeRepos: Record<PlatformScopeKey, string[]> = {
+      "core:dialtone": ["dialtone", "dialtone-earth", "dialtone-shell", "dialtone-loop", "dialtone-agent", "net"],
+      "core:video": ["dialtone-video"],
+      "core:assembler": ["assembler", "dialtone-assembler"],
+      "core:plugins": ["dialtone-robot-chat", "dialtone-autoscreen", "dialtone-template"],
+    };
+    for (const k of PLATFORM_SCOPE_KEYS) {
+      const mapped = platformCodeLevelToRepoRole(pGrant.scopes[k]);
+      if (!mapped) continue;
+      for (const r of scopeRepos[k]) {
+        const next = maxRepoRole(merged.get(r) ?? null, mapped);
+        if (next) merged.set(r, next);
+      }
+    }
+  }
   return Array.from(merged.entries())
     .sort(([a], [b]) => (a === "*" ? -1 : b === "*" ? 1 : a.localeCompare(b)))
     .map(([repo, role]) => ({ repo, role }));
@@ -543,10 +801,11 @@ export async function isEmailAllowedForHostViaRbac(
     return canViewChannel(env, state, clean, "metal");
   }
   // On dialtone.earth (or localhost), any user explicitly added to /dialtone/admin,
-  // any /<channel>/admin, or granted access to any hosted repo/plugin can sign in.
+  // any /<channel>/admin, or granted access to any hosted repo/plugin/platform scope can sign in.
   for (const ch of Object.values(state.channels)) {
     if (ch.members?.[clean]) return true;
   }
+  if (state.platform_grants?.[clean]) return true;
   if (hasAnyRepoAccess(env, state, clean)) return true;
   return false;
 }

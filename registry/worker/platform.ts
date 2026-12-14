@@ -37,12 +37,15 @@ import {
   canEditPlatform,
   canViewChannel,
   deletePkceSession,
+  getEffectivePlatformGrant,
   getPkceSession,
   hasAnyRepoAccess,
   hasTestWorkbenchAccess,
   isSiteSuperuser,
   isValidChannelSlug,
   isValidEmail,
+  isValidPlatformCodeLevel,
+  isValidPlatformDeployLevel,
   isValidRepoPermissionTarget,
   isValidRepoRole,
   isValidRole,
@@ -53,15 +56,22 @@ import {
   mintCliDeviceToken,
   normalizeEmail,
   normalizeRepoTarget,
+  PLATFORM_SCOPE_KEYS,
   putPkceSession,
   randomTokenHex,
   revokeCliDeviceById,
   revokeCliDeviceByToken,
+  revokePlatformGrantInState,
   saveRbacState,
   sha256Base64Url,
   SUPERUSER_CHANNEL,
+  upsertPlatformGrantInState,
   verifyCliBearerToken,
   type ChannelPluginAuth,
+  type PlatformCodeLevel,
+  type PlatformDeployLevel,
+  type PlatformRbacGrant,
+  type PlatformScopeKey,
   type RbacChannel,
   type RbacRole,
   type RbacState,
@@ -457,6 +467,7 @@ function renderAdminHtml(opts: {
   hostedRepos: StoredRepoRecord[];
   hostedPlugins: string[];
   repoPermissions: RepoPermission[];
+  platformGrants?: PlatformRbacGrant[];
   joinTokens: ChannelJoinTokenRecord[];
   origin: string;
   actorEmail: string;
@@ -935,6 +946,42 @@ function renderAdminHtml(opts: {
   </section>
   ${channelPluginsSection}
   ${vmQuickJoinSection}
+  ${opts.isSuperuserPage ? (() => {
+    const pGrants = opts.platformGrants || [];
+    const pRows = pGrants.map((g) => `<tr>
+      <td data-label="EMAIL"><strong>${escapeHtml(g.email)}</strong>${g.note ? `<div class="muted" style="font-size:11px">${escapeHtml(g.note)}</div>` : ""}</td>
+      <td data-label="CORE:DIALTONE"><code>${escapeHtml(g.scopes["core:dialtone"])}</code></td>
+      <td data-label="CORE:VIDEO"><code>${escapeHtml(g.scopes["core:video"])}</code></td>
+      <td data-label="CORE:ASSEMBLER"><code>${escapeHtml(g.scopes["core:assembler"])}</code></td>
+      <td data-label="CORE:PLUGINS"><code>${escapeHtml(g.scopes["core:plugins"])}</code></td>
+      <td data-label="PLUGIN PUBLISH"><code>${escapeHtml(g.plugin_publish)}</code></td>
+      <td data-label="FLEET DEPLOY"><code>${escapeHtml(g.fleet_deploy)}</code></td>
+      <td class="action-cell"><button class="rm-platform-rbac secondary" data-email="${escapeHtml(g.email)}">Revoke</button></td>
+    </tr>`).join("");
+    const codeOpts = `<option value="none">none</option><option value="read">read</option><option value="write">write</option><option value="promote">promote</option>`;
+    const depOpts = `<option value="none">none</option><option value="build_verify">build_verify</option><option value="deploy_staging">deploy_staging</option><option value="deploy_prod">deploy_prod</option>`;
+    return `<section class="card" id="platform-rbac-section">
+      <h2>PLATFORM RBAC: CORE OS, ASSEMBLER SDK, VIDEO &amp; PLUGINS</h2>
+      <p class="muted">Grant least-privilege scopes across Dialtone OS (<code>core:dialtone</code>), Smart Video (<code>core:video</code>), Assembler Engine &amp; SDK (<code>core:assembler</code>), and Core Plugins (<code>core:plugins</code>) plus <code>plugin_publish</code> &amp; <code>fleet_deploy</code>. White-label client app RBAC (e.g. <code>amr.tools</code>) is managed separately in each client site's <code>/admin</code>.</p>
+      <div class="table-wrap">
+      <table class="mobile-cards">
+        <thead><tr><th>EMAIL</th><th>CORE:DIALTONE</th><th>CORE:VIDEO</th><th>CORE:ASSEMBLER</th><th>CORE:PLUGINS</th><th>PLUGIN PUBLISH</th><th>FLEET DEPLOY</th><th>ACTION</th></tr></thead>
+        <tbody>${pRows || '<tr class="empty-row"><td colspan="8" class="muted empty-cell">Only site superusers currently hold platform scopes. Grant scoped access below.</td></tr>'}</tbody>
+      </table>
+      </div>
+      <form id="platform-rbac-form" class="inline-form" style="flex-wrap:wrap;gap:8px;margin-top:10px;">
+        <input name="email" type="email" inputmode="email" autocapitalize="none" placeholder="engineer@example.com" required />
+        <label class="check-row"><span>dialtone</span><select name="core_dialtone">${codeOpts}</select></label>
+        <label class="check-row"><span>video</span><select name="core_video">${codeOpts}</select></label>
+        <label class="check-row"><span>assembler</span><select name="core_assembler">${codeOpts}</select></label>
+        <label class="check-row"><span>plugins</span><select name="core_plugins">${codeOpts}</select></label>
+        <label class="check-row"><span>publish</span><select name="plugin_publish">${depOpts}</select></label>
+        <label class="check-row"><span>fleet</span><select name="fleet_deploy">${depOpts}</select></label>
+        <input name="note" placeholder="note (optional)" style="min-width:140px;" />
+        <button type="submit">Save Platform RBAC</button>
+      </form>
+    </section>`;
+  })() : ""}
   ${reposAccessSection}
   ${llmInviteSection}
   <section class="card">
@@ -1167,6 +1214,25 @@ function renderAdminHtml(opts: {
   });
   document.querySelectorAll('.rm-repo-perm').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/admin/dialtone/repos?email=' + encodeURIComponent(b.dataset.email) + '&repo=' + encodeURIComponent(b.dataset.repo), 'DELETE'));
+  });
+  document.getElementById('platform-rbac-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    postJson('/api/admin/platform-rbac', 'POST', {
+      email: fd.get('email'),
+      scopes: {
+        'core:dialtone': fd.get('core_dialtone'),
+        'core:video': fd.get('core_video'),
+        'core:assembler': fd.get('core_assembler'),
+        'core:plugins': fd.get('core_plugins'),
+      },
+      plugin_publish: fd.get('plugin_publish'),
+      fleet_deploy: fd.get('fleet_deploy'),
+      note: fd.get('note') || '',
+    });
+  });
+  document.querySelectorAll('.rm-platform-rbac').forEach((b) => {
+    b.addEventListener('click', () => postJson('/api/admin/platform-rbac?email=' + encodeURIComponent(b.dataset.email), 'DELETE'));
   });
   document.querySelectorAll('.rm-grant').forEach((b) => {
     b.addEventListener('click', () => postJson('/api/grants/revoke', 'POST', {
@@ -1902,6 +1968,124 @@ export async function handlePlatformRoute({
     return handleLanesApi(request, env, ident.email, securityHeaders, nowSec);
   }
 
+  // --- 3b. Platform RBAC APIs (/api/platform/rbac/whoami, /api/admin/platform-rbac) ---
+  if (path === "/api/platform/rbac/whoami" && request.method === "GET") {
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    const effective = getEffectivePlatformGrant(env, rbac, ident.email);
+    return jsonResp(
+      {
+        ok: true,
+        ...effective,
+        repos: listUserRepos(env, rbac, ident.email),
+        channels: listUserChannels(env, rbac, ident.email),
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  if (path === "/api/admin/platform-rbac" || path.startsWith("/api/admin/platform-rbac/")) {
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    if (!ident.isSuperuser) {
+      return jsonResp({ ok: false, error: "Forbidden: site superuser required for platform RBAC" }, 403, securityHeaders);
+    }
+    if (request.method === "GET") {
+      const grants = Object.values(rbac.platform_grants || {}).sort((a, b) => a.email.localeCompare(b.email));
+      return jsonResp(
+        {
+          ok: true,
+          scope_keys: PLATFORM_SCOPE_KEYS,
+          code_levels: ["none", "read", "write", "promote"],
+          deploy_levels: ["none", "build_verify", "deploy_staging", "deploy_prod"],
+          grants,
+        },
+        200,
+        securityHeaders,
+      );
+    }
+    if (request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        email?: string;
+        scopes?: Record<string, string>;
+        plugin_publish?: string;
+        fleet_deploy?: string;
+        note?: string;
+      };
+      const targetEmail = normalizeEmail(String(body.email || ""));
+      if (!isValidEmail(targetEmail)) {
+        return jsonResp({ ok: false, error: "Valid email is required" }, 400, securityHeaders);
+      }
+      const scopesIn: Partial<Record<PlatformScopeKey, PlatformCodeLevel>> = {};
+      if (body.scopes && typeof body.scopes === "object") {
+        for (const key of PLATFORM_SCOPE_KEYS) {
+          if (body.scopes[key] !== undefined) {
+            const lvl = String(body.scopes[key]).trim().toLowerCase();
+            if (!isValidPlatformCodeLevel(lvl)) {
+              return jsonResp({ ok: false, error: `Invalid level for ${key}: ${lvl}` }, 400, securityHeaders);
+            }
+            scopesIn[key] = lvl;
+          }
+        }
+      }
+      let pluginPublish: PlatformDeployLevel | undefined;
+      if (body.plugin_publish !== undefined) {
+        const lvl = String(body.plugin_publish).trim().toLowerCase();
+        if (!isValidPlatformDeployLevel(lvl)) {
+          return jsonResp({ ok: false, error: `Invalid plugin_publish level: ${lvl}` }, 400, securityHeaders);
+        }
+        pluginPublish = lvl;
+      }
+      let fleetDeploy: PlatformDeployLevel | undefined;
+      if (body.fleet_deploy !== undefined) {
+        const lvl = String(body.fleet_deploy).trim().toLowerCase();
+        if (!isValidPlatformDeployLevel(lvl)) {
+          return jsonResp({ ok: false, error: `Invalid fleet_deploy level: ${lvl}` }, 400, securityHeaders);
+        }
+        fleetDeploy = lvl;
+      }
+      const grant = upsertPlatformGrantInState(rbac, ident.email, {
+        email: targetEmail,
+        scopes: scopesIn,
+        plugin_publish: pluginPublish,
+        fleet_deploy: fleetDeploy,
+        note: typeof body.note === "string" ? body.note : undefined,
+      });
+      await saveRbacState(env, rbac);
+      return jsonResp(
+        {
+          ok: true,
+          grant,
+          effective_repos: listUserRepos(env, rbac, targetEmail),
+        },
+        200,
+        securityHeaders,
+      );
+    }
+    if (request.method === "DELETE") {
+      const suffix = path.startsWith("/api/admin/platform-rbac/")
+        ? decodeURIComponent(path.slice("/api/admin/platform-rbac/".length))
+        : "";
+      const targetEmail = normalizeEmail(suffix || url.searchParams.get("email") || "");
+      if (!isValidEmail(targetEmail)) {
+        return jsonResp({ ok: false, error: "Valid email is required" }, 400, securityHeaders);
+      }
+      const revoked = revokePlatformGrantInState(rbac, targetEmail);
+      if (revoked) {
+        await saveRbacState(env, rbac);
+      }
+      return jsonResp({ ok: true, email: targetEmail, revoked }, 200, securityHeaders);
+    }
+    return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+  }
+
   // --- 4. Admin APIs (/api/admin/<channel>/*) ---
   const adminApiMatch = /^\/api\/admin\/([a-z0-9][a-z0-9-]{0,31})\/(members|origins|devices|channels|repos)$/.exec(path);
   if (adminApiMatch) {
@@ -2469,6 +2653,9 @@ export async function handlePlatformRoute({
         hostedRepos,
         hostedPlugins,
         repoPermissions,
+        platformGrants: isSuperPage
+          ? Object.values(rbac.platform_grants || {}).sort((a, b) => a.email.localeCompare(b.email))
+          : [],
         joinTokens,
         origin: url.origin,
         actorEmail: ident.email,
