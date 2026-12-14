@@ -125,10 +125,14 @@ test("P0 control lease preempts watchers onto Cloudflare MoQ Relay and gates liv
   assert.equal(clamped.status, 400);
   assert.match(clamped.json.message.summary, /Safety clamp/);
 
-  // 6. Any channel member (even without P0 control) can ALWAYS trigger E-STOP
+  // 6. Any channel member (even without P0 control) can ALWAYS trigger E-STOP,
+  // and without a live robot-gateway ACK it latches local inhibit and fails closed (503 unconfirmed).
   const estop = await call("POST", "/api/channels/metal/robot-chat/estop", "alice@example.com");
-  assert.equal(estop.status, 200);
-  assert.equal(estop.json.estop_active, true);
+  assert.equal(estop.status, 503);
+  assert.equal(estop.json.ok, false);
+  assert.equal(estop.json.estop_active, false);
+  assert.equal(estop.json.estop_confirmed, false);
+  assert.equal(estop.json.local_motion_inhibit, true);
 
   // 7. Channels without robot-chat enabled return 403
   const disabledCh = await call("GET", "/api/channels/test/robot-chat/state", "timcash@gmail.com");
@@ -447,7 +451,108 @@ test("robot-chat/telemetry proxies live r0005_arm joints and logs upstream error
   assert.equal(fallbackRes?.status, 200);
   const fallbackBody = (await fallbackRes!.json()) as any;
   assert.equal(fallbackBody.connected, false);
-  assert.equal(fallbackBody.actual_rad.length, 6);
+  assert.equal(fallbackBody.actual_rad, null);
+  assert.equal(fallbackBody.telemetry_valid, false);
 });
+
+test("F1/V7b: chat-path estop/e-stop/stop/halt delegates to truthful non-LLM E-stop handler (zero false acks)", async () => {
+  const prompts = ["estop", "e-stop", "stop", "halt", "emergency stop"];
+
+  // 1. Fault injection (unbound METAL_ORIGIN and HTTP 500 upstream) -> NEVER returns estop_active:true or edge-fallback
+  for (const prompt of prompts) {
+    for (const hasOrigin of [false, true]) {
+      const kv = makeMemoryKv();
+      const seenPaths: string[] = [];
+      const env = {
+        DIALTONE_AUTH_TOKENS: kv,
+        OWNER_EMAIL: "timcash@gmail.com",
+        ...(hasOrigin
+          ? {
+              MESH_ORIGIN_TOKEN: "origin-secret-token-123456",
+              METAL_ORIGIN: {
+                fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+                  const req = input instanceof Request ? input : new Request(input, init);
+                  seenPaths.push(new URL(req.url).pathname);
+                  return new Response(JSON.stringify({ ok: false, error: "gateway down" }), {
+                    status: 500,
+                    headers: { "Content-Type": "application/json" },
+                  });
+                },
+              },
+            }
+          : {}),
+      };
+      const url = new URL("https://dialtone.earth/api/channels/metal/robot-chat/chat");
+      const res = await handleVideoControlRoute({
+        request: new Request(url.toString(), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt, dry_run: true }),
+        }),
+        url,
+        env,
+        actorEmail: "timcash@gmail.com",
+        securityHeaders: {},
+      });
+      assert.ok(res);
+      const body = (await res!.json()) as any;
+      assert.ok(res!.status >= 500, `chat prompt '${prompt}' (origin=${hasOrigin}) must fail closed >=500, got ${res!.status}`);
+      assert.equal(body.ok, false);
+      assert.equal(body.estop_active, false);
+      assert.equal(body.estop_confirmed, false);
+      assert.equal(body.local_motion_inhibit, true);
+      assert.equal(body.status, "unconfirmed");
+      assert.notEqual(body.backend, "edge-fallback");
+      assert.ok(!seenPaths.some((p) => p.includes("/robot-chat/prompt")), `must never hit LLM prompt lane (seen: ${seenPaths.join(",")})`);
+    }
+  }
+
+  // 2. Confirmed upstream ACK via dedicated /api/robot-chat/estop lane -> HTTP 200 confirmed
+  const kv = makeMemoryKv();
+  const seenPaths: string[] = [];
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    OWNER_EMAIL: "timcash@gmail.com",
+    MESH_ORIGIN_TOKEN: "origin-secret-token-123456",
+    METAL_ORIGIN: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const p = new URL(req.url).pathname;
+        seenPaths.push(p);
+        if (p.includes("/robot-chat/estop")) {
+          return new Response(
+            JSON.stringify({ ok: true, estop_active: true, estop_confirmed: true, device_id: "r0005_arm" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, entries: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    },
+  };
+  const url = new URL("https://dialtone.earth/api/channels/metal/robot-chat/chat");
+  const res = await handleVideoControlRoute({
+    request: new Request(url.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "stop" }),
+    }),
+    url,
+    env,
+    actorEmail: "timcash@gmail.com",
+    securityHeaders: {},
+  });
+  assert.equal(res?.status, 200);
+  const body = (await res!.json()) as any;
+  assert.equal(body.ok, true);
+  assert.equal(body.estop_active, true);
+  assert.equal(body.estop_confirmed, true);
+  assert.equal(body.status, "confirmed");
+  assert.ok(seenPaths.some((p) => p.includes("/robot-chat/estop")), "must call dedicated /robot-chat/estop");
+  assert.ok(!seenPaths.some((p) => p.includes("/robot-chat/prompt")), "must never call LLM /robot-chat/prompt");
+});
+
 
 

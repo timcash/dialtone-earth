@@ -51,8 +51,10 @@ export interface VideoGovernorSnapshot {
   shed_label: string;
   p0_active: boolean;
   p0_holder?: string;
-  p0_rtt_ms?: number;
-  p0_fps?: number;
+  p0_rtt_ms?: number | null;
+  p0_fps?: number | null;
+  age_ms?: number | null;
+  measured?: boolean;
   wan_tx_mbps?: number;
   wan_cap_mbps?: number;
   watchers_count: number;
@@ -87,6 +89,7 @@ export interface VideoRouteTicket {
   control_lease_id?: string;
   control_holder?: string | null;
   shed_watchers_on_pressure: boolean;
+  idr_recovery: boolean;
   default_track: string;
   max_resolution: string;
   direct: {
@@ -143,10 +146,16 @@ const CONTROL_LEASE_PREFIX = "channel:control:lease:v1:";
 const VIDEO_GOV_PREFIX = "channel:video:gov:v1:";
 const ROBOT_CHAT_LOG_PREFIX = "channel:robotchat:log:v1:";
 const ROBOT_ESTOP_PREFIX = "channel:robotchat:estop:v1:";
+const ROBOT_ESTOP_GEN_PREFIX = "channel:robotchat:estop_gen:v1:";
+const ROBOT_CONFIRM_PREFIX = "channel:robotchat:confirm:v1:";
 const MAX_CHAT_HISTORY = 50;
 const DEFAULT_LEASE_TTL_SEC = 900;
 const MAX_LEASE_TTL_SEC = 3600;
 const DEFAULT_HEARTBEAT_TIMEOUT_SEC = 180;
+const MAX_VIDEO_FRAME_AGE_MS = 250;
+const MAX_TELEMETRY_AGE_MS = 500;
+const MAX_OPERATOR_DEADMAN_MS = 500;
+const CONFIRM_TOKEN_TTL_MS = 30_000;
 const DEFAULT_MOQ_RELAY_URL = "https://relay.cloudflare.mediaoverquic.com";
 
 function jsonResp(
@@ -324,13 +333,30 @@ async function loadGovernor(
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as VideoGovernorSnapshot;
+        const measured =
+          typeof parsed.measured === "boolean"
+            ? parsed.measured
+            : typeof parsed.p0_rtt_ms === "number" && Number.isFinite(parsed.p0_rtt_ms);
         return {
           ...parsed,
           p0_active: Boolean(lease),
           p0_holder: lease?.holder_email,
+          p0_rtt_ms:
+            measured && typeof parsed.p0_rtt_ms === "number" && Number.isFinite(parsed.p0_rtt_ms)
+              ? parsed.p0_rtt_ms
+              : null,
+          p0_fps:
+            measured && typeof parsed.p0_fps === "number" && Number.isFinite(parsed.p0_fps)
+              ? parsed.p0_fps
+              : null,
+          age_ms:
+            typeof parsed.age_ms === "number" && Number.isFinite(parsed.age_ms)
+              ? parsed.age_ms
+              : null,
+          measured,
         };
       } catch {
-        // fall through to default
+        // fall through to unmeasured default
       }
     }
   }
@@ -341,8 +367,10 @@ async function loadGovernor(
     shed_label: shedLabelFor(shedLevel),
     p0_active: Boolean(lease),
     p0_holder: lease?.holder_email,
-    p0_rtt_ms: lease ? 26 : undefined,
-    p0_fps: lease ? 20 : undefined,
+    p0_rtt_ms: null,
+    p0_fps: null,
+    age_ms: null,
+    measured: false,
     wan_tx_mbps: lease ? 1.8 : 0.0,
     wan_cap_mbps: 8.0,
     watchers_count: 0,
@@ -350,6 +378,38 @@ async function loadGovernor(
     relay_rendition: lease ? "video/mosaic-low" : "dormant",
     updated_at: nowIso,
   };
+}
+
+function isVideoGovernorStale(gov: VideoGovernorSnapshot): boolean {
+  return (
+    typeof gov.age_ms === "number" &&
+    Number.isFinite(gov.age_ms) &&
+    gov.age_ms > MAX_VIDEO_FRAME_AGE_MS
+  );
+}
+
+function isValidSixAxisJointArray(arr: unknown): arr is number[] {
+  return (
+    Array.isArray(arr) &&
+    arr.length === 6 &&
+    arr.every((v) => typeof v === "number" && Number.isFinite(v))
+  );
+}
+
+function isReadOnlyChatPrompt(rawPrompt: string): boolean {
+  const lower = rawPrompt.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower === "ping" ||
+    lower === "status" ||
+    lower === "health" ||
+    lower === "help" ||
+    lower.startsWith("cam") ||
+    lower.includes("video") ||
+    lower.includes("mosaic") ||
+    lower.includes("tag") ||
+    lower.includes("april")
+  );
 }
 
 export function buildVideoRouteTicket(opts: {
@@ -412,6 +472,7 @@ export function buildVideoRouteTicket(opts: {
     ...(isControlHolder && opts.lease ? { control_lease_id: opts.lease.lease_id } : {}),
     control_holder: opts.lease?.holder_email ?? null,
     shed_watchers_on_pressure: true,
+    idr_recovery: opts.governor.shed_level >= 2,
     default_track: defaultTrack,
     max_resolution: maxResolution,
     direct: {
@@ -2085,6 +2146,8 @@ export async function handleVideoControlRoute(opts: {
       shed_level?: number;
       p0_rtt_ms?: number;
       p0_fps?: number;
+      age_ms?: number;
+      measured?: boolean;
       wan_tx_mbps?: number;
       wan_cap_mbps?: number;
       watchers_count?: number;
@@ -2103,8 +2166,13 @@ export async function handleVideoControlRoute(opts: {
       gov.shed_level = body.shed_level as GovernorShedLevel;
       gov.shed_label = shedLabelFor(gov.shed_level);
     }
-    if (typeof body.p0_rtt_ms === "number") gov.p0_rtt_ms = body.p0_rtt_ms;
-    if (typeof body.p0_fps === "number") gov.p0_fps = body.p0_fps;
+    if (typeof body.p0_rtt_ms === "number" && Number.isFinite(body.p0_rtt_ms)) {
+      gov.p0_rtt_ms = body.p0_rtt_ms;
+      gov.measured = true;
+    }
+    if (typeof body.p0_fps === "number" && Number.isFinite(body.p0_fps)) gov.p0_fps = body.p0_fps;
+    if (typeof body.age_ms === "number" && Number.isFinite(body.age_ms)) gov.age_ms = body.age_ms;
+    if (typeof body.measured === "boolean") gov.measured = body.measured;
     if (typeof body.wan_tx_mbps === "number") gov.wan_tx_mbps = body.wan_tx_mbps;
     if (typeof body.wan_cap_mbps === "number") gov.wan_cap_mbps = body.wan_cap_mbps;
     if (typeof body.watchers_count === "number") gov.watchers_count = body.watchers_count;
@@ -2268,9 +2336,45 @@ export async function handleVideoControlRoute(opts: {
       error?: string;
     }
 
+    interface MetalEstopResponse {
+      ok?: boolean;
+      estop_active?: boolean;
+      estop_confirmed?: boolean;
+      device_id?: string;
+      lines?: string[];
+      error?: string;
+    }
+
+    interface BoundConfirmTokenRecord {
+      token: string;
+      channel: string;
+      target: string;
+      actor_email: string;
+      issued_at_ms: number;
+      expires_at_ms: number;
+      estop_gen: number;
+      used: boolean;
+    }
+
+    const loadEstopGen = async (): Promise<number> => {
+      if (!kv) return 0;
+      const raw = await kv.get(`${ROBOT_ESTOP_GEN_PREFIX}${channel}`);
+      const n = raw ? Number.parseInt(raw, 10) : 0;
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+
+    const bumpEstopGen = async (): Promise<number> => {
+      const next = (await loadEstopGen()) + 1;
+      if (kv) {
+        await kv.put(`${ROBOT_ESTOP_GEN_PREFIX}${channel}`, String(next));
+      }
+      return next;
+    };
+
     const postMetalMhsPrompt = async (payload: {
       prompt: string;
       target: string;
+      dry_run: boolean;
       confirmToken?: string;
       source: string;
       clientId: string;
@@ -2297,6 +2401,33 @@ export async function handleVideoControlRoute(opts: {
       }
     };
 
+    const postMetalRobotEstop = async (payload: {
+      target: string;
+      channel: string;
+      actor: string;
+    }): Promise<{ status: number; data: MetalEstopResponse } | null> => {
+      if (!canProxyMetalMhs || !env.METAL_ORIGIN) return null;
+      try {
+        const res = await env.METAL_ORIGIN.fetch(
+          new Request(`${metalOriginBase}/api/robot-chat/estop`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${env.MESH_ORIGIN_TOKEN!.trim()}`,
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              "X-Dialtone-Actor": email,
+            },
+            body: JSON.stringify(payload),
+          }),
+        );
+        const parsed = (await res.json().catch(() => null)) as MetalEstopResponse | null;
+        if (!parsed || typeof parsed !== "object") return null;
+        return { status: res.status, data: parsed };
+      } catch {
+        return null;
+      }
+    };
+
     interface MetalRobotTelemetryResponse {
       ok?: boolean;
       connected?: boolean;
@@ -2309,6 +2440,7 @@ export async function handleVideoControlRoute(opts: {
       fault_count?: number;
       wkc?: number;
       version?: string;
+      source_timestamp?: string;
       axes?: Array<{
         name: string;
         al_state?: string;
@@ -2348,7 +2480,9 @@ export async function handleVideoControlRoute(opts: {
           return null;
         }
         const parsed = (await res.json().catch(() => null)) as MetalRobotTelemetryResponse | null;
-        if (!parsed || !Array.isArray(parsed.actual_rad)) return null;
+        if (!parsed || parsed.ok === false || !isValidSixAxisJointArray(parsed.actual_rad)) {
+          return null;
+        }
         return parsed;
       } catch (err) {
         await appendChannelLogs([
@@ -2364,16 +2498,45 @@ export async function handleVideoControlRoute(opts: {
       }
     };
 
+    const evaluateTelemetryFreshness = (snap: MetalRobotTelemetryResponse | null) => {
+      if (!snap || !isValidSixAxisJointArray(snap.actual_rad)) {
+        return {
+          valid: false,
+          stale: true,
+          sourceTimestamp: null as string | null,
+          ageMs: null as number | null,
+        };
+      }
+      const sourceTimestamp =
+        typeof snap.source_timestamp === "string" && snap.source_timestamp.trim()
+          ? snap.source_timestamp.trim()
+          : null;
+      const parsedTs = sourceTimestamp ? Date.parse(sourceTimestamp) : NaN;
+      const ageMs = Number.isFinite(parsedTs) ? Math.max(0, nowMs - parsedTs) : null;
+      const stale = ageMs === null ? true : ageMs > MAX_TELEMETRY_AGE_MS;
+      return {
+        valid: true,
+        stale,
+        sourceTimestamp,
+        ageMs,
+      };
+    };
+
     if (subroute === "robot-chat/telemetry" && request.method === "GET") {
       const snap = await fetchMetalRobotTelemetry();
-      if (snap) {
+      const freshness = evaluateTelemetryFreshness(snap);
+      if (snap && freshness.valid) {
         return jsonResp(
           {
             ok: true,
             channel,
             connected: snap.connected !== false,
+            telemetry_valid: true,
+            stale: freshness.stale,
+            source_timestamp: freshness.sourceTimestamp,
+            age_ms: freshness.ageMs,
             device_id: snap.device_id || "r0005_arm",
-            actual_rad: snap.actual_rad || [0, 0, 0, 0, 0, 0],
+            actual_rad: snap.actual_rad,
             drives_enabled: Boolean(snap.drives_enabled),
             all_op_enabled: Boolean(snap.all_op_enabled),
             estop_active: Boolean(snap.estop_active) || estopActive,
@@ -2393,8 +2556,12 @@ export async function handleVideoControlRoute(opts: {
           ok: true,
           channel,
           connected: false,
+          telemetry_valid: false,
+          stale: true,
+          source_timestamp: null,
+          age_ms: null,
           device_id: "r0005_arm",
-          actual_rad: [0, 0, 0, 0, 0, 0],
+          actual_rad: null,
           drives_enabled: false,
           all_op_enabled: false,
           estop_active: estopActive,
@@ -2412,6 +2579,7 @@ export async function handleVideoControlRoute(opts: {
 
     if (subroute === "robot-chat/state" && request.method === "GET") {
       const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
+      const videoStale = isVideoGovernorStale(governor);
       const ticket = buildVideoRouteTicket({
         channel,
         viewerEmail: email,
@@ -2441,6 +2609,7 @@ export async function handleVideoControlRoute(opts: {
           has_control: hasControl,
           control_lease: lease,
           estop_active: estopActive,
+          video_stale: videoStale,
           video_ticket: ticket,
           messages,
         },
@@ -2449,44 +2618,111 @@ export async function handleVideoControlRoute(opts: {
       );
     }
 
-    if (subroute === "robot-chat/estop" && request.method === "POST") {
+    const executeTruthfulRobotEstop = async (
+      targetOverride?: string,
+      promptLabel = "estop",
+    ): Promise<Response> => {
+      const estopTarget = targetOverride || defaultTarget;
+      // Unconditionally latch local motion-inhibit and advance E-stop generation fence
+      // so all previously issued confirm tokens are invalidated even if upstream is unreachable.
       if (kv) {
         await kv.put(`${ROBOT_ESTOP_PREFIX}${channel}`, "1");
       }
-      const upstream = await postMetalMhsPrompt({
-        prompt: "estop",
-        target: defaultTarget,
-        source: "ios",
-        clientId: email,
+      const estopGen = await bumpEstopGen();
+
+      // Dedicated non-LLM stop lane: never route E-stop through /api/robot-chat/prompt.
+      const upstream = await postMetalRobotEstop({
+        target: estopTarget,
+        channel,
+        actor: email,
       });
-      const mhsSnap = upstream ? await fetchMetalMhsHistory(defaultTarget) : null;
+      const confirmed =
+        upstream !== null &&
+        upstream.status >= 200 &&
+        upstream.status < 300 &&
+        upstream.data.ok === true &&
+        upstream.data.estop_active === true &&
+        upstream.data.estop_confirmed !== false;
+
+      if (!confirmed) {
+        const errMsg =
+          upstream?.data?.error ||
+          "E-STOP UNCONFIRMED: robot-gateway did not acknowledge emergency stop (local motion-inhibit latched).";
+        const rec: RobotChatMessageRecord = {
+          id: `rc_${randomHex(6)}`,
+          ts: nowIso,
+          channel,
+          sender_email: email,
+          sender_role: isSuper ? "superuser" : "member",
+          prompt: promptLabel,
+          dry_run: false,
+          had_control: hasControl,
+          ok: false,
+          action: "estop-unconfirmed",
+          summary: errMsg,
+          safety_note: "Local motion-inhibit latched; robot-gateway ACK required for confirmed E-STOP.",
+          error: errMsg,
+        };
+        const messages = await appendMessage(rec);
+        const failStatus = upstream === null ? 503 : 502;
+        return jsonResp(
+          {
+            ok: false,
+            channel,
+            backend: "metal-gateway-unconfirmed",
+            target: estopTarget,
+            status: "unconfirmed",
+            estop_status: "unconfirmed",
+            estop_active: false,
+            estop_confirmed: false,
+            local_motion_inhibit: true,
+            estop_gen: estopGen,
+            error: errMsg,
+            lines: [errMsg],
+            feed_entries: [],
+            busy: false,
+            message: rec,
+            messages,
+          },
+          failStatus,
+          securityHeaders,
+        );
+      }
+
+      const mhsSnap = await fetchMetalMhsHistory(estopTarget);
       const summary =
-        upstream?.data?.lines && upstream.data.lines.length > 0
+        upstream.data.lines && upstream.data.lines.length > 0
           ? upstream.data.lines.join("\n")
-          : `E-STOP engaged on #${channel} (${hostNode}) by ${email}.`;
+          : `E-STOP CONFIRMED on #${channel} (${hostNode}) by ${email}.`;
       const rec: RobotChatMessageRecord = {
         id: `rc_${randomHex(6)}`,
         ts: nowIso,
         channel,
         sender_email: email,
         sender_role: isSuper ? "superuser" : "member",
-        prompt: "estop",
+        prompt: promptLabel,
         dry_run: false,
         had_control: hasControl,
         ok: true,
         action: "estop",
         summary,
-        safety_note: "Emergency stop always permitted.",
+        safety_note: "Emergency stop confirmed by robot-gateway.",
       };
       const messages = await appendMessage(rec);
       return jsonResp(
         {
           ok: true,
           channel,
-          backend: upstream ? "build-1:mhs+claude" : "edge-fallback",
-          target: defaultTarget,
+          backend: "build-1:robot-gateway",
+          target: estopTarget,
+          status: "confirmed",
+          estop_status: "confirmed",
           estop_active: true,
-          lines: upstream?.data?.lines ?? [summary],
+          estop_confirmed: true,
+          local_motion_inhibit: true,
+          estop_gen: estopGen,
+          device_id: upstream.data.device_id || "r0005_arm",
+          lines: upstream.data.lines ?? [summary],
           feed_entries: mhsSnap?.entries ?? [],
           busy: Boolean(mhsSnap?.busy),
           message: rec,
@@ -2495,6 +2731,10 @@ export async function handleVideoControlRoute(opts: {
         200,
         securityHeaders,
       );
+    };
+
+    if (subroute === "robot-chat/estop" && request.method === "POST") {
+      return executeTruthfulRobotEstop(defaultTarget, "estop");
     }
 
     if (subroute === "robot-chat/chat" && request.method === "POST") {
@@ -2510,16 +2750,96 @@ export async function handleVideoControlRoute(opts: {
       };
       const prompt = String(body.prompt || "").trim().slice(0, 2000);
       const target = String(body.target || defaultTarget).trim() || "jetson-13";
-      const confirmToken = String(body.confirm_token || body.confirmToken || "").trim().slice(0, 128);
+      const rawConfirmToken = String(body.confirm_token || body.confirmToken || "").trim().slice(0, 128);
       const source = String(body.source || "ios").trim().slice(0, 32) || "ios";
       const clientId = String(body.client_id || body.clientId || email).trim().slice(0, 120) || email;
       const dryRun = body.dry_run === true;
+      // V8-1: dry_run:true must never dispatch a confirmToken to execute live motion.
+      const effectiveConfirmToken = dryRun ? "" : rawConfirmToken;
 
-      if (!prompt && !confirmToken) {
+      if (!prompt && !rawConfirmToken) {
         return jsonResp({ ok: false, error: "prompt or confirm_token is required" }, 400, securityHeaders);
       }
 
-      if (confirmToken && !hasControl && !isSuper) {
+      const lowerPromptTrim = prompt.toLowerCase();
+      const isEstopPrompt =
+        lowerPromptTrim === "estop" ||
+        lowerPromptTrim === "e-stop" ||
+        lowerPromptTrim === "stop" ||
+        lowerPromptTrim === "halt" ||
+        lowerPromptTrim === "emergency stop";
+      // F1 (P0): Chat-path E-stop prompts MUST delegate directly to the truthful non-LLM
+      // /robot-chat/estop handler — never through postMetalMhsPrompt or edge-fallback.
+      if (isEstopPrompt) {
+        return executeTruthfulRobotEstop(target, prompt);
+      }
+      const isLiveMotion =
+        !dryRun &&
+        (Boolean(effectiveConfirmToken) || (body.dry_run === false && !isReadOnlyChatPrompt(prompt)));
+
+      // V8-2 & V8-3: Validate bound single-use confirm token before any upstream execution.
+      let boundTokenKey: string | null = null;
+      let boundTokenRec: BoundConfirmTokenRecord | null = null;
+      if (effectiveConfirmToken) {
+        if (!kv) {
+          return jsonResp({ ok: false, error: "KV storage required to verify confirm_token" }, 503, securityHeaders);
+        }
+        boundTokenKey = `${ROBOT_CONFIRM_PREFIX}${channel}:${effectiveConfirmToken}`;
+        const rawTok = await kv.get(boundTokenKey);
+        if (!rawTok) {
+          return jsonResp(
+            { ok: false, error: "confirm_token is unknown, expired, or already consumed" },
+            410,
+            securityHeaders,
+          );
+        }
+        try {
+          boundTokenRec = JSON.parse(rawTok) as BoundConfirmTokenRecord;
+        } catch {
+          return jsonResp({ ok: false, error: "confirm_token record is invalid" }, 410, securityHeaders);
+        }
+        if (boundTokenRec.used) {
+          return jsonResp(
+            { ok: false, error: "confirm_token has already been used (single-use)" },
+            410,
+            securityHeaders,
+          );
+        }
+        if (boundTokenRec.target !== target) {
+          return jsonResp(
+            {
+              ok: false,
+              error: `confirm_token target mismatch (issued for '${boundTokenRec.target}', got '${target}')`,
+            },
+            403,
+            securityHeaders,
+          );
+        }
+        if (normalizeEmail(boundTokenRec.actor_email) !== email) {
+          return jsonResp(
+            { ok: false, error: "confirm_token operator mismatch" },
+            403,
+            securityHeaders,
+          );
+        }
+        if (nowMs > boundTokenRec.expires_at_ms) {
+          return jsonResp(
+            { ok: false, error: "confirm_token expired (>30s TTL)" },
+            410,
+            securityHeaders,
+          );
+        }
+        const currentEstopGen = await loadEstopGen();
+        if (boundTokenRec.estop_gen !== currentEstopGen || estopActive) {
+          return jsonResp(
+            { ok: false, error: "confirm_token invalidated by E-STOP generation fence" },
+            409,
+            securityHeaders,
+          );
+        }
+      }
+
+      if (effectiveConfirmToken && !hasControl && !isSuper) {
         return jsonResp(
           {
             ok: false,
@@ -2532,10 +2852,90 @@ export async function handleVideoControlRoute(opts: {
 
       // Live Claude + MHS backend on build-1 via Cloudflare METAL_ORIGIN tunnel.
       if (canProxyMetalMhs) {
+        if (isLiveMotion) {
+          if (!hasControl || !lease) {
+            return jsonResp(
+              { ok: false, error: "Take Control (P0) first before sending live robot motion commands." },
+              403,
+              securityHeaders,
+            );
+          }
+          if (estopActive) {
+            return jsonResp(
+              { ok: false, error: "Live motion inhibited: E-STOP is active." },
+              409,
+              securityHeaders,
+            );
+          }
+          // V9-3: Bounded operator heartbeat deadman (<=500ms on active motion).
+          const hbSource =
+            lease.heartbeat_at ||
+            (lease as unknown as { last_heartbeat_at?: string }).last_heartbeat_at ||
+            lease.claimed_at;
+          const heartbeatMs = Date.parse(hbSource);
+          if (!Number.isFinite(heartbeatMs) || nowMs - heartbeatMs > MAX_OPERATOR_DEADMAN_MS) {
+            return jsonResp(
+              {
+                ok: false,
+                error: `Live motion inhibited: operator heartbeat deadman expired (>${MAX_OPERATOR_DEADMAN_MS}ms).`,
+                deadman_expired: true,
+              },
+              409,
+              securityHeaders,
+            );
+          }
+          // V10-2: Frozen video (>250ms age_ms) inhibits live motion.
+          const governor = await loadGovernor(kv, channel, lease, hostNode, nowIso);
+          if (isVideoGovernorStale(governor)) {
+            return jsonResp(
+              {
+                ok: false,
+                error: `Live motion inhibited: video stream is frozen/stale (${governor.age_ms}ms > ${MAX_VIDEO_FRAME_AGE_MS}ms).`,
+                video_stale: true,
+                age_ms: governor.age_ms,
+              },
+              503,
+              securityHeaders,
+            );
+          }
+          // V9-2: Stale or invalid telemetry (>500ms) inhibits live motion.
+          const telSnap = await fetchMetalRobotTelemetry();
+          const telFreshness = evaluateTelemetryFreshness(telSnap);
+          if (!telFreshness.valid || telFreshness.stale) {
+            return jsonResp(
+              {
+                ok: false,
+                error: `Live motion inhibited: robot telemetry is unavailable or stale (>${MAX_TELEMETRY_AGE_MS}ms).`,
+                telemetry_valid: telFreshness.valid,
+                stale: telFreshness.stale,
+                age_ms: telFreshness.ageMs,
+              },
+              503,
+              securityHeaders,
+            );
+          }
+          if (telSnap?.estop_active) {
+            return jsonResp(
+              { ok: false, error: "Live motion inhibited: robot-gateway reports E-STOP active." },
+              409,
+              securityHeaders,
+            );
+          }
+        }
+
+        // Consume single-use confirm token immediately prior to upstream dispatch.
+        if (effectiveConfirmToken && boundTokenKey && boundTokenRec && kv) {
+          boundTokenRec.used = true;
+          await kv.put(boundTokenKey, JSON.stringify(boundTokenRec), {
+            expirationTtl: 120,
+          });
+        }
+
         const upstream = await postMetalMhsPrompt({
           prompt,
           target,
-          confirmToken: confirmToken || undefined,
+          dry_run: dryRun,
+          confirmToken: effectiveConfirmToken || undefined,
           source,
           clientId,
         });
@@ -2550,11 +2950,24 @@ export async function handleVideoControlRoute(opts: {
           const via = String(data.via || "claude");
           const level = String(data.level || (ok ? "ok" : "err"));
           const nextConfirmToken = typeof data.confirmToken === "string" && data.confirmToken ? data.confirmToken : null;
-          const lowerPrompt = prompt.toLowerCase();
-          if (lowerPrompt === "estop" || lowerPrompt === "e-stop") {
-            if (kv) await kv.put(`${ROBOT_ESTOP_PREFIX}${channel}`, "1");
-          } else if (confirmToken && lines.some((l) => l.includes("clear_estop"))) {
+          if (effectiveConfirmToken && lines.some((l) => l.includes("clear_estop"))) {
             if (kv) await kv.delete(`${ROBOT_ESTOP_PREFIX}${channel}`);
+          }
+          if (ok && nextConfirmToken && kv) {
+            const currentEstopGen = await loadEstopGen();
+            const tokenRec: BoundConfirmTokenRecord = {
+              token: nextConfirmToken,
+              channel,
+              target: data.target || target,
+              actor_email: email,
+              issued_at_ms: nowMs,
+              expires_at_ms: nowMs + CONFIRM_TOKEN_TTL_MS,
+              estop_gen: currentEstopGen,
+              used: false,
+            };
+            await kv.put(`${ROBOT_CONFIRM_PREFIX}${channel}:${nextConfirmToken}`, JSON.stringify(tokenRec), {
+              expirationTtl: 120,
+            });
           }
           const summary = lines.join("\n") || (ok ? "OK" : "Backend returned an error");
           const rec: RobotChatMessageRecord = {
@@ -2563,7 +2976,7 @@ export async function handleVideoControlRoute(opts: {
             channel,
             sender_email: email,
             sender_role: isSuper ? "superuser" : hasControl ? "control" : "member",
-            prompt: prompt || (confirmToken ? "confirm" : ""),
+            prompt: prompt || (effectiveConfirmToken ? "confirm" : ""),
             dry_run: dryRun,
             had_control: hasControl,
             ok,
@@ -2591,7 +3004,7 @@ export async function handleVideoControlRoute(opts: {
               busy_source: mhsSnap?.busySource ?? null,
               feed_entries: mhsSnap?.entries ?? [],
               has_control: hasControl,
-              estop_active: lowerPrompt === "estop" || lowerPrompt === "e-stop" ? true : estopActive,
+              estop_active: estopActive,
               message: rec,
               messages,
             },
@@ -2610,9 +3023,10 @@ export async function handleVideoControlRoute(opts: {
         hasControl,
         estopActive,
       });
-      if (evalRes.action === "estop" && kv) {
-        await kv.put(`${ROBOT_ESTOP_PREFIX}${channel}`, "1");
-      } else if (evalRes.action === "clear-estop" && evalRes.ok && kv) {
+      if (evalRes.action === "estop") {
+        return executeTruthfulRobotEstop(target, prompt);
+      }
+      if (evalRes.action === "clear-estop" && evalRes.ok && kv) {
         await kv.delete(`${ROBOT_ESTOP_PREFIX}${channel}`);
       }
       const rec: RobotChatMessageRecord = {
@@ -2642,7 +3056,7 @@ export async function handleVideoControlRoute(opts: {
           busy: false,
           feed_entries: [],
           has_control: hasControl,
-          estop_active: evalRes.action === "estop" ? true : evalRes.action === "clear-estop" && evalRes.ok ? false : estopActive,
+          estop_active: evalRes.action === "clear-estop" && evalRes.ok ? false : estopActive,
           message: rec,
           messages,
         },
@@ -2654,3 +3068,4 @@ export async function handleVideoControlRoute(opts: {
 
   return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
 }
+
