@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { handleGatewayRequest } from "../worker/gateway.ts";
+import { MeshChannelDO } from "../worker/mesh-snapshots.ts";
 import {
   isValidChannelSlug,
   loadRbacState,
@@ -2330,6 +2333,329 @@ test("6-state Loop State Machine (PLAN -> TEST_LOCK -> WORK -> VERIFY -> COMPARE
   const httpNextJson = await httpNext.json();
   assert.equal(httpNextJson.active_goals.length, 0);
 });
+
+function makeFakeMeshDoNamespace() {
+  const objects = new Map();
+  function fakeSqlStorage() {
+    const db = new DatabaseSync(":memory:");
+    return {
+      exec(query, ...bindings) {
+        const stmt = db.prepare(query);
+        const isRead = /^\s*SELECT/i.test(query);
+        const rows = isRead ? stmt.all(...bindings) : (stmt.run(...bindings), []);
+        return { toArray: () => rows.map((r) => ({ ...r })) };
+      },
+    };
+  }
+  return {
+    objects,
+    idFromName(name) {
+      return `id:${name}`;
+    },
+    get(id) {
+      if (!objects.has(id)) {
+        objects.set(id, new MeshChannelDO({ storage: { sql: fakeSqlStorage() } }, {}));
+      }
+      const obj = objects.get(id);
+      return {
+        fetch(input, init) {
+          const req = input instanceof Request ? input : new Request(input, init);
+          return obj.fetch(req);
+        },
+      };
+    },
+  };
+}
+
+function pkceChallenge(verifier) {
+  return createHash("sha256").update(verifier).digest("base64url");
+}
+
+test("agent self-join: iOS 1-tap /api/grants/decide delivers one-time dtagent_ token on first poll even with stale KV edge cache + immediate /api/agent/whoami", async () => {
+  const kv = makeKv();
+  const meshDo = makeFakeMeshDoNamespace();
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    MESH_CHANNEL: meshDo,
+    SESSION_SIGNING_KEY: "test-signing-key-strongly-consistent-pickup-2026",
+    LIVE_CONTROL_TOKEN: "owner-live-control-token-pickup-test",
+    OWNER_EMAIL: "timcash@gmail.com",
+  };
+
+  const verifier = "pkce-verifier-strongly-consistent-ios-1tap-test-1234567890";
+  const challenge = pkceChallenge(verifier);
+
+  // 1. Agent calls POST /api/agent/auth/start with PKCE code_challenge
+  const startRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent_name: "antigravity-assembler-work-repro",
+        channel: "metal",
+        role: "work",
+        repos: ["dialtone-earth"],
+        code_challenge: challenge,
+      }),
+    }),
+    env,
+  );
+  assert.equal(startRes.status, 202);
+  const started = await startRes.json();
+  assert.match(started.session_id, /^ag_/);
+  assert.match(started.grant_id, /^gr_/);
+
+  // 2. Pre-approval poll returns HTTP 202 pending
+  const prePoll = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: started.session_id, code_verifier: verifier }),
+    }),
+    env,
+  );
+  assert.equal(prePoll.status, 202);
+  assert.equal((await prePoll.json()).status, "pending");
+
+  // Snapshot the stale pending KV record to simulate Cloudflare KV's 60s edge cache on the poller's PoP
+  const sessKey = `agent:session:v1:${started.session_id}`;
+  const stalePendingSessionJson = await kv.get(sessKey);
+  assert.ok(stalePendingSessionJson);
+
+  // 3. Owner approves via Dialtone iOS 1-tap: POST /api/grants/decide
+  const decideRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: started.grant_id, decision: "approve" }),
+    }),
+    env,
+  );
+  assert.equal(decideRes.status, 200);
+  const decided = await decideRes.json();
+  assert.equal(decided.ok, true);
+  assert.equal(decided.status, "approved");
+
+  // Verify KV session record does NOT store plaintext pickup_token inline
+  const activeKvSess = JSON.parse(await kv.get(sessKey));
+  assert.equal(activeKvSess.status, "active");
+  assert.equal(activeKvSess.pickup_token, undefined);
+
+  // 4. Simulate Cloudflare KV cross-PoP stale read cache:
+  //    - poller's PoP still sees status:"pending" in agent:session:v1:<id>
+  //    - poller's PoP hasn't replicated agent:tok:v1:<hash> yet
+  const tokenHashKey = `agent:tok:v1:${activeKvSess.token_hash}`;
+  await kv.put(sessKey, stalePendingSessionJson);
+  await kv.delete(tokenHashKey);
+
+  // 5. Wrong PKCE code_verifier returns 403 and MUST NOT consume the pickup token
+  const wrongPkce = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: started.session_id, code_verifier: "wrong-verifier-value" }),
+    }),
+    env,
+  );
+  assert.equal(wrongPkce.status, 403);
+  assert.match((await wrongPkce.json()).error, /PKCE/);
+
+  // 6. Very first HTTP 200 poll with matching PKCE code_verifier MUST return dtagent_... immediately (no 25s wait!)
+  const poll1 = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: started.session_id, code_verifier: verifier }),
+    }),
+    env,
+  );
+  assert.equal(poll1.status, 200);
+  const poll1Body = await poll1.json();
+  assert.equal(poll1Body.ok, true);
+  assert.equal(poll1Body.status, "active");
+  assert.match(poll1Body.token || "", /^dtagent_[a-f0-9]+$/);
+  assert.equal(poll1Body.token_already_collected, undefined);
+
+  // 7. Immediate GET /api/agent/whoami MUST succeed even while KV still has stale pending session & missing token hash!
+  const whoamiRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/whoami", {
+      headers: { Authorization: `Bearer ${poll1Body.token}` },
+    }),
+    env,
+  );
+  assert.equal(whoamiRes.status, 200);
+  const whoami = await whoamiRes.json();
+  assert.equal(whoami.authenticated, true);
+  assert.equal(whoami.kind, "agent");
+  assert.equal(whoami.session_id, started.session_id);
+  assert.equal(whoami.principal, "agent:antigravity-assembler-work-repro");
+
+  // 8. Second poll MUST return token_already_collected: true with NO token
+  const poll2 = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: started.session_id, code_verifier: verifier }),
+    }),
+    env,
+  );
+  assert.equal(poll2.status, 200);
+  const poll2Body = await poll2.json();
+  assert.equal(poll2Body.ok, true);
+  assert.equal(poll2Body.status, "active");
+  assert.equal(poll2Body.token, undefined);
+  assert.equal(poll2Body.token_already_collected, true);
+
+  // 9. Verify channel audit logs recorded collection/already-collected WITHOUT ever logging the secret token
+  const logsRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/logs?limit=25", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(logsRes.status, 200);
+  const logsText = await logsRes.text();
+  assert.ok(logsText.includes("AGENT_AUTH_TOKEN_COLLECTED"), "should log AGENT_AUTH_TOKEN_COLLECTED");
+  assert.ok(logsText.includes("AGENT_AUTH_TOKEN_ALREADY_COLLECTED"), "should log AGENT_AUTH_TOKEN_ALREADY_COLLECTED");
+  assert.ok(!logsText.includes(poll1Body.token), "audit logs MUST NEVER contain plaintext dtagent_ token");
+
+  // 10. Concurrent polls after approval: exactly ONE caller gets the token, the other gets token_already_collected
+  const v2 = "pkce-verifier-concurrent-poll-test-9876543210";
+  const s2 = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_name: "concurrent-poller-work",
+          channel: "metal",
+          role: "work",
+          code_challenge: pkceChallenge(v2),
+        }),
+      }),
+      env,
+    )
+  ).json();
+  await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: s2.grant_id, decision: "approve" }),
+    }),
+    env,
+  );
+  const [c1, c2] = await Promise.all([
+    handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/poll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: s2.session_id, code_verifier: v2 }),
+      }),
+      env,
+    ).then((r) => r.json()),
+    handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/poll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: s2.session_id, code_verifier: v2 }),
+      }),
+      env,
+    ).then((r) => r.json()),
+  ]);
+  const withToken = [c1, c2].filter((x) => typeof x.token === "string" && x.token.startsWith("dtagent_"));
+  const alreadyCollected = [c1, c2].filter((x) => x.token_already_collected === true && !x.token);
+  assert.equal(withToken.length, 1, "exactly one concurrent poll must collect the one-time token");
+  assert.equal(alreadyCollected.length, 1, "the other concurrent poll must see token_already_collected: true");
+});
+
+test("agent self-join: direct /api/agent/tokens/<id>/approve and KV-only fallback deliver one-time token on first poll", async () => {
+  for (const useDo of [true, false]) {
+    const kv = makeKv();
+    const env = {
+      DIALTONE_AUTH_TOKENS: kv,
+      ...(useDo ? { MESH_CHANNEL: makeFakeMeshDoNamespace() } : {}),
+      SESSION_SIGNING_KEY: "test-signing-key-direct-approve-fallback-2026",
+      LIVE_CONTROL_TOKEN: "owner-live-control-token-direct-approve",
+      OWNER_EMAIL: "timcash@gmail.com",
+    };
+
+    const verifier = `pkce-verifier-direct-approve-${useDo ? "do" : "kv"}-12345678`;
+    const started = await (
+      await handleGatewayRequest(
+        new Request("https://dialtone.earth/api/agent/auth/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_name: `direct-approve-${useDo ? "do" : "kv"}`,
+            channel: "metal",
+            role: "test",
+            code_challenge: pkceChallenge(verifier),
+          }),
+        }),
+        env,
+      )
+    ).json();
+
+    const approveRes = await handleGatewayRequest(
+      new Request(`https://dialtone.earth/api/agent/tokens/${started.session_id}/approve`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+    );
+    assert.equal(approveRes.status, 200);
+
+    const poll1 = await (
+      await handleGatewayRequest(
+        new Request("https://dialtone.earth/api/agent/auth/poll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: started.session_id, code_verifier: verifier }),
+        }),
+        env,
+      )
+    ).json();
+    assert.equal(poll1.ok, true);
+    assert.match(poll1.token || "", /^dtagent_[a-f0-9]+$/);
+    assert.equal(poll1.token_already_collected, undefined);
+
+    const whoami = await (
+      await handleGatewayRequest(
+        new Request("https://dialtone.earth/api/agent/whoami", {
+          headers: { Authorization: `Bearer ${poll1.token}` },
+        }),
+        env,
+      )
+    ).json();
+    assert.equal(whoami.authenticated, true);
+    assert.equal(whoami.kind, "agent");
+    assert.equal(whoami.session_id, started.session_id);
+
+    const poll2 = await (
+      await handleGatewayRequest(
+        new Request("https://dialtone.earth/api/agent/auth/poll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: started.session_id, code_verifier: verifier }),
+        }),
+        env,
+      )
+    ).json();
+    assert.equal(poll2.token, undefined);
+    assert.equal(poll2.token_already_collected, true);
+  }
+});
+
 
 
 

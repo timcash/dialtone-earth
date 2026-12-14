@@ -573,6 +573,18 @@ export class MeshChannelDO {
         PRIMARY KEY (node, nonce)
       )`,
     );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS agent_pickups (
+        session_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        pickup_token TEXT,
+        token_hash TEXT,
+        session_json TEXT NOT NULL,
+        collected_at INTEGER,
+        expires_at INTEGER NOT NULL
+      )`,
+    );
+    this.sql.exec("CREATE INDEX IF NOT EXISTS idx_agent_pickups_token_hash ON agent_pickups(token_hash)");
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -582,6 +594,136 @@ export class MeshChannelDO {
         status,
         headers: { "Content-Type": "application/json" },
       });
+    if (url.pathname === "/agent-pickup/put" && request.method === "POST") {
+      const body = (await request.json()) as {
+        session_id: string;
+        status: string;
+        pickup_token?: string | null;
+        preserve_pickup?: boolean;
+        token_hash?: string | null;
+        session_json: string;
+        expires_at: number;
+        now_sec?: number;
+      };
+      const sid = String(body.session_id || "").trim();
+      if (!sid) return respond({ ok: false, error: "session_id required" }, 400);
+      const nowSec = Number(body.now_sec || Math.floor(Date.now() / 1000));
+      const expiresAt = Number(body.expires_at || nowSec + 86400);
+      const tokenVal = typeof body.pickup_token === "string" && body.pickup_token.length > 0 ? body.pickup_token : null;
+      const hashVal = typeof body.token_hash === "string" && body.token_hash.length > 0 ? body.token_hash : null;
+      this.sql.exec("DELETE FROM agent_pickups WHERE expires_at <= ?", nowSec - 3600);
+      if (body.preserve_pickup) {
+        this.sql.exec(
+          `INSERT INTO agent_pickups (session_id, status, pickup_token, token_hash, session_json, collected_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)
+           ON CONFLICT(session_id) DO UPDATE SET
+             status = excluded.status,
+             token_hash = excluded.token_hash,
+             session_json = excluded.session_json,
+             expires_at = excluded.expires_at`,
+          sid,
+          String(body.status || "active"),
+          tokenVal,
+          hashVal,
+          String(body.session_json || "{}"),
+          expiresAt,
+        );
+      } else {
+        this.sql.exec(
+          `INSERT INTO agent_pickups (session_id, status, pickup_token, token_hash, session_json, collected_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)
+           ON CONFLICT(session_id) DO UPDATE SET
+             status = excluded.status,
+             pickup_token = excluded.pickup_token,
+             token_hash = excluded.token_hash,
+             session_json = excluded.session_json,
+             collected_at = CASE WHEN excluded.pickup_token IS NOT NULL THEN NULL ELSE agent_pickups.collected_at END,
+             expires_at = excluded.expires_at`,
+          sid,
+          String(body.status || "active"),
+          tokenVal,
+          hashVal,
+          String(body.session_json || "{}"),
+          expiresAt,
+        );
+      }
+      return respond({ ok: true, session_id: sid });
+    }
+    if (url.pathname === "/agent-pickup/collect" && request.method === "POST") {
+      const body = (await request.json()) as { session_id?: string; now_sec?: number };
+      const sid = String(body.session_id || "").trim();
+      if (!sid) return respond({ found: false });
+      const nowSec = Number(body.now_sec || Math.floor(Date.now() / 1000));
+      const rows = this.sql
+        .exec(
+          "SELECT status, pickup_token, session_json, collected_at, expires_at FROM agent_pickups WHERE session_id = ? LIMIT 1",
+          sid,
+        )
+        .toArray();
+      if (rows.length === 0) return respond({ found: false });
+      const r = rows[0];
+      const status = String(r.status || "");
+      const sessionJson = String(r.session_json || "{}");
+      const rawTok = r.pickup_token === null || r.pickup_token === undefined ? "" : String(r.pickup_token);
+      if (status !== "active") {
+        return respond({ found: true, status, token: null, already_collected: false, session_json: sessionJson });
+      }
+      if (rawTok) {
+        this.sql.exec(
+          "UPDATE agent_pickups SET pickup_token = NULL, collected_at = ? WHERE session_id = ?",
+          nowSec,
+          sid,
+        );
+        return respond({
+          found: true,
+          status: "active",
+          token: rawTok,
+          already_collected: false,
+          session_json: sessionJson,
+        });
+      }
+      return respond({
+        found: true,
+        status: "active",
+        token: null,
+        already_collected: true,
+        session_json: sessionJson,
+      });
+    }
+    if (url.pathname === "/agent-pickup/session" && request.method === "GET") {
+      const sid = (url.searchParams.get("session_id") || "").trim();
+      if (!sid) return respond({ found: false });
+      const rows = this.sql
+        .exec("SELECT status, session_json, expires_at FROM agent_pickups WHERE session_id = ? LIMIT 1", sid)
+        .toArray();
+      if (rows.length === 0) return respond({ found: false });
+      const r = rows[0];
+      return respond({
+        found: true,
+        status: String(r.status || ""),
+        session_json: String(r.session_json || "{}"),
+        expires_at: Number(r.expires_at || 0),
+      });
+    }
+    if (url.pathname === "/agent-pickup/by-token" && request.method === "GET") {
+      const hash = (url.searchParams.get("hash") || "").trim();
+      if (!hash) return respond({ found: false });
+      const rows = this.sql
+        .exec(
+          "SELECT session_id, status, session_json, expires_at FROM agent_pickups WHERE token_hash = ? LIMIT 1",
+          hash,
+        )
+        .toArray();
+      if (rows.length === 0) return respond({ found: false });
+      const r = rows[0];
+      return respond({
+        found: true,
+        session_id: String(r.session_id || ""),
+        status: String(r.status || ""),
+        session_json: String(r.session_json || "{}"),
+        expires_at: Number(r.expires_at || 0),
+      });
+    }
     if (url.pathname === "/ingest" && request.method === "POST") {
       const body = (await request.json()) as {
         node: string;

@@ -7,6 +7,7 @@ import {
   type SignedGrantLease,
 } from "./grants.ts";
 import { getOwnerEmail } from "./live.ts";
+import type { DurableObjectNamespaceLike } from "./mesh-snapshots.ts";
 import { sendApprovalPushToEmails } from "./push.ts";
 import {
   SUPERUSER_CHANNEL,
@@ -29,6 +30,7 @@ import {
 
 export interface AgentAuthEnv extends GrantsEnv {
   DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
+  MESH_CHANNEL?: DurableObjectNamespaceLike;
 }
 
 export type AgentSessionStatus = "pending" | "active" | "denied" | "revoked" | "expired";
@@ -135,6 +137,8 @@ export const AGENT_INVITE_PREFIX = "dtinv_";
 const AGENT_TOKEN_KV_PREFIX = "agent:token:v1:";
 const AGENT_INVITE_KV_PREFIX = "agent:invite:v1:";
 const AGENT_SESSION_KV_PREFIX = "agent:session:v1:";
+const AGENT_PICKUP_KV_PREFIX = "agent:pickup:v1:";
+const AGENT_PICKUP_DO_NAME = "__agent_auth_pickups__";
 const AGENT_GRANT_TO_SESSION_PREFIX = "agent:grant-to-session:v1:";
 const AGENT_SESSIONS_INDEX_KEY = "agent:sessions:index:v1";
 const AGENT_UPGRADE_KV_PREFIX = "agent:upgrade:v1:";
@@ -812,21 +816,34 @@ export async function verifyAgentBearerToken(
   }
 
   const hash = await sha256HexString(token);
-  const sessionId = await kv.get(`${AGENT_TOKEN_KV_PREFIX}${hash}`);
+  let sessionId = await kv.get(`${AGENT_TOKEN_KV_PREFIX}${hash}`);
+  let rec: AgentSessionRecord | null = null;
   if (!sessionId) {
-    return { ...empty, reason: "invalid_or_revoked" };
+    const doRec = await readAgentSessionByTokenHashFromDo(env, hash);
+    if (doRec && doRec.status === "active" && (doRec.token_hash === hash || doRec.prev_token_hash === hash)) {
+      sessionId = doRec.session_id;
+      rec = doRec;
+    } else {
+      return { ...empty, reason: "invalid_or_revoked" };
+    }
   }
 
-  const raw = await kv.get(`${AGENT_SESSION_KV_PREFIX}${sessionId}`);
-  if (!raw) {
+  if (!rec) {
+    const raw = await kv.get(`${AGENT_SESSION_KV_PREFIX}${sessionId}`);
+    if (raw) {
+      try {
+        rec = JSON.parse(raw) as AgentSessionRecord;
+      } catch {
+        return { ...empty, reason: "session_corrupt" };
+      }
+    }
+    if (!rec || rec.status === "pending") {
+      const doRec = await readAgentSessionFromDo(env, sessionId);
+      if (doRec) rec = doRec;
+    }
+  }
+  if (!rec) {
     return { ...empty, reason: "session_not_found" };
-  }
-
-  let rec: AgentSessionRecord;
-  try {
-    rec = JSON.parse(raw) as AgentSessionRecord;
-  } catch {
-    return { ...empty, reason: "session_corrupt" };
   }
 
   if (rec.status !== "active") {
@@ -1258,6 +1275,196 @@ async function loadSession(kv: KvNamespaceBinding, sessionId: string): Promise<A
   }
 }
 
+function getAgentPickupStub(env: AgentAuthEnv) {
+  if (!env.MESH_CHANNEL) return null;
+  try {
+    const id = env.MESH_CHANNEL.idFromName(AGENT_PICKUP_DO_NAME);
+    return env.MESH_CHANNEL.get(id);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeSessionForStorage(rec: AgentSessionRecord): AgentSessionRecord {
+  const copy: AgentSessionRecord = { ...rec };
+  delete copy.pickup_token;
+  return copy;
+}
+
+/**
+ * Atomically stores a newly minted one-time pickup token + active session in both:
+ *   1. Strongly-consistent MeshChannelDO SQLite (`agent_pickups`), so `/api/agent/auth/poll`
+ *      and `/api/agent/whoami` work immediately across PoPs with zero KV propagation lag.
+ *   2. Dedicated KV key `agent:pickup:v1:<sessionId>` (never read while pending, so never
+ *      negatively cached by Cloudflare KV) as a fallback when MESH_CHANNEL is unavailable.
+ */
+async function storeAgentPickup(
+  env: AgentAuthEnv,
+  kv: KvNamespaceBinding,
+  rec: AgentSessionRecord,
+  token: string,
+  nowSec: number,
+): Promise<void> {
+  const sanitized = sanitizeSessionForStorage(rec);
+  const pickupTtl = Math.min(3600, Math.max(600, rec.ttl_sec || 600));
+  await kv.put(`${AGENT_PICKUP_KV_PREFIX}${rec.session_id}`, token, { expirationTtl: pickupTtl });
+  const stub = getAgentPickupStub(env);
+  if (!stub) return;
+  try {
+    await stub.fetch("https://mesh-do/agent-pickup/put", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: rec.session_id,
+        status: rec.status,
+        pickup_token: token,
+        preserve_pickup: false,
+        token_hash: rec.status === "active" ? rec.token_hash || null : null,
+        session_json: JSON.stringify(sanitized),
+        expires_at: rec.expires_at_unix,
+        now_sec: nowSec,
+      }),
+    });
+  } catch {
+    // Fallback to dedicated KV key if DO is temporarily unavailable.
+  }
+}
+
+/** Clears any uncollected pickup token and updates session status/hash in DO + KV. */
+async function clearAgentPickup(
+  env: AgentAuthEnv,
+  kv: KvNamespaceBinding,
+  rec: AgentSessionRecord,
+  nowSec: number,
+): Promise<void> {
+  await kv.delete(`${AGENT_PICKUP_KV_PREFIX}${rec.session_id}`).catch(() => {});
+  const stub = getAgentPickupStub(env);
+  if (!stub) return;
+  try {
+    await stub.fetch("https://mesh-do/agent-pickup/put", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: rec.session_id,
+        status: rec.status,
+        pickup_token: null,
+        preserve_pickup: false,
+        token_hash: rec.status === "active" ? rec.token_hash || null : null,
+        session_json: JSON.stringify(sanitizeSessionForStorage(rec)),
+        expires_at: rec.expires_at_unix,
+        now_sec: nowSec,
+      }),
+    });
+  } catch {
+    // Best-effort sync.
+  }
+}
+
+/** Updates session metadata (e.g. extend / role upgrade) in DO without disturbing an uncollected pickup token. */
+async function syncAgentSessionToDo(env: AgentAuthEnv, rec: AgentSessionRecord, nowSec: number): Promise<void> {
+  const stub = getAgentPickupStub(env);
+  if (!stub) return;
+  try {
+    await stub.fetch("https://mesh-do/agent-pickup/put", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: rec.session_id,
+        status: rec.status,
+        pickup_token: null,
+        preserve_pickup: true,
+        token_hash: rec.status === "active" ? rec.token_hash || null : null,
+        session_json: JSON.stringify(sanitizeSessionForStorage(rec)),
+        expires_at: rec.expires_at_unix,
+        now_sec: nowSec,
+      }),
+    });
+  } catch {
+    // Best-effort sync.
+  }
+}
+
+async function collectAgentPickupFromDo(
+  env: AgentAuthEnv,
+  sessionId: string,
+  nowSec: number,
+): Promise<{
+  found: boolean;
+  status?: AgentSessionStatus;
+  token?: string | null;
+  already_collected?: boolean;
+  session?: AgentSessionRecord | null;
+} | null> {
+  const stub = getAgentPickupStub(env);
+  if (!stub || !sessionId) return null;
+  try {
+    const resp = await stub.fetch("https://mesh-do/agent-pickup/collect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, now_sec: nowSec }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      found?: boolean;
+      status?: AgentSessionStatus;
+      token?: string | null;
+      already_collected?: boolean;
+      session_json?: string;
+    };
+    if (!data.found) return { found: false };
+    let parsedSession: AgentSessionRecord | null = null;
+    if (data.session_json) {
+      try {
+        parsedSession = JSON.parse(data.session_json) as AgentSessionRecord;
+      } catch {
+        parsedSession = null;
+      }
+    }
+    return {
+      found: true,
+      status: data.status,
+      token: data.token ?? null,
+      already_collected: Boolean(data.already_collected),
+      session: parsedSession,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readAgentSessionFromDo(env: AgentAuthEnv, sessionId: string): Promise<AgentSessionRecord | null> {
+  const stub = getAgentPickupStub(env);
+  if (!stub || !sessionId) return null;
+  try {
+    const resp = await stub.fetch(
+      `https://mesh-do/agent-pickup/session?session_id=${encodeURIComponent(sessionId)}`,
+      { method: "GET" },
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { found?: boolean; session_json?: string };
+    if (!data.found || !data.session_json) return null;
+    return JSON.parse(data.session_json) as AgentSessionRecord;
+  } catch {
+    return null;
+  }
+}
+
+async function readAgentSessionByTokenHashFromDo(env: AgentAuthEnv, hash: string): Promise<AgentSessionRecord | null> {
+  const stub = getAgentPickupStub(env);
+  if (!stub || !hash) return null;
+  try {
+    const resp = await stub.fetch(`https://mesh-do/agent-pickup/by-token?hash=${encodeURIComponent(hash)}`, {
+      method: "GET",
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { found?: boolean; session_json?: string };
+    if (!data.found || !data.session_json) return null;
+    return JSON.parse(data.session_json) as AgentSessionRecord;
+  } catch {
+    return null;
+  }
+}
+
 export async function listAgentSessions(
   kv: KvNamespaceBinding | undefined,
   nowSec = Math.floor(Date.now() / 1000),
@@ -1469,6 +1676,10 @@ export async function handleAgentAuthRoute(opts: {
     if (actor.kind === "agent" && kv && actor.session_id) {
       const rec = await loadSession(kv, actor.session_id);
       lease = rec?.lease;
+      if (!lease) {
+        const doRec = await readAgentSessionFromDo(env, actor.session_id);
+        lease = doRec?.lease;
+      }
     }
     return jsonResp(
       {
@@ -1856,10 +2067,15 @@ export async function handleAgentAuthRoute(opts: {
       session_id?: string;
       code_verifier?: string;
     };
-    const rec = await loadSession(kv, String(body.session_id || "").trim());
+    const sessionId = String(body.session_id || "").trim();
+    let rec = await loadSession(kv, sessionId);
+    if (!rec && sessionId) {
+      rec = await readAgentSessionFromDo(env, sessionId);
+    }
     if (!rec) {
       return jsonResp({ error: "Agent auth session not found" }, 404, securityHeaders);
     }
+    // Validate PKCE code_verifier BEFORE touching DO/KV pickup state so a wrong verifier never consumes the token.
     if (rec.code_challenge) {
       const verifier = String(body.code_verifier || "").trim();
       if (!verifier) {
@@ -1870,6 +2086,66 @@ export async function handleAgentAuthRoute(opts: {
         return jsonResp({ error: "PKCE code_verifier mismatch" }, 403, securityHeaders);
       }
     }
+
+    const pickupKey = `${AGENT_PICKUP_KV_PREFIX}${rec.session_id}`;
+
+    // Strongly-consistent DO check FIRST: avoids 25-60s Cloudflare KV edge cache lag
+    // (repeated 3s polls pin status:"pending" in KV edge cache) and makes one-time pickup atomic.
+    const doPickup = await collectAgentPickupFromDo(env, rec.session_id, nowSec);
+    if (doPickup && doPickup.found) {
+      const activeRec = doPickup.session || rec;
+      const status = doPickup.status || activeRec.status;
+      if (status === "denied" || status === "revoked" || status === "expired") {
+        return jsonResp({ status, session_id: activeRec.session_id }, 403, securityHeaders);
+      }
+      if (status === "active") {
+        if (activeRec.expires_at_unix <= nowSec) {
+          return jsonResp({ status: "expired", session_id: activeRec.session_id }, 403, securityHeaders);
+        }
+        const pickup = doPickup.token || "";
+        if (pickup) {
+          await kv.delete(pickupKey).catch(() => {});
+        }
+        await appendChannelLogEntries(
+          kv,
+          activeRec.channel,
+          [
+            {
+              level: pickup ? "info" : "warn",
+              kind: "auth",
+              host: activeRec.node_id,
+              plugin: "auth",
+              user: activeRec.principal,
+              code: pickup ? "AGENT_AUTH_TOKEN_COLLECTED" : "AGENT_AUTH_TOKEN_ALREADY_COLLECTED",
+              message: pickup
+                ? `Agent ${activeRec.principal} collected one-time bearer token via DO pickup (session=${activeRec.session_id}, grant=${activeRec.grant_id})`
+                : `Agent ${activeRec.principal} polled already-collected session via DO (session=${activeRec.session_id}, grant=${activeRec.grant_id})`,
+            },
+          ],
+          { host: activeRec.node_id, plugin: "auth", user: activeRec.principal, nowIso },
+        ).catch(() => {});
+        return jsonResp(
+          {
+            ok: true,
+            status: "active",
+            session_id: activeRec.session_id,
+            grant_id: activeRec.grant_id,
+            principal: activeRec.principal,
+            channel: activeRec.channel,
+            effective_scopes: activeRec.effective_scopes,
+            expires_at: activeRec.expires_at,
+            ttl_remaining_sec: Math.max(0, activeRec.expires_at_unix - nowSec),
+            ...(pickup ? { token: pickup } : { token_already_collected: true }),
+            lease: activeRec.lease || null,
+            spec_url: `${url.origin}/api/agent/spec.json`,
+          },
+          200,
+          securityHeaders,
+        );
+      }
+    }
+
+    // Fallback path (KV-only test environments without MESH_CHANNEL, or legacy pre-DO sessions).
     if (rec.status === "pending") {
       if (rec.expires_at_unix <= nowSec) {
         rec.status = "expired";
@@ -1891,12 +2167,34 @@ export async function handleAgentAuthRoute(opts: {
       return jsonResp({ status: rec.status, session_id: rec.session_id }, 403, securityHeaders);
     }
 
-    // Active! Return one-time pickup_token if still unclaimed.
-    const pickup = rec.pickup_token;
-    if (pickup) {
+    // Active in KV! Read dedicated pickup key (never read while pending) with legacy fallback.
+    const dedicatedPickup = await kv.get(pickupKey);
+    const pickup = dedicatedPickup || rec.pickup_token || "";
+    if (dedicatedPickup) {
+      await kv.delete(pickupKey).catch(() => {});
+    }
+    if (rec.pickup_token) {
       delete rec.pickup_token;
       await saveSession(kv, rec);
     }
+    await appendChannelLogEntries(
+      kv,
+      rec.channel,
+      [
+        {
+          level: pickup ? "info" : "warn",
+          kind: "auth",
+          host: rec.node_id,
+          plugin: "auth",
+          user: rec.principal,
+          code: pickup ? "AGENT_AUTH_TOKEN_COLLECTED" : "AGENT_AUTH_TOKEN_ALREADY_COLLECTED",
+          message: pickup
+            ? `Agent ${rec.principal} collected one-time bearer token via KV pickup (session=${rec.session_id}, grant=${rec.grant_id})`
+            : `Agent ${rec.principal} polled already-collected session via KV (session=${rec.session_id}, grant=${rec.grant_id})`,
+        },
+      ],
+      { host: rec.node_id, plugin: "auth", user: rec.principal, nowIso },
+    ).catch(() => {});
     return jsonResp(
       {
         ok: true,
@@ -2307,7 +2605,7 @@ export async function handleAgentAuthRoute(opts: {
       rec.expires_at_unix = expiresAtUnix;
       rec.expires_at = new Date(expiresAtUnix * 1000).toISOString();
       rec.token_hash = tokenHash;
-      rec.pickup_token = token;
+      delete rec.pickup_token;
       rec.lease = await signScopedGrantLease(env, {
         grant_id: rec.grant_id,
         node_id: rec.node_id,
@@ -2320,6 +2618,7 @@ export async function handleAgentAuthRoute(opts: {
       });
 
       await kv.put(`${AGENT_TOKEN_KV_PREFIX}${tokenHash}`, sessionId, { expirationTtl: ttlSec });
+      await storeAgentPickup(env, kv, rec, token, nowSec);
       await saveSession(kv, rec);
       return jsonResp(
         {
@@ -2341,6 +2640,7 @@ export async function handleAgentAuthRoute(opts: {
       rec.revoked_at = nowIso;
       rec.revoked_by = actor.principal;
       delete rec.pickup_token;
+      await clearAgentPickup(env, kv, rec, nowSec);
       await saveSession(kv, rec);
       return jsonResp({ ok: true, action: "denied", session: sanitizeSessionForResponse(rec, nowSec) }, 200, securityHeaders);
     }
@@ -2374,6 +2674,7 @@ export async function handleAgentAuthRoute(opts: {
       if (rec.token_hash) {
         await kv.put(`${AGENT_TOKEN_KV_PREFIX}${rec.token_hash}`, sessionId, { expirationTtl: nextTtl });
       }
+      await syncAgentSessionToDo(env, rec, nowSec);
       await saveSession(kv, rec);
       return jsonResp(
         {
@@ -2421,6 +2722,7 @@ export async function handleAgentAuthRoute(opts: {
       const newToken = `${AGENT_TOKEN_PREFIX}${randomTokenHex(24)}`;
       const newHash = await sha256HexString(newToken);
       rec.token_hash = newHash;
+      delete rec.pickup_token;
       rec.rotated_at = nowIso;
       rec.rotation_count = (rec.rotation_count || 0) + 1;
       rec.ttl_sec = nextTtl;
@@ -2438,6 +2740,7 @@ export async function handleAgentAuthRoute(opts: {
       });
 
       await kv.put(`${AGENT_TOKEN_KV_PREFIX}${newHash}`, sessionId, { expirationTtl: nextTtl });
+      await clearAgentPickup(env, kv, rec, nowSec);
       await saveSession(kv, rec);
 
       return jsonResp(
@@ -2472,6 +2775,7 @@ export async function handleAgentAuthRoute(opts: {
       rec.status = "revoked";
       rec.revoked_at = nowIso;
       rec.revoked_by = actor.principal;
+      await clearAgentPickup(env, kv, rec, nowSec);
       await saveSession(kv, rec);
       await recordRevocation(kv, {
         grant_id: rec.grant_id,
@@ -3027,6 +3331,7 @@ export async function decidePendingAgentGrantByGrantId(opts: {
       issued_at_unix: nowSec,
       expires_at_unix: nextExpiresUnix,
     });
+    await syncAgentSessionToDo(env, session, nowSec);
     await saveSession(kv, session);
 
     upg.status = "approved";
@@ -3093,6 +3398,7 @@ export async function decidePendingAgentGrantByGrantId(opts: {
   }
   if (rec.expires_at_unix <= nowSec) {
     rec.status = "expired";
+    await clearAgentPickup(env, kv, rec, nowSec);
     await saveSession(kv, rec);
     await kv.delete(`${AGENT_GRANT_TO_SESSION_PREFIX}${grantId}`).catch(() => {});
     return { found: true, ok: false, statusCode: 410, error: "Agent join request expired" };
@@ -3139,6 +3445,7 @@ export async function decidePendingAgentGrantByGrantId(opts: {
     rec.revoked_at = nowIso;
     rec.revoked_by = actor.principal;
     delete rec.pickup_token;
+    await clearAgentPickup(env, kv, rec, nowSec);
     await saveSession(kv, rec);
     await appendChannelLogEntries(
       kv,
@@ -3186,7 +3493,7 @@ export async function decidePendingAgentGrantByGrantId(opts: {
   rec.expires_at_unix = expiresAtUnix;
   rec.expires_at = new Date(expiresAtUnix * 1000).toISOString();
   rec.token_hash = tokenHash;
-  rec.pickup_token = token;
+  delete rec.pickup_token;
   rec.lease = await signScopedGrantLease(env, {
     grant_id: rec.grant_id,
     node_id: rec.node_id,
@@ -3199,6 +3506,7 @@ export async function decidePendingAgentGrantByGrantId(opts: {
   });
 
   await kv.put(`${AGENT_TOKEN_KV_PREFIX}${tokenHash}`, rec.session_id, { expirationTtl: nextTtl });
+  await storeAgentPickup(env, kv, rec, token, nowSec);
   await saveSession(kv, rec);
   await appendChannelLogEntries(
     kv,
