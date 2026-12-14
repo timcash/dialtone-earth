@@ -10,6 +10,8 @@ import {
 import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
 import { appendChannelLogEntries } from "./channel-logs.ts";
 import { isPublicLiveHost } from "./live.ts";
+import { validateCommitAgainstGoalFsm } from "./loop-fsm.ts";
+import { applyCommitToGoalFsm, findGoalForCommitGate } from "./loops.ts";
 import {
   canReadRepo,
   getRepoRole,
@@ -1123,6 +1125,8 @@ export async function handleRegistryRoute(
     const body = (await request.json().catch(() => ({}))) as {
       branch?: string;
       message?: string;
+      goal_id?: string;
+      channel?: string;
       files?: Array<{ path?: string; content?: string; delete?: boolean }>;
     };
     const branch = String(body.branch || "main").trim();
@@ -1137,14 +1141,66 @@ export async function handleRegistryRoute(
 
     // Atomically enforce per-file role boundaries (plan / test / work) BEFORE mutating R2.
     const rbac = await getRbac();
+    const relPaths: string[] = [];
     for (const ch of changes) {
       const relPath = sanitizeCodeFilePath(String(ch?.path || ""));
       if (!relPath) {
         return jsonResp({ error: `Invalid file path '${String(ch?.path || "")}'` }, 400, securityHeaders);
       }
+      relPaths.push(relPath);
       const filePerm = actorCanWriteRepoFile(env, rbac, actor, repo, relPath);
       if (!filePerm.allowed) {
         return jsonResp({ error: filePerm.reason || `Forbidden to modify '${relPath}'` }, 403, securityHeaders);
+      }
+    }
+
+    // Enforce Loop State Machine gate (verifier lock, stage, claim lease) BEFORE mutating R2
+    // whenever `goal_id` is passed OR an active FSM-managed goal targets `repo` on the agent's channel.
+    const loopRole = resolveAgentLoopRole(actor);
+    const explicitGoalId = String(body.goal_id || "").trim().toLowerCase();
+    const commitChannel = String(body.channel || actor.channel || "metal").trim().toLowerCase() || "metal";
+    let boundGoalId: string | null = null;
+    if (kv && (explicitGoalId || loopRole)) {
+      const gateLookup = await findGoalForCommitGate({
+        kv,
+        channel: commitChannel,
+        repo,
+        goalId: explicitGoalId || undefined,
+      });
+      if (explicitGoalId && gateLookup.missingExplicitGoal) {
+        return jsonResp(
+          {
+            ok: false,
+            error: `Goal '${explicitGoalId}' not found on channel '#${commitChannel}'. Initialize it with loop_transition(action='init_goal') first.`,
+          },
+          404,
+          securityHeaders,
+        );
+      }
+      if (gateLookup.goal) {
+        boundGoalId = gateLookup.goal.id;
+        if (loopRole) {
+          const fsmCheck = validateCommitAgainstGoalFsm({
+            goal: gateLookup.goal,
+            actor,
+            role: loopRole,
+            repo,
+            paths: relPaths,
+            nowSec,
+          });
+          if (!fsmCheck.allowed) {
+            return jsonResp(
+              {
+                ok: false,
+                error: fsmCheck.error,
+                goal_id: gateLookup.goal.id,
+                guidance: fsmCheck.guidance,
+              },
+              fsmCheck.status,
+              securityHeaders,
+            );
+          }
+        }
       }
     }
 
@@ -1166,6 +1222,7 @@ export async function handleRegistryRoute(
     const deletedSet = new Set<string>(tree.deleted_paths || []);
 
     const changedPaths: string[] = [];
+    const fileShaInputs: string[] = [];
     const hashInputs: string[] = [repo, branch, message, actorEmail, nowIso];
 
     for (const ch of changes) {
@@ -1179,6 +1236,7 @@ export async function handleRegistryRoute(
         delete tree.files[relPath];
         deletedSet.add(relPath);
         changedPaths.push(`D ${relPath}`);
+        fileShaInputs.push(`D:${relPath}`);
         hashInputs.push(`D:${relPath}`);
       } else {
         const text = typeof ch.content === "string" ? ch.content : "";
@@ -1200,11 +1258,13 @@ export async function handleRegistryRoute(
           updated_by: actorEmail,
         };
         changedPaths.push(`M ${relPath}`);
+        fileShaInputs.push(`M:${relPath}:${fileSha}`);
         hashInputs.push(`M:${relPath}:${fileSha}`);
       }
     }
 
     const commitSha = (await sha256Hex(new TextEncoder().encode(hashInputs.join("\n")).buffer)).slice(0, 12);
+    const filesSha256 = await sha256Hex(new TextEncoder().encode(fileShaInputs.sort().join("\n")).buffer);
     tree.head_sha = commitSha;
     tree.updated_at = nowIso;
     tree.deleted_paths = Array.from(deletedSet).sort();
@@ -1246,6 +1306,23 @@ export async function handleRegistryRoute(
     await kv!.put(codeRepoKey(repo), JSON.stringify(existing));
     await addToIndex(kv!, CODE_INDEX_KEY, repo);
 
+    let fsmSummary: { state: string; guidance: unknown } | null = null;
+    const effectiveRole = actor.kind === "human" ? "human" : loopRole || "execute";
+    if (boundGoalId) {
+      fsmSummary = await applyCommitToGoalFsm({
+        kv,
+        channel: commitChannel,
+        goalId: boundGoalId,
+        actor,
+        role: effectiveRole,
+        commitSha,
+        changedPaths,
+        filesSha256,
+        nowSec,
+        nowIso,
+      });
+    }
+
     return jsonResp(
       {
         ok: true,
@@ -1257,6 +1334,14 @@ export async function handleRegistryRoute(
         changed_files: changedPaths,
         file_count: Object.keys(tree.files).length,
         tree_url: `${url.origin}/api/code/${repo}/tree?branch=${encodeURIComponent(branch)}`,
+        ...(boundGoalId
+          ? {
+              goal_id: boundGoalId,
+              loop_state: fsmSummary?.state,
+              ...(effectiveRole === "test" ? { suggested_verifier_sha256: filesSha256 } : {}),
+              guidance: fsmSummary?.guidance,
+            }
+          : {}),
       },
       200,
       securityHeaders,

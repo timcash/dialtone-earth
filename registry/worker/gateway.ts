@@ -20,7 +20,15 @@ import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
 import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
-import { handleLoopsAndInviteRoute, recordChannelLoopCoordination } from "./loops.ts";
+import {
+  decidePendingLoopPromoteGrantByGrantId,
+  listPendingLoopPromoteGrantsForEmail,
+} from "./loop-fsm.ts";
+import {
+  handleLoopsAndInviteRoute,
+  promoteGoalFromApprovedGrant,
+  recordChannelLoopCoordination,
+} from "./loops.ts";
 import { handleMcpRoute } from "./mcp.ts";
 import { handlePlatformRoute } from "./platform.ts";
 import { handlePushRoute } from "./push.ts";
@@ -174,7 +182,7 @@ export async function handleGatewayRequest(
 
   if (
     url.pathname === "/api/admin/llm-invite" ||
-    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/loops(\/coordinate)?$/.test(url.pathname)
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/loops(\/(coordinate|next|transition))?$/.test(url.pathname)
   ) {
     const loopInviteResp = await handleLoopsAndInviteRoute({
       request,
@@ -257,9 +265,59 @@ export async function handleGatewayRequest(
       securityHeaders: SECURITY_HEADERS,
       deps,
       agentHooks: {
-        listPendingAgentGrants: async (hOpts) =>
-          (await listPendingAgentGrantsForEmail(hOpts)) as unknown as Array<Record<string, unknown>>,
+        listPendingAgentGrants: async (hOpts) => {
+          const [agentGrants, promoteGrants] = await Promise.all([
+            listPendingAgentGrantsForEmail(hOpts),
+            listPendingLoopPromoteGrantsForEmail(hOpts),
+          ]);
+          return [
+            ...(agentGrants as unknown as Array<Record<string, unknown>>),
+            ...promoteGrants,
+          ];
+        },
         decidePendingAgentGrant: async (hOpts) => {
+          if (hOpts.grantId.startsWith("gr_prom_")) {
+            const promOut = await decidePendingLoopPromoteGrantByGrantId({
+              ...hOpts,
+              onApproved: async (grant) => {
+                await promoteGoalFromApprovedGrant({
+                  kv: hOpts.kv,
+                  grant,
+                  approverEmail: hOpts.approverEmail,
+                  nowIso: hOpts.nowIso,
+                });
+              },
+            });
+            if (promOut.found && promOut.ok && promOut.channel && promOut.goal_id) {
+              const approved = promOut.status === "approved";
+              await recordChannelLoopCoordination({
+                kv: hOpts.kv,
+                channel: promOut.channel,
+                actor: {
+                  authenticated: true,
+                  kind: "human",
+                  principal: hOpts.approverEmail,
+                  email: hOpts.approverEmail,
+                  isSuperuser: true,
+                  effective_scopes: ["*"],
+                  via: "cli-token",
+                  status: 200,
+                },
+                nowIso: hOpts.nowIso,
+                input: {
+                  goal_id: promOut.goal_id,
+                  kind: approved ? "handoff" : "note",
+                  status: approved ? "done" : "open",
+                  title: `[FSM] ${promOut.goal_id}: ${approved ? "PROMOTED" : "Promotion denied"}`,
+                  summary: `${promOut.scope || promOut.status} by ${hOpts.approverEmail}${promOut.reason ? ` — ${promOut.reason}` : ""} (grant=${promOut.grant_id || hOpts.grantId})`,
+                  host: "dialtone-ios",
+                  transport: "http",
+                },
+              }).catch(() => {});
+            }
+            return promOut;
+          }
+
           const out = await decidePendingAgentGrantByGrantId(hOpts);
           if (out.found && out.ok && out.grant_type === "agent_upgrade" && out.channel) {
             const approved = out.status === "approved";

@@ -30,10 +30,13 @@ import {
   listSigningKeysPublic,
   listVaultKeyServices,
 } from "./grants.ts";
+import { recordAgentLoopReadSync } from "./loop-fsm.ts";
 import {
   actorCanCoordinateLoop,
+  computeChannelLoopNext,
   computeParetoFrontier,
   createLlmInviteFlow,
+  enrichGoalWithGuidance,
   filterLoopCoordination,
   getDialtoneLoopPrompt,
   isStageAllowedForRole,
@@ -41,8 +44,10 @@ import {
   normalizeStage,
   recordChannelLoopCoordination,
   recordChannelLoopUpdate,
+  transitionChannelLoopGoal,
   type LoopCoordinationInput,
   type LoopMutationInput,
+  type LoopTransitionInput,
 } from "./loops.ts";
 import {
   deepRedact,
@@ -72,7 +77,7 @@ import {
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MCP_SERVER_INFO = {
   name: "dialtone-earth-mcp",
-  version: "1.2.0",
+  version: "1.3.0",
 };
 
 interface McpToolDef {
@@ -99,6 +104,8 @@ export const MCP_TOOL_CLI_PARITY_MAP: Record<
   list_plugins: { cli: "dialtone-earth plugins list", http: "GET /api/plugins", tier: "base" },
   query_logs: { cli: "dialtone-earth logs", http: "GET /api/channels/<ch>/logs", tier: "base" },
   emit_log: { cli: "dialtone-earth logs (POST)", http: "POST /api/channels/<ch>/logs", tier: "base" },
+  loop_next: { cli: "dialtone loop next", http: "GET /api/channels/<ch>/loops/next", tier: "base" },
+  loop_transition: { cli: "dialtone loop transition", http: "POST /api/channels/<ch>/loops/transition", tier: "base" },
   loop_status: { cli: "dialtone loop archive --pareto", http: "GET /api/channels/<ch>/loops", tier: "base" },
   loop_coordination_feed: { cli: "dialtone loop plans", http: "GET /api/channels/<ch>/loops/coordinate", tier: "base" },
   loop_coordinate: { cli: "dialtone loop plan", http: "POST /api/channels/<ch>/loops/coordinate", tier: "base" },
@@ -276,9 +283,71 @@ const BASE_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: "loop_next",
+    description:
+      "Guiding state-machine entrypoint for every turn (mirrors `dialtone loop next` / `GET /api/channels/<ch>/loops/next`). Marks this agent read-synced for stale-write protection (`412`) and returns personalized guidance for active goals: current state (`plan|test_lock|work|verify|compare|promoted`), required role, active claims, unverified commits, blockers, allowed next actions, and exact next instruction.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (default: metal or first visible channel)" },
+        goal_id: { type: "string", description: "Optional specific loop goal ID filter" },
+      },
+    },
+  },
+  {
+    name: "loop_transition",
+    description:
+      "Execute a server-enforced 6-state Dialtone Loop State Machine transition (`PLAN -> TEST_LOCK -> WORK -> VERIFY -> COMPARE -> PROMOTED`) (mirrors `dialtone loop transition` / `POST /api/channels/<ch>/loops/transition`). Enforces read-before-write sync (`412`), exclusive repo claim leases (`409`), role gates, immutable verifier lock, independent `test` verification, and 1-tap iOS `LOOP PROMOTE` approval alerts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel slug (e.g. metal)" },
+        goal_id: { type: "string", description: "Lowercase goal slug (e.g. git-bundle-full-history)" },
+        action: {
+          type: "string",
+          enum: [
+            "init_goal",
+            "ready_for_test",
+            "claim",
+            "release",
+            "lock_verifier",
+            "verify",
+            "request_promote",
+            "promote",
+            "unlock_verifier",
+            "reset_to_plan",
+          ],
+          description: "State-machine transition action to perform",
+        },
+        repo: { type: "string", description: "Target repo slug (required for init_goal; optional for claim/release)" },
+        plugin: { type: "string", description: "Optional plugin slug (defaults to repo)" },
+        metric: { type: "string", description: "Quantifiable success metric (required for init_goal)" },
+        verifier_sha256: { type: "string", description: "SHA-256 hash of verifier test files (required for lock_verifier; validated on verify)" },
+        verifier_files: {
+          type: "array",
+          items: { type: "string" },
+          description: "List of verifier test file paths to lock against edits",
+        },
+        commit_sha: { type: "string", description: "Candidate commit SHA (for verify, request_promote, promote)" },
+        ok: { type: "boolean", description: "Verification outcome for action='verify' (true advances verify->compare; false returns verify->work)" },
+        p50_ms: { type: "number", description: "Optional p50 latency in ms (for verify)" },
+        p95_ms: { type: "number", description: "Optional p95 latency in ms (for verify)" },
+        loc: { type: "integer", description: "Optional LOC count (for verify)" },
+        fps: { type: "number", description: "Optional FPS metric (for verify)" },
+        leaks: { type: "integer", description: "Optional white-label leak count (for verify)" },
+        metric_value: { type: "number", description: "Optional primary numeric metric (for verify)" },
+        ttl_sec: { type: "integer", description: "Optional claim lease TTL in seconds (default 1800 / 30m, max 7200)" },
+        reason: { type: "string", description: "Concise reason or verification summary" },
+        summary: { type: "string", description: "Alias for reason" },
+        host: { type: "string", description: "Originating host or agent name" },
+      },
+      required: ["channel", "goal_id", "action"],
+    },
+  },
+  {
     name: "loop_status",
     description:
-      "Inspect active 6-stage Dialtone Loop goals, locked verifier_sha256, candidate runs, recent loop coordination entries, and the computed Pareto frontier on an authorized channel (shared between CLI and MCP).",
+      "Inspect active 6-state Dialtone Loop goals, FSM state & guidance, locked verifier_sha256, active claims, candidate runs, recent loop coordination entries, and the computed Pareto frontier on an authorized channel (shared between CLI and MCP).",
     inputSchema: {
       type: "object",
       properties: {
@@ -427,13 +496,15 @@ const BASE_TOOLS: McpToolDef[] = [
   {
     name: "code_commit",
     description:
-      "Commit file edits or deletions directly to a canonical dialtone.earth R2 code repository over MCP without needing local Git (mirrors `dialtone-earth agent code commit`, enforces code:write@<repo>).",
+      "Commit file edits or deletions directly to a canonical dialtone.earth R2 code repository over MCP without needing local Git (mirrors `dialtone-earth agent code commit`, enforces code:write@<repo>, role boundaries, and Loop State Machine verifier lock + claim lease).",
     inputSchema: {
       type: "object",
       properties: {
         repo: { type: "string", description: "Repository slug" },
         branch: { type: "string", description: "Branch name (default: main)" },
         message: { type: "string", description: "Commit message" },
+        goal_id: { type: "string", description: "Optional Loop goal_id to bind this commit to (auto-advances work -> verify or tracks verifier_files for test)" },
+        channel: { type: "string", description: "Optional Loop channel slug (default: agent channel or metal)" },
         files: {
           type: "array",
           description: "Array of file updates or deletions",
@@ -1468,6 +1539,76 @@ async function executeMcpTool(
       });
     }
 
+    case "loop_next": {
+      const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) {
+        return toolErr("No valid accessible channel specified.");
+      }
+      if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(channel)) {
+        return toolErr(`Forbidden: you do not have access to loops on channel '${channel}'.`);
+      }
+      const res = await computeChannelLoopNext({
+        kv,
+        channel,
+        actor: ctx.actor,
+        goalId: typeof args.goal_id === "string" ? args.goal_id : undefined,
+        nowSec,
+        nowIso,
+      });
+      return toolOk(res);
+    }
+
+    case "loop_transition": {
+      const channel = String(args.channel || "").trim().toLowerCase();
+      if (!channel || !isValidChannelSlug(channel)) {
+        return toolErr("Valid channel slug is required.");
+      }
+      const perm = actorCanCoordinateLoop(env, ctx.rbac, ctx.actor, ctx.visibleChannels, channel);
+      if (!perm.allowed) {
+        return toolErr(perm.reason || `Forbidden on channel '${channel}'.`);
+      }
+      const input: LoopTransitionInput = {
+        goal_id: String(args.goal_id || ""),
+        action: String(args.action || "") as LoopTransitionInput["action"],
+        repo: typeof args.repo === "string" ? args.repo : undefined,
+        plugin: typeof args.plugin === "string" ? args.plugin : undefined,
+        metric: typeof args.metric === "string" ? args.metric : undefined,
+        verifier_sha256: typeof args.verifier_sha256 === "string" ? args.verifier_sha256 : undefined,
+        verifier_files: Array.isArray(args.verifier_files)
+          ? args.verifier_files.map((v) => String(v))
+          : undefined,
+        commit_sha: typeof args.commit_sha === "string" ? args.commit_sha : undefined,
+        ok: typeof args.ok === "boolean" ? args.ok : undefined,
+        p50_ms: typeof args.p50_ms === "number" ? args.p50_ms : undefined,
+        p95_ms: typeof args.p95_ms === "number" ? args.p95_ms : undefined,
+        loc: typeof args.loc === "number" ? args.loc : undefined,
+        fps: typeof args.fps === "number" ? args.fps : undefined,
+        leaks: typeof args.leaks === "number" ? args.leaks : undefined,
+        metric_value: typeof args.metric_value === "number" ? args.metric_value : undefined,
+        ttl_sec: typeof args.ttl_sec === "number" ? args.ttl_sec : undefined,
+        reason: typeof args.reason === "string" ? args.reason : undefined,
+        summary: typeof args.summary === "string" ? args.summary : undefined,
+        host: typeof args.host === "string" ? args.host : ctx.actor.agent_name || "mcp-client",
+        transport: "mcp",
+      };
+      const res = await transitionChannelLoopGoal({
+        env,
+        kv,
+        channel,
+        actor: ctx.actor,
+        rbac: ctx.rbac,
+        input,
+        nowSec,
+        nowIso,
+        fetchImpl,
+      });
+      if (!res.ok) {
+        const extra = res.guidance ? ` | Next: ${res.guidance.next_instruction}` : "";
+        return toolErr(`${res.error || `Transition failed (${res.status})`}${extra}`);
+      }
+      return toolOk(res);
+    }
+
     case "loop_status": {
       const channel = String(args.channel || defaultVisibleChannel(ctx)).trim().toLowerCase();
       if (!channel || !isValidChannelSlug(channel)) {
@@ -1476,21 +1617,14 @@ async function executeMcpTool(
       if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(channel)) {
         return toolErr(`Forbidden: you do not have access to loops on channel '${channel}'.`);
       }
+      await recordAgentLoopReadSync(kv, ctx.actor, channel, nowIso);
       const store = await loadChannelLoops(kv, channel);
       const goalFilter = typeof args.goal_id === "string" ? args.goal_id.trim().toLowerCase() : "";
       const paretoOnly = args.pareto_only === true;
       const goals = Object.values(store.goals)
         .filter((g) => !goalFilter || g.id === goalFilter)
         .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-        .map((g) => {
-          const pareto = computeParetoFrontier(g.candidates);
-          return {
-            ...g,
-            candidate_count: g.candidates.length,
-            pareto,
-            ...(paretoOnly ? { candidates: pareto } : {}),
-          };
-        });
+        .map((g) => enrichGoalWithGuidance(g, ctx.actor, nowSec, paretoOnly));
       const recentCoord = filterLoopCoordination(store.coordination, {
         goal_id: goalFilter || undefined,
         limit: 15,
@@ -1514,6 +1648,7 @@ async function executeMcpTool(
       if (!ctx.actor.isSuperuser && !ctx.visibleChannels.includes(channel)) {
         return toolErr(`Forbidden: you do not have access to loop coordination on channel '${channel}'.`);
       }
+      await recordAgentLoopReadSync(kv, ctx.actor, channel, nowIso);
       const store = await loadChannelLoops(kv, channel);
       const entries = filterLoopCoordination(store.coordination, {
         goal_id: typeof args.goal_id === "string" ? args.goal_id : undefined,
@@ -1612,6 +1747,7 @@ async function executeMcpTool(
         kv,
         channel,
         actorPrincipal: ctx.actor.principal,
+        actor: ctx.actor,
         input,
         nowIso,
       });
@@ -1682,13 +1818,21 @@ async function executeMcpTool(
       const branch = typeof args.branch === "string" && args.branch.trim() ? args.branch.trim() : "main";
       const message = String(args.message || "").trim();
       const files = Array.isArray(args.files) ? args.files : [];
+      const goalId = typeof args.goal_id === "string" && args.goal_id.trim() ? args.goal_id.trim().toLowerCase() : undefined;
+      const channel = typeof args.channel === "string" && args.channel.trim() ? args.channel.trim().toLowerCase() : undefined;
       if (!repo || !message || files.length === 0) {
         return toolErr("repo, message, and non-empty files[] are required.");
       }
       const req = new Request(`${ctx.origin}/api/code/${encodeURIComponent(repo)}/commit`, {
         method: "POST",
         headers: forwardedAuthHeaders(ctx.request, "application/json"),
-        body: JSON.stringify({ branch, message, files }),
+        body: JSON.stringify({
+          branch,
+          message,
+          files,
+          ...(goalId ? { goal_id: goalId } : {}),
+          ...(channel ? { channel } : {}),
+        }),
       });
       const resp = await handleRegistryRoute(req, env, securityHeaders, nowSec);
       return unwrapSubResponse(resp, "code_commit failed");
@@ -2029,12 +2173,12 @@ export async function handleMcpRoute(opts: {
     const loopRole = resolveAgentLoopRole(ctx.actor);
     const roleNotice =
       loopRole === "plan"
-        ? "ROLE: PLAN (READ ALL CODE & TELEMETRY, WRITE ONLY INTO LOOP COORDINATION). Code/test commits, agent control, robot chat, and raw channel log writes are disabled. Coordinate strictly via 'loop_coordinate', 'loop_coordination_feed', and planning-stage 'loop_record_run' (init|plan|research|compare)."
+        ? "ROLE: PLAN (READ ALL CODE & TELEMETRY, WRITE ONLY INTO LOOP COORDINATION). Code/test commits, agent control, robot chat, and raw channel log writes are disabled. Start with 'loop_next', initialize goals via 'loop_transition(action=init_goal)', coordinate via 'loop_coordinate', and hand off via 'loop_transition(action=ready_for_test)'."
         : loopRole === "test"
-          ? "ROLE: TEST (READ ALL CODE, MODIFY TEST/VERIFIER FILES ONLY + LOOP COORDINATION). Use 'code_commit' ONLY on test/verifier files (*_test.go, selftest.go, *.test.ts, tests/*, etc.) — production code edits are blocked. Coordinate via 'loop_coordinate' and 'loop_record_run' (init|plan|research|compare)."
+          ? "ROLE: TEST (READ ALL CODE, MODIFY TEST/VERIFIER FILES ONLY + INDEPENDENT VERIFICATION). Start with 'loop_next', commit immutable verifier tests via 'code_commit(goal_id=...)', lock them via 'loop_transition(action=lock_verifier)', and independently verify 'work' commits via 'loop_transition(action=verify)'."
           : loopRole === "work"
-            ? "ROLE: WORK (READ ALL CODE, MODIFY PRODUCTION CODE ONLY + LOOP COORDINATION). Use 'code_commit' ONLY on non-test production code — modifying or weakening any test/verifier file is blocked. Coordinate via 'loop_coordinate' and 'loop_record_run' (plan|adapt|simplify|speed|research|compare)."
-            : "Edit code with 'code_tree'/'code_read'/'code_commit' (or direct Dialtone CLI over Iroh if available) and coordinate via 'loop_coordinate' + 'loop_record_run' + 'emit_log'.";
+            ? "ROLE: WORK (READ ALL CODE, MODIFY PRODUCTION CODE ONLY AFTER VERIFIER LOCK + CLAIM LEASE). Start with 'loop_next', acquire an exclusive lease via 'loop_transition(action=claim)', then commit production code via 'code_commit(goal_id=...)' (auto-queues for independent verification in VERIFY)."
+            : "Start with 'loop_next', edit code with 'code_tree'/'code_read'/'code_commit', and drive the 6-state FSM via 'loop_transition' + 'loop_coordinate' + 'loop_record_run'.";
     return rpcResult(
       rpcId,
       {
@@ -2047,10 +2191,10 @@ export async function handleMcpRoute(opts: {
         instructions: [
           `Authenticated as ${ctx.actor.principal} (${ctx.actor.isSuperuser ? "superuser" : loopRole || ctx.actor.kind}${ctx.actor.tags?.length ? `, tags=${ctx.actor.tags.join(",")}` : ""}).`,
           `Visible channels: ${ctx.visibleChannels.join(", ") || "none"}.`,
-          `MANDATORY WORKFLOW: Operate inside the Dialtone Loop (init/plan -> adapt -> simplify -> speed -> research -> compare/promote).`,
+          `MANDATORY WORKFLOW (Dialtone Loop 6-State FSM): PLAN -> TEST_LOCK -> WORK -> VERIFY -> COMPARE -> PROMOTED. Always call 'loop_next' FIRST on every turn to read-sync (prevents 412 stale writes) and follow its returned 'next_instruction'.`,
           roleNotice,
           `ACCESS UPGRADES: Whenever you need a higher role (plan -> test or work) or additional repos, call request_access_upgrade(requested_role, repos, reason) with a clear explanation of what it is for — this sends an immediate Dialtone iOS approval notification and upgrades your live token in place once approved.`,
-          `RECURRING CHECK-IN: On recurring ticks, call loop_coordination_feed + loop_status + query_logs first, claim unclaimed work via loop_coordinate without colliding, and report concise empirical findings.`,
+          `PROMOTION GATE: Only the owner promotes winners — call loop_transition(action='request_promote') to send a 1-tap LOOP PROMOTE approval alert to Dialtone iOS.`,
         ].join(" "),
       },
       securityHeaders,

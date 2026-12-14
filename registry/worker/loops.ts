@@ -13,6 +13,23 @@ import type { KvNamespaceBinding, MagicLinkDeps, SendEmailPayload } from "./auth
 import { appendChannelLogEntries, sanitizeLogText } from "./channel-logs.ts";
 import type { GatewayEnv } from "./gateway.ts";
 import {
+  LOOP_FSM_STATES,
+  checkAgentLoopReadSync,
+  clampClaimTtlSec,
+  computeGoalGuidance,
+  createLoopPromoteGrant,
+  deriveGoalState,
+  pruneExpiredClaims,
+  recordAgentLoopReadSync,
+  type LoopClaimLease,
+  type LoopGoalFsmFields,
+  type LoopGoalState,
+  type LoopGuidance,
+  type LoopStateTransitionRecord,
+  type LoopVerificationReceipt,
+  type PendingLoopPromoteGrant,
+} from "./loop-fsm.ts";
+import {
   canAdminChannel,
   isValidChannelSlug,
   isValidEmail,
@@ -101,7 +118,7 @@ export interface LoopCandidateRecord {
   promoted?: boolean;
 }
 
-export interface LoopGoalRecord {
+export interface LoopGoalRecord extends LoopGoalFsmFields {
   id: string;
   channel: string;
   plugin: string;
@@ -326,6 +343,7 @@ export async function recordChannelLoopUpdate(opts: {
   kv: KvNamespaceBinding | undefined;
   channel: string;
   actorPrincipal: string;
+  actor?: UnifiedActor;
   input: LoopMutationInput;
   nowIso: string;
 }): Promise<{
@@ -335,8 +353,10 @@ export async function recordChannelLoopUpdate(opts: {
   goal?: LoopGoalRecord;
   candidate?: LoopCandidateRecord;
   pareto?: LoopCandidateRecord[];
+  guidance?: LoopGuidance;
 }> {
-  const { kv, channel, actorPrincipal, input, nowIso } = opts;
+  const { kv, channel, actorPrincipal, actor, input, nowIso } = opts;
+  const nowSec = Math.floor(Date.parse(nowIso) / 1000) || Math.floor(Date.now() / 1000);
   const goalId = String(input.goal_id || "").trim().toLowerCase();
   if (!GOAL_ID_RE.test(goalId)) {
     return { ok: false, status: 400, error: "Invalid goal_id (expected lowercase slug, e.g. 'amr-tools-fps')" };
@@ -347,6 +367,9 @@ export async function recordChannelLoopUpdate(opts: {
   const action = input.action === "init" || (!existing && input.action !== "record") ? "init" : "record";
   const stage = normalizeStage(input.stage || (action === "init" ? "init" : "adapt"));
   const reqSha = sanitizeLogText(input.verifier_sha256 || "", 128).toLowerCase();
+  const loopRole = actor ? resolveAgentLoopRole(actor) : null;
+  const callerRole: AgentLoopRole | "human" | "execute" =
+    actor?.kind === "human" ? "human" : loopRole || "execute";
 
   // Enforce immutable verifier lock: once a goal locks verifier_sha256, reject any mismatched verifier hash.
   if (existing && existing.verifier_sha256 && reqSha && reqSha !== existing.verifier_sha256) {
@@ -354,7 +377,62 @@ export async function recordChannelLoopUpdate(opts: {
       ok: false,
       status: 409,
       error: `Verifier lock violation: submitted verifier_sha256 '${reqSha}' does not match locked '${existing.verifier_sha256}' for goal '${goalId}'. Never weaken or alter locked verifiers.`,
+      guidance: computeGoalGuidance(existing, callerRole, actorPrincipal, nowSec),
     };
+  }
+
+  // On FSM-managed goals (or any goal with a locked verifier when called by a scoped agent),
+  // close the omission bypass and enforce ordered stage prerequisites.
+  if (existing && existing.fsm_managed) {
+    const curState = deriveGoalState(existing);
+    const guide = computeGoalGuidance(existing, callerRole, actorPrincipal, nowSec);
+    if (curState === "promoted") {
+      return {
+        ok: false,
+        status: 409,
+        error: `Loop state machine violation: goal '${goalId}' is already 'promoted'. Open a new goal via loop_transition(action='init_goal').`,
+        guidance: guide,
+      };
+    }
+    if (stage === "adapt" || stage === "simplify" || stage === "speed") {
+      if (!existing.verifier_sha256) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Loop state machine violation: cannot run stage '${stage}' on '${goalId}' until verifier_sha256 is locked via loop_transition(action='lock_verifier').`,
+          guidance: guide,
+        };
+      }
+      if (!reqSha) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Verifier lock violation: stage '${stage}' on locked goal '${goalId}' requires verifier_sha256='${existing.verifier_sha256}'.`,
+          guidance: guide,
+        };
+      }
+      if (stage === "simplify" || stage === "speed") {
+        const hasPassingAdaptOrVerified =
+          existing.candidates.some((c) => c.ok && (c.stage === "adapt" || c.stage === "compare")) ||
+          Object.values(existing.verified_commits || {}).some((v) => v.ok);
+        if (!hasPassingAdaptOrVerified) {
+          return {
+            ok: false,
+            status: 409,
+            error: `Loop state machine violation: cannot enter stage '${stage}' on '${goalId}' before at least one passing 'adapt' or verified candidate exists.`,
+            guidance: guide,
+          };
+        }
+      }
+    }
+    if (stage === "compare" && existing.verifier_sha256 && !reqSha && loopRole) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Verifier lock violation: stage 'compare' on locked goal '${goalId}' requires verifier_sha256='${existing.verifier_sha256}'.`,
+        guidance: guide,
+      };
+    }
   }
 
   let goal: LoopGoalRecord;
@@ -364,6 +442,7 @@ export async function recordChannelLoopUpdate(opts: {
       goalKeys.sort((a, b) => store.goals[a].updated_at.localeCompare(store.goals[b].updated_at));
       delete store.goals[goalKeys[0]];
     }
+    const initState: LoopGoalState = reqSha ? "work" : "plan";
     goal = {
       id: goalId,
       channel,
@@ -375,6 +454,8 @@ export async function recordChannelLoopUpdate(opts: {
         ? input.verifier_files.map((f) => sanitizeLogText(f, 120)).filter(Boolean).slice(0, 30)
         : [],
       stage,
+      state: initState,
+      ...(reqSha ? { verifier_locked_at: nowIso, verifier_locked_by: actorPrincipal } : {}),
       created_at: nowIso,
       updated_at: nowIso,
       created_by: actorPrincipal,
@@ -386,6 +467,12 @@ export async function recordChannelLoopUpdate(opts: {
     goal.updated_at = nowIso;
     if (!goal.verifier_sha256 && reqSha) {
       goal.verifier_sha256 = reqSha;
+      goal.verifier_locked_at = nowIso;
+      goal.verifier_locked_by = actorPrincipal;
+      if (deriveGoalState(goal) === "plan" || deriveGoalState(goal) === "test_lock") {
+        goal.state = "work";
+        goal.last_state_change_at = nowIso;
+      }
     }
     if (input.metric && action === "init") {
       goal.metric = sanitizeLogText(input.metric, 160);
@@ -399,6 +486,7 @@ export async function recordChannelLoopUpdate(opts: {
     sanitizeLogText(input.summary || `${stage} run on ${goal.plugin}`, 320) || `${stage} run`;
   const host = sanitizeLogText(input.host || "mcp-client", 64) || "mcp-client";
   const transport = normalizeTransport(input.transport);
+  const cleanCommitSha = input.commit_sha ? sanitizeLogText(input.commit_sha, 64) : undefined;
 
   const candidate: LoopCandidateRecord = {
     id: candId,
@@ -420,10 +508,27 @@ export async function recordChannelLoopUpdate(opts: {
       ? { metric_value: input.metric_value }
       : {}),
     ...(reqSha || goal.verifier_sha256 ? { verifier_sha256: reqSha || goal.verifier_sha256 } : {}),
-    ...(input.commit_sha ? { commit_sha: sanitizeLogText(input.commit_sha, 64) } : {}),
+    ...(cleanCommitSha ? { commit_sha: cleanCommitSha } : {}),
     summary,
     ...(input.promoted ? { promoted: true } : {}),
   };
+
+  // Queue work commits for independent verification when running on an FSM-managed goal
+  if (goal.fsm_managed && cleanCommitSha && (stage === "adapt" || stage === "simplify" || stage === "speed")) {
+    const existingPending = goal.pending_verify_commits || [];
+    if (!existingPending.includes(cleanCommitSha) && !(goal.verified_commits || {})[cleanCommitSha]) {
+      goal.pending_verify_commits = [...existingPending, cleanCommitSha].slice(-20);
+      goal.state = "verify";
+      goal.last_state_change_at = nowIso;
+    }
+  }
+  if (input.promoted) {
+    goal.state = "promoted";
+    goal.promoted_at = nowIso;
+    goal.promoted_by = actorPrincipal;
+    if (cleanCommitSha) goal.promoted_commit_sha = cleanCommitSha;
+    goal.last_state_change_at = nowIso;
+  }
 
   goal.candidates = [...goal.candidates, candidate].slice(-MAX_CANDIDATES_PER_GOAL);
   store.goals[goalId] = goal;
@@ -447,7 +552,7 @@ export async function recordChannelLoopUpdate(opts: {
         plugin: "loop",
         user: actorPrincipal,
         code: `LOOP_${stage.toUpperCase()}`,
-        message: `${candidate.ok ? "PASS" : "FAIL"} GOAL=${goalId} STAGE=${stage} TRANSPORT=${transport} ${metricsBits.join(" ")} ${summary}`.trim(),
+        message: `${candidate.ok ? "PASS" : "FAIL"} GOAL=${goalId} STATE=${deriveGoalState(goal)} STAGE=${stage} TRANSPORT=${transport} ${metricsBits.join(" ")} ${summary}`.trim(),
         detail: goal.verifier_sha256 ? `verifier_sha256=${goal.verifier_sha256}` : undefined,
       },
     ],
@@ -460,6 +565,7 @@ export async function recordChannelLoopUpdate(opts: {
     goal,
     candidate,
     pareto: computeParetoFrontier(goal.candidates),
+    guidance: computeGoalGuidance(goal, callerRole, actorPrincipal, nowSec),
   };
 }
 
@@ -596,6 +702,871 @@ export async function recordChannelLoopCoordination(opts: {
     status: 201,
     entry,
     total: store.coordination.length,
+  };
+}
+
+export type LoopTransitionAction =
+  | "init_goal"
+  | "ready_for_test"
+  | "claim"
+  | "release"
+  | "lock_verifier"
+  | "verify"
+  | "request_promote"
+  | "promote"
+  | "unlock_verifier"
+  | "reset_to_plan";
+
+export interface LoopTransitionInput {
+  action: LoopTransitionAction | string;
+  goal_id: string;
+  repo?: string;
+  plugin?: string;
+  metric?: string;
+  verifier_sha256?: string;
+  verifier_files?: string[];
+  commit_sha?: string;
+  ok?: boolean;
+  p50_ms?: number;
+  p95_ms?: number;
+  loc?: number;
+  fps?: number;
+  leaks?: number;
+  metric_value?: number;
+  ttl_sec?: number;
+  reason?: string;
+  summary?: string;
+  host?: string;
+  transport?: "cli" | "mcp" | "http";
+}
+
+function appendStateHistory(
+  goal: LoopGoalRecord,
+  from: LoopGoalState,
+  to: LoopGoalState,
+  by: string,
+  role: string,
+  reason: string,
+  nowIso: string,
+): void {
+  const rec: LoopStateTransitionRecord = {
+    from,
+    to,
+    at: nowIso,
+    by,
+    role,
+    reason: sanitizeLogText(reason, 220),
+  };
+  goal.state_history = [...(goal.state_history || []), rec].slice(-25);
+  goal.state = to;
+  goal.last_state_change_at = nowIso;
+  goal.updated_at = nowIso;
+}
+
+export function enrichGoalWithGuidance(
+  goal: LoopGoalRecord,
+  actor: UnifiedActor,
+  nowSec: number,
+  paretoOnly = false,
+): Record<string, unknown> {
+  const loopRole = resolveAgentLoopRole(actor);
+  const callerRole: AgentLoopRole | "human" | "execute" =
+    actor.kind === "human" ? "human" : loopRole || "execute";
+  const guidance = computeGoalGuidance(goal, callerRole, actor.principal, nowSec);
+  const pareto = computeParetoFrontier(goal.candidates);
+  return {
+    ...goal,
+    state: guidance.state,
+    state_index: guidance.state_index,
+    required_role: guidance.required_role,
+    verifier_locked: guidance.verifier_locked,
+    active_claims: guidance.active_claims,
+    unverified_commits: guidance.unverified_commits,
+    verified_commit_count: guidance.verified_commit_count,
+    next_instruction: guidance.next_instruction,
+    guidance,
+    candidate_count: goal.candidates.length,
+    pareto,
+    ...(paretoOnly ? { candidates: pareto } : {}),
+  };
+}
+
+/**
+ * Guiding entrypoint for every agent turn (`loop_next` / `GET /api/channels/<ch>/loops/next`).
+ * Marks the agent session read-synced and returns personalized state-machine assignments.
+ */
+export async function computeChannelLoopNext(opts: {
+  kv: KvNamespaceBinding | undefined;
+  channel: string;
+  actor: UnifiedActor;
+  goalId?: string;
+  nowSec: number;
+  nowIso: string;
+}): Promise<{
+  ok: true;
+  schema: "dialtone.loop.fsm.next.v1";
+  channel: string;
+  actor: string;
+  role: string;
+  states: readonly LoopGoalState[];
+  active_goals: LoopGuidance[];
+  recommended: LoopGuidance | null;
+  summary: string;
+}> {
+  const { kv, channel, actor, nowSec, nowIso } = opts;
+  await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+  const store = await loadChannelLoops(kv, channel);
+  const loopRole = resolveAgentLoopRole(actor);
+  const callerRole: AgentLoopRole | "human" | "execute" =
+    actor.kind === "human" ? "human" : loopRole || "execute";
+  const filterGoal = (opts.goalId || "").trim().toLowerCase();
+
+  const allGoals = Object.values(store.goals)
+    .filter((g) => !filterGoal || g.id === filterGoal)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+  const guidances = allGoals
+    .map((g) => computeGoalGuidance(g, callerRole, actor.principal, nowSec))
+    .filter((g) => filterGoal || g.state !== "promoted");
+
+  // Prioritize goals matching this caller's role first, then newest active goal
+  const recommended =
+    guidances.find((g) => g.required_role === callerRole && g.blockers.length === 0) ||
+    guidances.find((g) => g.required_role === callerRole) ||
+    guidances[0] ||
+    null;
+
+  const summary = recommended
+    ? `Next for ${actor.principal} (${callerRole}) on #${channel}: [${recommended.state.toUpperCase()}] goal '${recommended.goal_id}' -> ${recommended.next_instruction}`
+    : `No active unpromoted goals on #${channel}. Start one with loop_transition(action='init_goal', channel='${channel}', goal_id='...', repo='...', metric='...').`;
+
+  return {
+    ok: true,
+    schema: "dialtone.loop.fsm.next.v1",
+    channel,
+    actor: actor.principal,
+    role: callerRole,
+    states: LOOP_FSM_STATES,
+    active_goals: guidances,
+    recommended,
+    summary,
+  };
+}
+
+/**
+ * Executes a strict, audited Loop State Machine transition on a channel goal.
+ */
+export async function transitionChannelLoopGoal(opts: {
+  env: GatewayEnv;
+  kv: KvNamespaceBinding | undefined;
+  channel: string;
+  actor: UnifiedActor;
+  rbac: RbacState;
+  input: LoopTransitionInput;
+  nowSec: number;
+  nowIso: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  goal?: LoopGoalRecord;
+  guidance?: LoopGuidance;
+  claim?: LoopClaimLease;
+  verification?: LoopVerificationReceipt;
+  promote_grant?: PendingLoopPromoteGrant;
+  push_sent?: number;
+}> {
+  const { env, kv, channel, actor, rbac, input, nowSec, nowIso, fetchImpl } = opts;
+  const action = String(input.action || "").trim().toLowerCase() as LoopTransitionAction;
+  const goalId = String(input.goal_id || "").trim().toLowerCase();
+  if (!GOAL_ID_RE.test(goalId)) {
+    return { ok: false, status: 400, error: "Valid lowercase goal_id is required (e.g. 'git-bundle-full-history')." };
+  }
+
+  const loopRole = resolveAgentLoopRole(actor);
+  const callerRole: AgentLoopRole | "human" | "execute" =
+    actor.kind === "human" ? "human" : loopRole || "execute";
+  const isOwnerOrChannelAdmin =
+    actor.isSuperuser || (actor.kind === "human" && canAdminChannel(env, rbac, actor.email, channel));
+  const host = sanitizeLogText(input.host || actor.agent_name || "mcp-client", 64) || "mcp-client";
+  const transport = normalizeTransport(input.transport);
+
+  const store = await loadChannelLoops(kv, channel);
+  let goal = store.goals[goalId];
+
+  // Read-before-write enforcement for scoped agents on existing FSM-managed goals
+  if (goal && goal.fsm_managed && loopRole && action !== "init_goal" && action !== "release") {
+    const sync = await checkAgentLoopReadSync(kv, actor, channel, goal.last_state_change_at);
+    if (!sync.synced) {
+      return {
+        ok: false,
+        status: 412,
+        error: `Precondition Failed (stale loop view): goal '${goalId}' changed state at ${goal.last_state_change_at}. Call loop_next(channel='${channel}') or loop_status(channel='${channel}') first so you act on the latest state.`,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+  }
+
+  if (action === "init_goal") {
+    if (goal && deriveGoalState(goal) !== "promoted") {
+      return {
+        ok: false,
+        status: 409,
+        error: `Goal '${goalId}' already exists in state '${deriveGoalState(goal)}'. Use loop_next(goal_id='${goalId}') to continue it.`,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+    const repo = sanitizeLogText(input.repo || input.plugin || "", 64).toLowerCase();
+    const metric = sanitizeLogText(input.metric || "", 160);
+    if (!repo || !metric) {
+      return { ok: false, status: 400, error: "init_goal requires both 'repo' and a quantifiable 'metric'." };
+    }
+    const goalKeys = Object.keys(store.goals);
+    if (goalKeys.length >= MAX_GOALS_PER_CHANNEL && !store.goals[goalId]) {
+      goalKeys.sort((a, b) => store.goals[a].updated_at.localeCompare(store.goals[b].updated_at));
+      delete store.goals[goalKeys[0]];
+    }
+    goal = {
+      id: goalId,
+      channel,
+      plugin: sanitizeLogText(input.plugin || repo, 64) || repo,
+      repo,
+      metric,
+      verifier_sha256: "",
+      verifier_files: Array.isArray(input.verifier_files)
+        ? input.verifier_files.map((f) => sanitizeLogText(f, 120)).filter(Boolean).slice(0, 30)
+        : [],
+      stage: "plan",
+      state: "plan",
+      fsm_managed: true,
+      state_history: [
+        {
+          from: "plan",
+          to: "plan",
+          at: nowIso,
+          by: actor.principal,
+          role: callerRole,
+          reason: sanitizeLogText(input.reason || input.summary || `Initialized goal ${goalId} (${metric})`, 220),
+        },
+      ],
+      active_claims: {},
+      pending_verify_commits: [],
+      verified_commits: {},
+      last_state_change_at: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso,
+      created_by: actor.principal,
+      candidates: [],
+    };
+    store.goals[goalId] = goal;
+    store.updated_at = nowIso;
+    await saveChannelLoops(kv, store);
+    await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+    await appendChannelLogEntries(
+      kv,
+      channel,
+      [
+        {
+          level: "info",
+          kind: "event",
+          host,
+          plugin: "loop",
+          user: actor.principal,
+          code: "LOOP_FSM_INIT",
+          message: `GOAL=${goalId} STATE=plan REPO=${repo} METRIC="${metric}"`,
+        },
+      ],
+      { host, plugin: "loop", user: actor.principal, nowIso },
+    );
+    return {
+      ok: true,
+      status: 201,
+      goal,
+      guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+    };
+  }
+
+  if (!goal) {
+    return {
+      ok: false,
+      status: 404,
+      error: `Goal '${goalId}' not found on #${channel}. Initialize it first with loop_transition(action='init_goal', goal_id='${goalId}', repo='...', metric='...').`,
+    };
+  }
+
+  goal = { ...goal, fsm_managed: true, active_claims: pruneExpiredClaims(goal.active_claims, nowSec) };
+  const curState = deriveGoalState(goal);
+
+  switch (action) {
+    case "ready_for_test": {
+      if (curState !== "plan") {
+        return {
+          ok: false,
+          status: 409,
+          error: `Cannot transition '${goalId}' via ready_for_test from state '${curState}' (expected 'plan').`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      if (callerRole !== "plan" && !isOwnerOrChannelAdmin && callerRole !== "execute") {
+        return {
+          ok: false,
+          status: 403,
+          error: `Forbidden: role '${callerRole}' cannot mark '${goalId}' ready_for_test (requires 'plan' or channel admin).`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const reason = sanitizeLogText(input.reason || input.summary || "Plan ready for verifier test lock", 220);
+      goal.stage = "init";
+      appendStateHistory(goal, curState, "test_lock", actor.principal, callerRole, reason, nowIso);
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+      await recordChannelLoopCoordination({
+        kv,
+        channel,
+        actor,
+        nowIso,
+        input: {
+          goal_id: goalId,
+          kind: "handoff",
+          status: "ready_for_exec",
+          title: `[FSM] ${goalId}: PLAN -> TEST_LOCK`,
+          summary: `${reason} — awaiting 'test' agent to commit & lock verifier_sha256 on ${goal.repo}.`,
+          target_repos: [goal.repo],
+          host,
+          transport,
+        },
+      }).catch(() => {});
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "claim": {
+      const claimRepo = sanitizeLogText(input.repo || goal.repo || "*", 64).toLowerCase() || "*";
+      const existingClaim = goal.active_claims![claimRepo] || goal.active_claims!["*"];
+      if (existingClaim && existingClaim.actor.toLowerCase() !== actor.principal.toLowerCase()) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Claim conflict: '${claimRepo}' on goal '${goalId}' is already claimed by '${existingClaim.actor}' until ${existingClaim.expires_at}.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const ttl = clampClaimTtlSec(input.ttl_sec);
+      const lease: LoopClaimLease = {
+        actor: actor.principal,
+        role: callerRole,
+        repo: claimRepo,
+        claimed_at: nowIso,
+        expires_at: new Date((nowSec + ttl) * 1000).toISOString(),
+        expires_at_unix: nowSec + ttl,
+        ...(input.reason || input.summary ? { note: sanitizeLogText(input.reason || input.summary || "", 160) } : {}),
+      };
+      goal.active_claims![claimRepo] = lease;
+      goal.updated_at = nowIso;
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        claim: lease,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "release": {
+      const claimRepo = sanitizeLogText(input.repo || goal.repo || "*", 64).toLowerCase() || "*";
+      const existingClaim = goal.active_claims![claimRepo];
+      if (existingClaim && existingClaim.actor.toLowerCase() !== actor.principal.toLowerCase() && !isOwnerOrChannelAdmin) {
+        return {
+          ok: false,
+          status: 403,
+          error: `Cannot release claim held by '${existingClaim.actor}' (only claim holder or channel admin can release).`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      delete goal.active_claims![claimRepo];
+      goal.updated_at = nowIso;
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "lock_verifier": {
+      if (callerRole !== "test" && !isOwnerOrChannelAdmin && callerRole !== "execute") {
+        return {
+          ok: false,
+          status: 403,
+          error: `Forbidden: role '${callerRole}' cannot lock verifier_sha256 on '${goalId}' (requires 'test' role or channel admin).`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      if (goal.verifier_sha256) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Verifier already locked on '${goalId}' (verifier_sha256=${goal.verifier_sha256}). Owner must run unlock_verifier first to replace it.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      if (curState !== "plan" && curState !== "test_lock") {
+        return {
+          ok: false,
+          status: 409,
+          error: `Cannot lock verifier from state '${curState}' (expected 'test_lock' or 'plan').`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const sha = sanitizeLogText(input.verifier_sha256 || "", 128).toLowerCase();
+      if (!/^[a-f0-9]{16,128}$/.test(sha)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "lock_verifier requires a valid hex 'verifier_sha256' (>= 16 hex chars).",
+        };
+      }
+      const vFiles = Array.isArray(input.verifier_files)
+        ? input.verifier_files.map((f) => sanitizeLogText(f, 120)).filter(Boolean).slice(0, 30)
+        : goal.verifier_files;
+      goal.verifier_sha256 = sha;
+      goal.verifier_files = vFiles;
+      goal.verifier_locked_at = nowIso;
+      goal.verifier_locked_by = actor.principal;
+      if (input.commit_sha) goal.verifier_commit_sha = sanitizeLogText(input.commit_sha, 64);
+      goal.stage = "adapt";
+      const reason = sanitizeLogText(input.reason || input.summary || `Locked verifier ${sha.slice(0, 12)}`, 220);
+      appendStateHistory(goal, curState, "work", actor.principal, callerRole, reason, nowIso);
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+      await recordChannelLoopCoordination({
+        kv,
+        channel,
+        actor,
+        nowIso,
+        input: {
+          goal_id: goalId,
+          kind: "handoff",
+          status: "ready_for_exec",
+          title: `[FSM] ${goalId}: TEST_LOCK -> WORK (verifier locked)`,
+          summary: `Locked verifier_sha256=${sha.slice(0, 16)} (${vFiles.join(", ") || "suite"}) — ready for 'work' agent to claim '${goal.repo}' and implement.`,
+          target_repos: [goal.repo],
+          host,
+          transport,
+        },
+      }).catch(() => {});
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "verify": {
+      // Independent verification: ONLY `test` role or human/admin/execute (NEVER `work` self-verifying!).
+      if (callerRole === "work" || callerRole === "plan") {
+        return {
+          ok: false,
+          status: 403,
+          error: `Forbidden: role '${callerRole}' cannot attest verification on '${goalId}'. Only an independent 'test' agent or channel admin can run 'verify'.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      if (!goal.verifier_sha256) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Cannot verify '${goalId}' before verifier_sha256 is locked.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const reqSha = sanitizeLogText(input.verifier_sha256 || "", 128).toLowerCase();
+      if (!reqSha || reqSha !== goal.verifier_sha256) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Verifier lock violation: verify requires exact locked verifier_sha256='${goal.verifier_sha256}' (got '${reqSha || "empty"}').`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const commitSha = sanitizeLogText(
+        input.commit_sha || (goal.pending_verify_commits || []).slice(-1)[0] || "",
+        64,
+      );
+      if (!commitSha) {
+        return { ok: false, status: 400, error: "verify requires 'commit_sha' (no pending commit queued)." };
+      }
+      const passed = input.ok !== false;
+      const summary = sanitizeLogText(
+        input.summary || input.reason || `${passed ? "PASS" : "FAIL"} verified ${commitSha.slice(0, 10)}`,
+        240,
+      );
+      const receipt: LoopVerificationReceipt = {
+        commit_sha: commitSha,
+        verifier_sha256: reqSha,
+        verified_by: actor.principal,
+        verified_role: callerRole,
+        ok: passed,
+        ...(typeof input.p50_ms === "number" ? { p50_ms: input.p50_ms } : {}),
+        ...(typeof input.p95_ms === "number" ? { p95_ms: input.p95_ms } : {}),
+        ...(typeof input.loc === "number" ? { loc: Math.trunc(input.loc) } : {}),
+        ...(typeof input.fps === "number" ? { fps: input.fps } : {}),
+        ...(typeof input.leaks === "number" ? { leaks: Math.trunc(input.leaks) } : {}),
+        ...(typeof input.metric_value === "number" ? { metric_value: input.metric_value } : {}),
+        verified_at: nowIso,
+        summary,
+      };
+      goal.verified_commits = { ...(goal.verified_commits || {}), [commitSha]: receipt };
+      goal.pending_verify_commits = (goal.pending_verify_commits || []).filter((s) => s !== commitSha);
+
+      // Also append candidate to Pareto archive
+      const cand: LoopCandidateRecord = {
+        id: `verify-${goal.candidates.length + 1}-${randomHex(3)}`,
+        stage: "compare",
+        ts: nowIso,
+        actor: actor.principal,
+        host,
+        transport,
+        ok: passed,
+        ...(receipt.p50_ms !== undefined ? { p50_ms: receipt.p50_ms } : {}),
+        ...(receipt.p95_ms !== undefined ? { p95_ms: receipt.p95_ms } : {}),
+        ...(receipt.loc !== undefined ? { loc: receipt.loc } : {}),
+        ...(receipt.fps !== undefined ? { fps: receipt.fps } : {}),
+        ...(receipt.leaks !== undefined ? { leaks: receipt.leaks } : {}),
+        ...(receipt.metric_value !== undefined ? { metric_value: receipt.metric_value } : {}),
+        verifier_sha256: reqSha,
+        commit_sha: commitSha,
+        summary: `[VERIFIED by ${actor.principal}] ${summary}`,
+      };
+      goal.candidates = [...goal.candidates, cand].slice(-MAX_CANDIDATES_PER_GOAL);
+
+      const nextState: LoopGoalState = passed ? "compare" : "work";
+      goal.stage = passed ? "compare" : "adapt";
+      appendStateHistory(goal, curState, nextState, actor.principal, callerRole, summary, nowIso);
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+      await recordChannelLoopCoordination({
+        kv,
+        channel,
+        actor,
+        nowIso,
+        input: {
+          goal_id: goalId,
+          kind: "review",
+          status: passed ? "done" : "open",
+          title: `[FSM] ${goalId}: VERIFY ${passed ? "PASS -> COMPARE" : "FAIL -> WORK"} (${commitSha.slice(0, 10)})`,
+          summary,
+          target_repos: [goal.repo],
+          host,
+          transport,
+        },
+      }).catch(() => {});
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        verification: receipt,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "request_promote": {
+      if (curState !== "compare") {
+        return {
+          ok: false,
+          status: 409,
+          error: `Cannot request_promote on '${goalId}' from state '${curState}'. A 'test' agent must first post a passing verification receipt so the goal enters 'compare'.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const passingReceipts = Object.values(goal.verified_commits || {}).filter((v) => v.ok);
+      const commitSha = sanitizeLogText(
+        input.commit_sha || passingReceipts[passingReceipts.length - 1]?.commit_sha || "",
+        64,
+      );
+      const matchingReceipt = commitSha ? (goal.verified_commits || {})[commitSha] : undefined;
+      if (!matchingReceipt || !matchingReceipt.ok) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Cannot request_promote for commit '${commitSha || "missing"}': no passing independent verification receipt exists on goal '${goalId}'.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      if (!kv) {
+        return { ok: false, status: 503, error: "KV storage required" };
+      }
+      const metricsBits: string[] = [];
+      if (matchingReceipt.p95_ms !== undefined) metricsBits.push(`p95=${matchingReceipt.p95_ms}ms`);
+      if (matchingReceipt.fps !== undefined) metricsBits.push(`fps=${matchingReceipt.fps}`);
+      if (matchingReceipt.loc !== undefined) metricsBits.push(`loc=${matchingReceipt.loc}`);
+      const reason = sanitizeLogText(
+        input.reason || input.summary || `Verified by ${matchingReceipt.verified_by}: ${matchingReceipt.summary}`,
+        300,
+      );
+      const { grant, pushSent } = await createLoopPromoteGrant({
+        env,
+        kv,
+        channel,
+        goal,
+        commitSha,
+        actor,
+        actorRole: callerRole,
+        reason,
+        metricsSummary: metricsBits.join(", "),
+        nowSec,
+        nowIso,
+        fetchImpl,
+      });
+      await recordChannelLoopCoordination({
+        kv,
+        channel,
+        actor,
+        nowIso,
+        input: {
+          goal_id: goalId,
+          kind: "proposal",
+          status: "open",
+          title: `[FSM] Promote request: ${goalId} (${goal.repo}@${commitSha.slice(0, 10)})`,
+          summary: `${reason} (grant=${grant.grant_id}, push_sent=${pushSent})`,
+          target_repos: [goal.repo],
+          host,
+          transport,
+        },
+      }).catch(() => {});
+      return {
+        ok: true,
+        status: 202,
+        goal,
+        promote_grant: grant,
+        push_sent: pushSent,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "promote": {
+      if (!isOwnerOrChannelAdmin) {
+        return {
+          ok: false,
+          status: 403,
+          error: `Forbidden: only the owner or channel admin can promote '${goalId}'. Call loop_transition(action='request_promote', goal_id='${goalId}') to send a 1-tap approval alert to Dialtone iOS.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const passingReceipts = Object.values(goal.verified_commits || {}).filter((v) => v.ok);
+      const commitSha = sanitizeLogText(
+        input.commit_sha || passingReceipts[passingReceipts.length - 1]?.commit_sha || "main",
+        64,
+      );
+      const reason = sanitizeLogText(input.reason || input.summary || `Promoted ${commitSha}`, 220);
+      goal.promoted_commit_sha = commitSha;
+      goal.promoted_at = nowIso;
+      goal.promoted_by = actor.principal;
+      goal.active_claims = {};
+      goal.stage = "promote";
+      appendStateHistory(goal, curState, "promoted", actor.principal, callerRole, reason, nowIso);
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "unlock_verifier": {
+      if (!isOwnerOrChannelAdmin) {
+        return {
+          ok: false,
+          status: 403,
+          error: `Forbidden: only the owner or channel admin can unlock verifier_sha256 on '${goalId}'.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const reason = sanitizeLogText(input.reason || input.summary || "Owner unlocked verifier for test updates", 220);
+      goal.verifier_sha256 = "";
+      goal.verifier_locked_at = undefined;
+      goal.verifier_locked_by = undefined;
+      goal.stage = "init";
+      appendStateHistory(goal, curState, "test_lock", actor.principal, callerRole, reason, nowIso);
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    case "reset_to_plan": {
+      if (!isOwnerOrChannelAdmin) {
+        return {
+          ok: false,
+          status: 403,
+          error: `Forbidden: only the owner or channel admin can reset '${goalId}' to plan.`,
+          guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+        };
+      }
+      const reason = sanitizeLogText(input.reason || input.summary || "Reset goal to plan", 220);
+      goal.active_claims = {};
+      goal.stage = "plan";
+      appendStateHistory(goal, curState, "plan", actor.principal, callerRole, reason, nowIso);
+      store.goals[goalId] = goal;
+      store.updated_at = nowIso;
+      await saveChannelLoops(kv, store);
+      return {
+        ok: true,
+        status: 200,
+        goal,
+        guidance: computeGoalGuidance(goal, callerRole, actor.principal, nowSec),
+      };
+    }
+
+    default:
+      return {
+        ok: false,
+        status: 400,
+        error: `Unknown loop transition action '${action}'. Supported actions: init_goal, ready_for_test, claim, release, lock_verifier, verify, request_promote, promote, unlock_verifier, reset_to_plan.`,
+      };
+  }
+}
+
+/**
+ * Called by gateway.ts when Tim taps Approve on a `loop_promote` grant in Dialtone iOS.
+ */
+export async function promoteGoalFromApprovedGrant(opts: {
+  kv: KvNamespaceBinding;
+  grant: PendingLoopPromoteGrant;
+  approverEmail: string;
+  nowIso: string;
+}): Promise<void> {
+  const { kv, grant, approverEmail, nowIso } = opts;
+  const store = await loadChannelLoops(kv, grant.channel);
+  const goal = store.goals[grant.goal_id];
+  if (!goal) return;
+  const curState = deriveGoalState(goal);
+  goal.promoted_commit_sha = grant.commit_sha;
+  goal.promoted_at = nowIso;
+  goal.promoted_by = approverEmail;
+  goal.active_claims = {};
+  goal.stage = "promote";
+  appendStateHistory(
+    goal,
+    curState,
+    "promoted",
+    approverEmail,
+    "human",
+    `1-tap iOS approval (${grant.grant_id}): ${grant.reason}`,
+    nowIso,
+  );
+  store.goals[grant.goal_id] = goal;
+  store.updated_at = nowIso;
+  await saveChannelLoops(kv, store);
+}
+
+/**
+ * Finds an active FSM-managed goal targeting `repo` on `channel` (used by registry.ts commit gate).
+ */
+export async function findGoalForCommitGate(opts: {
+  kv: KvNamespaceBinding | undefined;
+  channel: string;
+  repo: string;
+  goalId?: string;
+}): Promise<{ goal: LoopGoalRecord | null; missingExplicitGoal: boolean; activeFsmGoalForRepo: LoopGoalRecord | null }> {
+  const store = await loadChannelLoops(opts.kv, opts.channel);
+  const cleanId = (opts.goalId || "").trim().toLowerCase();
+  if (cleanId) {
+    const found = store.goals[cleanId] || null;
+    return { goal: found, missingExplicitGoal: !found, activeFsmGoalForRepo: found };
+  }
+  const repoLower = opts.repo.trim().toLowerCase();
+  const active = Object.values(store.goals)
+    .filter((g) => g.fsm_managed && g.repo.toLowerCase() === repoLower && deriveGoalState(g) !== "promoted")
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  return { goal: active[0] || null, missingExplicitGoal: false, activeFsmGoalForRepo: active[0] || null };
+}
+
+/**
+ * Records a successful `code_commit` against an FSM goal (advancing `work -> verify` automatically
+ * for production code commits, or tracking `verifier_commit_sha` for test commits).
+ */
+export async function applyCommitToGoalFsm(opts: {
+  kv: KvNamespaceBinding | undefined;
+  channel: string;
+  goalId: string;
+  actor: UnifiedActor;
+  role: AgentLoopRole | "human" | "execute";
+  commitSha: string;
+  changedPaths: string[];
+  filesSha256: string;
+  nowSec: number;
+  nowIso: string;
+}): Promise<{ state: LoopGoalState; guidance: LoopGuidance } | null> {
+  const { kv, channel, goalId, actor, role, commitSha, changedPaths, nowSec, nowIso } = opts;
+  if (!kv || !goalId) return null;
+  const store = await loadChannelLoops(kv, channel);
+  const goal = store.goals[goalId];
+  if (!goal) return null;
+  const curState = deriveGoalState(goal);
+
+  if (role === "work") {
+    const pending = goal.pending_verify_commits || [];
+    if (!pending.includes(commitSha)) {
+      goal.pending_verify_commits = [...pending, commitSha].slice(-20);
+    }
+    if (curState === "work" || curState === "compare") {
+      goal.stage = "compare";
+      appendStateHistory(
+        goal,
+        curState,
+        "verify",
+        actor.principal,
+        role,
+        `Committed ${commitSha.slice(0, 10)} (${changedPaths.length} file(s)); queued for independent verification`,
+        nowIso,
+      );
+    } else {
+      goal.updated_at = nowIso;
+    }
+  } else if (role === "test") {
+    goal.verifier_commit_sha = commitSha;
+    const cleanFiles = changedPaths
+      .map((p) => p.replace(/^[ADM]\s+/, "").trim())
+      .filter(Boolean);
+    goal.verifier_files = Array.from(new Set([...(goal.verifier_files || []), ...cleanFiles])).slice(0, 30);
+    goal.updated_at = nowIso;
+  }
+
+  store.goals[goalId] = goal;
+  store.updated_at = nowIso;
+  await saveChannelLoops(kv, store);
+  await recordAgentLoopReadSync(kv, actor, channel, nowIso);
+  return {
+    state: deriveGoalState(goal),
+    guidance: computeGoalGuidance(goal, role, actor.principal, nowSec),
   };
 }
 
@@ -1107,13 +2078,19 @@ export async function handleLoopsAndInviteRoute(opts: {
     return jsonResp(res, res.status, securityHeaders);
   }
 
-  // 2. GET/POST /api/channels/<ch>/loops/coordinate  OR  GET/POST /api/channels/<ch>/loops
-  const loopMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/loops(\/coordinate)?$/.exec(url.pathname);
+  // 2. GET /api/channels/<ch>/loops/next
+  //    POST /api/channels/<ch>/loops/transition
+  //    GET/POST /api/channels/<ch>/loops/coordinate
+  //    GET/POST /api/channels/<ch>/loops
+  const loopMatch =
+    /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/loops(\/(coordinate|next|transition))?$/.exec(
+      url.pathname,
+    );
   if (!loopMatch) {
     return null;
   }
   const channel = loopMatch[1].toLowerCase();
-  const isCoordinateRoute = Boolean(loopMatch[2]);
+  const subroute = (loopMatch[3] || "").toLowerCase();
   if (!isValidChannelSlug(channel)) {
     return jsonResp({ ok: false, error: "Invalid channel slug" }, 400, securityHeaders);
   }
@@ -1128,8 +2105,46 @@ export async function handleLoopsAndInviteRoute(opts: {
     return jsonResp({ ok: false, error: `Forbidden: no access to channel '${channel}'` }, 403, securityHeaders);
   }
 
-  if (isCoordinateRoute) {
+  if (subroute === "next") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+    }
+    const nextRes = await computeChannelLoopNext({
+      kv: env.DIALTONE_AUTH_TOKENS,
+      channel,
+      actor,
+      goalId: url.searchParams.get("goal") || url.searchParams.get("goal_id") || undefined,
+      nowSec,
+      nowIso,
+    });
+    return jsonResp(nextRes, 200, securityHeaders);
+  }
+
+  if (subroute === "transition") {
+    if (request.method !== "POST") {
+      return jsonResp({ ok: false, error: "Method not allowed" }, 405, securityHeaders);
+    }
+    const perm = actorCanCoordinateLoop(env, rbac, actor, visibleChannels, channel);
+    if (!perm.allowed) {
+      return jsonResp({ ok: false, error: perm.reason || "Forbidden" }, 403, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as LoopTransitionInput;
+    const res = await transitionChannelLoopGoal({
+      env,
+      kv: env.DIALTONE_AUTH_TOKENS,
+      channel,
+      actor,
+      rbac,
+      input: { ...body, transport: body.transport || "http" },
+      nowSec,
+      nowIso,
+    });
+    return jsonResp(res, res.status, securityHeaders);
+  }
+
+  if (subroute === "coordinate") {
     if (request.method === "GET" || request.method === "HEAD") {
+      await recordAgentLoopReadSync(env.DIALTONE_AUTH_TOKENS, actor, channel, nowIso);
       const store = await loadChannelLoops(env.DIALTONE_AUTH_TOKENS, channel);
       const entries = filterLoopCoordination(store.coordination, {
         goal_id: url.searchParams.get("goal") || url.searchParams.get("goal_id") || undefined,
@@ -1170,18 +2185,14 @@ export async function handleLoopsAndInviteRoute(opts: {
   }
 
   if (request.method === "GET" || request.method === "HEAD") {
+    await recordAgentLoopReadSync(env.DIALTONE_AUTH_TOKENS, actor, channel, nowIso);
     const store = await loadChannelLoops(env.DIALTONE_AUTH_TOKENS, channel);
     const goalFilter = (url.searchParams.get("goal") || "").trim().toLowerCase();
     const paretoOnly = url.searchParams.get("pareto") === "1";
     const goals = Object.values(store.goals)
       .filter((g) => !goalFilter || g.id === goalFilter)
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      .map((g) => ({
-        ...g,
-        candidate_count: g.candidates.length,
-        pareto: computeParetoFrontier(g.candidates),
-        ...(paretoOnly ? { candidates: computeParetoFrontier(g.candidates) } : {}),
-      }));
+      .map((g) => enrichGoalWithGuidance(g, actor, nowSec, paretoOnly));
     const recentCoord = filterLoopCoordination(store.coordination, {
       goal_id: goalFilter || undefined,
       limit: 15,
@@ -1223,6 +2234,7 @@ export async function handleLoopsAndInviteRoute(opts: {
       kv: env.DIALTONE_AUTH_TOKENS,
       channel,
       actorPrincipal: actor.principal,
+      actor,
       input: body,
       nowIso,
     });

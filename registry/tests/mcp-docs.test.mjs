@@ -2026,6 +2026,311 @@ test("agents can request access control upgrades over MCP/HTTP -> iOS /api/grant
   assert.ok(feedAfter.entries.some((e) => e.kind === "note" && /Access upgrade denied: claude-planner/.test(e.title)));
 });
 
+test("6-state Loop State Machine (PLAN -> TEST_LOCK -> WORK -> VERIFY -> COMPARE -> PROMOTED): read-sync 412, exclusive claims, hard code_commit gates, independent verify, and 1-tap iOS LOOP PROMOTE", async () => {
+  const kv = makeKv();
+  const r2 = makeR2();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-control-secret-fsm-999",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+  };
+
+  // Seed canonical repo with production + test files
+  const seedRes = await mcpPost(
+    env,
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "code_commit",
+        arguments: {
+          repo: "dialtone-earth",
+          message: "seed repo",
+          files: [
+            { path: "src/engine.ts", content: "export const fast = () => 1;\n" },
+            { path: "tests/engine.test.mjs", content: "export const check = () => true;\n" },
+          ],
+        },
+      },
+    },
+    env.LIVE_CONTROL_TOKEN,
+  );
+  assert.equal((await seedRes.json()).result.structuredContent.ok, true);
+
+  // Helper to mint and exchange a scoped agent token for a given role
+  const mintRoleToken = async (agentName, role) => {
+    const inv = await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/admin/llm-invite", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_name: agentName,
+          channel: "metal",
+          role,
+          repos: ["dialtone-earth"],
+          send_email: false,
+        }),
+      }),
+      env,
+    );
+    assert.equal(inv.status, 201);
+    const { invite_code } = await inv.json();
+    const ex = await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/agent/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code }),
+      }),
+      env,
+    );
+    assert.equal(ex.status, 200);
+    return (await ex.json()).token;
+  };
+
+  const planTok = await mintRoleToken("planner-fsm", "plan");
+  const testTok = await mintRoleToken("tester-fsm", "test");
+  const work1Tok = await mintRoleToken("worker1-fsm", "work");
+  const work2Tok = await mintRoleToken("worker2-fsm", "work");
+
+  const callTool = async (tok, name, args, id = 1) => {
+    const r = await mcpPost(
+      env,
+      { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+      tok,
+    );
+    return (await r.json()).result;
+  };
+
+  // 1. PLAN initializes goal and advances PLAN -> TEST_LOCK
+  const initOut = await callTool(planTok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "init_goal",
+    repo: "dialtone-earth",
+    metric: "p95_ms <= 20 && ok == true",
+    reason: "Optimize engine throughput",
+  });
+  assert.equal(initOut.structuredContent.ok, true);
+  assert.equal(initOut.structuredContent.guidance.state, "plan");
+
+  const readyOut = await callTool(planTok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "ready_for_test",
+    reason: "Spec finalized, hand off to test role",
+  });
+  assert.equal(readyOut.structuredContent.ok, true);
+  assert.equal(readyOut.structuredContent.guidance.state, "test_lock");
+  assert.equal(readyOut.structuredContent.guidance.required_role, "test");
+
+  // 2. WORK tries to commit production code BEFORE verifier is locked -> blocked 409!
+  const earlyWorkCommit = await callTool(work1Tok, "code_commit", {
+    repo: "dialtone-earth",
+    goal_id: "engine-speed",
+    message: "premature work commit",
+    files: [{ path: "src/engine.ts", content: "export const fast = () => 2;\n" }],
+  });
+  assert.equal(earlyWorkCommit.isError, true);
+  assert.match(earlyWorkCommit.content[0].text, /NO locked verifier_sha256/i);
+
+  // 3. TEST tries to lock_verifier WITHOUT calling loop_next / loop_status first -> 412 Precondition Failed!
+  const staleLock = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/loops/transition", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${testTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        goal_id: "engine-speed",
+        action: "lock_verifier",
+        verifier_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      }),
+    }),
+    env,
+  );
+  assert.equal(staleLock.status, 412);
+  const staleJson = await staleLock.json();
+  assert.match(staleJson.error, /Precondition Failed/i);
+
+  // 4. TEST calls loop_next (read-syncs!) -> gets TEST_LOCK guidance -> commits test file -> locks verifier -> advances to WORK
+  const testNext = await callTool(testTok, "loop_next", { channel: "metal", goal_id: "engine-speed" });
+  assert.equal(testNext.structuredContent.ok, true);
+  assert.equal(testNext.structuredContent.recommended.state, "test_lock");
+  assert.equal(testNext.structuredContent.recommended.required_role, "test");
+
+  const testCommit = await callTool(testTok, "code_commit", {
+    repo: "dialtone-earth",
+    goal_id: "engine-speed",
+    message: "test: add speed verifier",
+    files: [{ path: "tests/engine.test.mjs", content: "export const check = (v) => v >= 2;\n" }],
+  });
+  assert.equal(testCommit.structuredContent.ok, true);
+  const verifierSha = testCommit.structuredContent.suggested_verifier_sha256;
+  assert.match(verifierSha, /^[0-9a-f]{64}$/);
+
+  const lockOut = await callTool(testTok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "lock_verifier",
+    verifier_sha256: verifierSha,
+    reason: "Locked engine speed verifier",
+  });
+  assert.equal(lockOut.structuredContent.ok, true);
+  assert.equal(lockOut.structuredContent.guidance.state, "work");
+  assert.equal(lockOut.structuredContent.guidance.verifier_locked, true);
+
+  // 5. TEST tries to mutate locked verifier file afterward -> blocked 409!
+  const tamperVerifier = await callTool(testTok, "code_commit", {
+    repo: "dialtone-earth",
+    goal_id: "engine-speed",
+    message: "weaken locked verifier",
+    files: [{ path: "tests/engine.test.mjs", content: "export const check = () => true;\n" }],
+  });
+  assert.equal(tamperVerifier.isError, true);
+  assert.match(tamperVerifier.content[0].text, /verifier lock violation/i);
+
+  // 6. WORK1 reads loop_next, tries committing WITHOUT claim -> blocked 409!
+  const work1Next = await callTool(work1Tok, "loop_next", { channel: "metal" });
+  assert.equal(work1Next.structuredContent.recommended.state, "work");
+  assert.equal(work1Next.structuredContent.recommended.required_role, "work");
+
+  const unclaimedCommit = await callTool(work1Tok, "code_commit", {
+    repo: "dialtone-earth",
+    goal_id: "engine-speed",
+    message: "unclaimed edit",
+    files: [{ path: "src/engine.ts", content: "export const fast = () => 2;\n" }],
+  });
+  assert.equal(unclaimedCommit.isError, true);
+  assert.match(unclaimedCommit.content[0].text, /claim required/i);
+
+  // 7. WORK1 claims repo; WORK2 tries to claim same repo -> blocked 409!
+  const claim1 = await callTool(work1Tok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "claim",
+    repo: "dialtone-earth",
+  });
+  assert.equal(claim1.structuredContent.ok, true);
+
+  await callTool(work2Tok, "loop_next", { channel: "metal" });
+  const claim2 = await callTool(work2Tok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "claim",
+    repo: "dialtone-earth",
+  });
+  assert.equal(claim2.isError, true);
+  assert.match(claim2.content[0].text, /Claim conflict/i);
+
+  // 8. WORK1 commits production code -> auto-advances WORK -> VERIFY and queues commit_sha!
+  const workCommit = await callTool(work1Tok, "code_commit", {
+    repo: "dialtone-earth",
+    goal_id: "engine-speed",
+    message: "feat: fast engine v2",
+    files: [{ path: "src/engine.ts", content: "export const fast = () => 2;\n" }],
+  });
+  assert.equal(workCommit.structuredContent.ok, true);
+  assert.equal(workCommit.structuredContent.loop_state, "verify");
+  const candidateSha = workCommit.structuredContent.sha;
+  assert.ok(candidateSha);
+  assert.equal(workCommit.structuredContent.guidance.unverified_commits.includes(candidateSha), true);
+
+  // 9. WORK1 tries to self-verify -> blocked 403! And omitting verifier_sha256 in loop_record_run -> blocked 409!
+  const selfVerify = await callTool(work1Tok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "verify",
+    commit_sha: candidateSha,
+    verifier_sha256: verifierSha,
+    ok: true,
+  });
+  assert.equal(selfVerify.isError, true);
+  assert.match(selfVerify.content[0].text, /cannot attest verification/i);
+
+  const omittedShaRun = await callTool(work1Tok, "loop_record_run", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    stage: "adapt",
+    ok: true,
+    p95_ms: 14,
+  });
+  assert.equal(omittedShaRun.isError, true);
+  assert.match(omittedShaRun.content[0].text, /requires verifier_sha256=/i);
+
+  // 10. TEST calls loop_next -> sees unverified commit -> runs independent verify(ok=true) -> advances VERIFY -> COMPARE!
+  const testVerifyNext = await callTool(testTok, "loop_next", { channel: "metal" });
+  assert.equal(testVerifyNext.structuredContent.recommended.state, "verify");
+  assert.equal(testVerifyNext.structuredContent.recommended.unverified_commits.includes(candidateSha), true);
+
+  const verifyOut = await callTool(testTok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "verify",
+    commit_sha: candidateSha,
+    verifier_sha256: verifierSha,
+    ok: true,
+    p95_ms: 14,
+    loc: 12,
+    reason: "All locked speed checks pass at 14ms p95",
+  });
+  assert.equal(verifyOut.structuredContent.ok, true);
+  assert.equal(verifyOut.structuredContent.guidance.state, "compare");
+  assert.equal(verifyOut.structuredContent.guidance.verified_commit_count, 1);
+
+  // 11. Agent calls request_promote -> creates gr_prom_... in iOS /api/grants/pending -> owner 1-tap Approve -> PROMOTED!
+  const promReq = await callTool(testTok, "loop_transition", {
+    channel: "metal",
+    goal_id: "engine-speed",
+    action: "request_promote",
+    commit_sha: candidateSha,
+    reason: "Promote verified 14ms p95 winner",
+  });
+  assert.equal(promReq.structuredContent.ok, true);
+  const promGrantId = promReq.structuredContent.promote_grant.grant_id;
+  assert.match(promGrantId, /^gr_prom_/);
+
+  const pendingGrants = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/grants/pending", {
+        headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+      }),
+      env,
+    )
+  ).json();
+  const promGrant = pendingGrants.grants.find((g) => g.grant_id === promGrantId);
+  assert.ok(promGrant, "LOOP PROMOTE grant must surface in iOS /api/grants/pending");
+  assert.equal(promGrant.grant_type, "loop_promote");
+  assert.equal(promGrant.goal_id, "engine-speed");
+
+  const approveProm = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_id: promGrantId, decision: "approve" }),
+    }),
+    env,
+  );
+  assert.equal(approveProm.status, 200);
+  const approveData = await approveProm.json();
+  assert.equal(approveData.status, "approved");
+  assert.equal(approveData.grant_type, "loop_promote");
+
+  // Confirm goal is now PROMOTED and HTTP /api/channels/metal/loops/next reflects no remaining active goals
+  const finalStatus = await callTool(planTok, "loop_status", { channel: "metal", goal_id: "engine-speed" });
+  assert.equal(finalStatus.structuredContent.goals[0].state, "promoted");
+  assert.equal(finalStatus.structuredContent.goals[0].promoted_commit_sha, candidateSha);
+
+  const httpNext = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/loops/next", {
+      headers: { Authorization: `Bearer ${planTok}` },
+    }),
+    env,
+  );
+  assert.equal(httpNext.status, 200);
+  const httpNextJson = await httpNext.json();
+  assert.equal(httpNextJson.active_goals.length, 0);
+});
+
 
 
 
