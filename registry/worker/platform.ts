@@ -2431,6 +2431,175 @@ export async function handlePlatformRoute({
     }
   }
 
+  // --- 4b. Channel Capability-to-Host Pointer Directory (/api/channels/<channel>/capabilities) ---
+  const chCapMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/capabilities$/.exec(path);
+  if (chCapMatch) {
+    const chSlug = chCapMatch[1];
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ error: "Sign-in required" }, 401, securityHeaders);
+    }
+    const kv = env.DIALTONE_AUTH_TOKENS;
+    const kvKey = `channel:capabilities:v1:${chSlug}`;
+    type StoredOffer = {
+      capability: string;
+      plugin?: string;
+      endpoint?: string;
+      summary?: string;
+      max_jobs?: number;
+      priority?: number;
+      metadata?: Record<string, string>;
+    };
+    type StoredHostCaps = {
+      node: string;
+      os: string;
+      arch: string;
+      cpu_cores?: number;
+      toolchains?: Record<string, string>;
+      offers: StoredOffer[];
+      updated_at_unix: number;
+      registered_by: string;
+    };
+    const loadHosts = async (): Promise<Record<string, StoredHostCaps>> => {
+      if (!kv) return {};
+      const raw = await kv.get(kvKey);
+      if (!raw) return {};
+      try {
+        const parsed = JSON.parse(raw) as Record<string, StoredHostCaps>;
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    };
+    const buildDir = (hostsMap: Record<string, StoredHostCaps>, filterCap: string) => {
+      const dir: Record<string, Array<Record<string, unknown>>> = {};
+      for (const h of Object.values(hostsMap)) {
+        for (const o of h.offers || []) {
+          const cap = String(o.capability || "").trim().toLowerCase();
+          if (!cap) continue;
+          if (filterCap && cap !== filterCap && !cap.startsWith(`${filterCap}:`)) continue;
+          if (!dir[cap]) dir[cap] = [];
+          dir[cap].push({
+            capability: cap,
+            node: h.node,
+            os: h.os,
+            arch: h.arch,
+            plugin: o.plugin || "build",
+            endpoint: o.endpoint || `dialtone://${h.node}/build`,
+            summary: o.summary || "",
+            max_jobs: Number(o.max_jobs || 0),
+            priority: Number(o.priority || 0),
+            metadata: o.metadata || {},
+            updated_at_unix: h.updated_at_unix,
+            source: "dialtone-earth",
+          });
+        }
+      }
+      for (const cap of Object.keys(dir)) {
+        dir[cap].sort(
+          (a, b) =>
+            Number(b.priority || 0) - Number(a.priority || 0) ||
+            String(a.node || "").localeCompare(String(b.node || "")),
+        );
+      }
+      return dir;
+    };
+
+    if (request.method === "GET") {
+      if (!canViewChannel(env, rbac, ident.email, chSlug)) {
+        return jsonResp({ error: `Forbidden: access to /${chSlug} required` }, 403, securityHeaders);
+      }
+      const hostsMap = await loadHosts();
+      const filterCap = (url.searchParams.get("cap") || url.searchParams.get("capability") || "")
+        .trim()
+        .toLowerCase();
+      return jsonResp(
+        {
+          schema: "dialtone.capabilities.v1",
+          channel: chSlug,
+          hosts: Object.values(hostsMap).sort((a, b) => a.node.localeCompare(b.node)),
+          capability_hosts: buildDir(hostsMap, filterCap),
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    if (request.method === "POST") {
+      if (!ident.isSuperuser && !ident.canEdit && !canAdminChannel(env, rbac, ident.email, chSlug)) {
+        return jsonResp({ error: "Forbidden: channel admin or superuser required to register build hosts" }, 403, securityHeaders);
+      }
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      const node = String(body?.node || "").trim().toLowerCase();
+      if (!node || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(node)) {
+        return jsonResp({ error: "Invalid or missing node name" }, 400, securityHeaders);
+      }
+      const rawOffers = Array.isArray(body?.offers) ? (body.offers as StoredOffer[]) : [];
+      const cleanOffers: StoredOffer[] = [];
+      for (const o of rawOffers) {
+        const cap = String(o?.capability || "").trim().toLowerCase();
+        if (!cap || !/^[a-z0-9:._-]{1,80}$/.test(cap)) continue;
+        cleanOffers.push({
+          capability: cap,
+          plugin: String(o.plugin || "build").slice(0, 40),
+          endpoint: String(o.endpoint || `dialtone://${node}/build`).slice(0, 200),
+          summary: String(o.summary || "").slice(0, 240),
+          max_jobs: Number.isFinite(Number(o.max_jobs)) ? Math.max(0, Math.min(128, Math.floor(Number(o.max_jobs)))) : 2,
+          priority: Number.isFinite(Number(o.priority)) ? Math.max(-1000, Math.min(1000, Math.floor(Number(o.priority)))) : 10,
+          metadata: o.metadata && typeof o.metadata === "object" ? o.metadata : {},
+        });
+      }
+      const hostsMap = await loadHosts();
+      const replace = body?.replace !== false;
+      const existing = hostsMap[node];
+      const mergedOffers = replace || !existing ? cleanOffers : [...existing.offers.filter((e) => !cleanOffers.some((c) => c.capability === e.capability)), ...cleanOffers];
+      hostsMap[node] = {
+        node,
+        os: String(body?.os || existing?.os || "").slice(0, 32),
+        arch: String(body?.arch || existing?.arch || "").slice(0, 32),
+        cpu_cores: Number(body?.cpu_cores || existing?.cpu_cores || 0),
+        toolchains: (body?.toolchains && typeof body.toolchains === "object" ? body.toolchains : existing?.toolchains || {}) as Record<string, string>,
+        offers: mergedOffers,
+        updated_at_unix: nowSec,
+        registered_by: ident.email,
+      };
+      if (kv) {
+        await kv.put(kvKey, JSON.stringify(hostsMap));
+      }
+      return jsonResp(
+        {
+          ok: true,
+          channel: chSlug,
+          node,
+          offers_count: mergedOffers.length,
+          capability_hosts: buildDir(hostsMap, ""),
+        },
+        200,
+        securityHeaders,
+      );
+    }
+
+    if (request.method === "DELETE") {
+      if (!ident.isSuperuser && !ident.canEdit && !canAdminChannel(env, rbac, ident.email, chSlug)) {
+        return jsonResp({ error: "Forbidden: channel admin or superuser required" }, 403, securityHeaders);
+      }
+      const node = (url.searchParams.get("node") || "").trim().toLowerCase();
+      if (!node) {
+        return jsonResp({ error: "node query param required" }, 400, securityHeaders);
+      }
+      const hostsMap = await loadHosts();
+      const existed = Boolean(hostsMap[node]);
+      delete hostsMap[node];
+      if (kv) {
+        await kv.put(kvKey, JSON.stringify(hostsMap));
+      }
+      return jsonResp({ ok: true, channel: chSlug, node, removed: existed }, 200, securityHeaders);
+    }
+
+    return jsonResp({ error: "Method not allowed" }, 405, securityHeaders);
+  }
+
   // --- 5. Scoped Channel Mesh Gateway API (/api/channels/<channel>/mesh/*) ---
   const chMeshMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/mesh\/(.+)$/.exec(path);
   if (chMeshMatch && chMeshMatch[2] === "ingest") {
