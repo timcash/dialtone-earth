@@ -1056,6 +1056,7 @@ function renderMcpConsoleHtml(ctx: AuthorizedMcpContext): string {
     <a class="brand" href="/">${escapeHtml(hostLabel)} / mcp (${escapeHtml(MCP_SERVER_INFO.version)})</a>
     <nav class="links">
       ${ctx.actor.isSuperuser ? '<a class="pill primary" href="/dialtone/admin">Superuser Admin &amp; Invites</a>' : ""}
+      <a class="pill" href="/metal/assembler/">Metal Assembler</a>
       <a class="pill" href="/metal/logs">Metal Logs</a>
       <a class="pill" href="/readme">/readme</a>
       <a class="pill" href="/llms.txt">/llms.txt</a>

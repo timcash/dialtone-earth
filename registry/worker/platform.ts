@@ -2534,6 +2534,199 @@ export async function handlePlatformRoute({
     );
   }
 
+  // --- 9b. Channel-Hosted Assembler Plugin Web App (/<channel>/assembler/* & upload API) ---
+  const assemblerUploadMatch = /^\/api\/channels\/([a-z0-9][a-z0-9-]{0,31})\/assembler\/assets\/(.+)$/.exec(path);
+  if (assemblerUploadMatch && request.method === "PUT") {
+    const slug = assemblerUploadMatch[1];
+    let relPath = "";
+    try {
+      relPath = decodeURIComponent(assemblerUploadMatch[2]).replace(/^\/+/, "");
+    } catch {
+      return jsonResp({ ok: false, error: "Invalid asset path encoding" }, 400, securityHeaders);
+    }
+    if (
+      !isValidChannelSlug(slug) ||
+      !relPath ||
+      relPath.length > 240 ||
+      relPath.includes("..") ||
+      relPath.includes("\\") ||
+      /[\x00-\x1f]/.test(relPath)
+    ) {
+      return jsonResp({ ok: false, error: "Invalid channel or asset path" }, 400, securityHeaders);
+    }
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    if (!ident.isSuperuser && !canAdminChannel(env, rbac, ident.email, slug)) {
+      return jsonResp(
+        { ok: false, error: `Forbidden: channel admin or superuser required for /${slug}/assembler` },
+        403,
+        securityHeaders,
+      );
+    }
+    if (!r2) {
+      return jsonResp({ ok: false, error: "DIALTONE_REGISTRY R2 binding not configured" }, 503, securityHeaders);
+    }
+    const buf = await request.arrayBuffer();
+    const contentType = (() => {
+      const lower = relPath.toLowerCase();
+      if (lower.endsWith(".html")) return "text/html; charset=utf-8";
+      if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+      if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+      if (lower.endsWith(".wasm")) return "application/wasm";
+      if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+      if (lower.endsWith(".svg")) return "image/svg+xml";
+      if (lower.endsWith(".png")) return "image/png";
+      if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+      if (lower.endsWith(".webp")) return "image/webp";
+      if (lower.endsWith(".ico")) return "image/x-icon";
+      if (lower.endsWith(".woff2")) return "font/woff2";
+      if (lower.endsWith(".txt") || lower.endsWith(".md")) return "text/plain; charset=utf-8";
+      return request.headers.get("Content-Type") || "application/octet-stream";
+    })();
+    const r2Key = `channels/${slug}/assembler/${relPath}`;
+    await r2.put(r2Key, buf, {
+      httpMetadata: { contentType },
+      customMetadata: {
+        channel: slug,
+        plugin: "assembler",
+        uploaded_by: ident.email,
+        updated_at: nowIso,
+      },
+    });
+    if (relPath === "index.html" && kv) {
+      await kv.put(
+        `channel:assembler:v1:${slug}`,
+        JSON.stringify({
+          channel: slug,
+          plugin: "assembler",
+          url: `${url.origin}/${slug}/assembler/`,
+          updated_at: nowIso,
+          updated_by: ident.email,
+        }),
+      );
+    }
+    return jsonResp(
+      {
+        ok: true,
+        channel: slug,
+        path: relPath,
+        key: r2Key,
+        bytes: buf.byteLength,
+        content_type: contentType,
+        url: `${url.origin}/${slug}/assembler/${relPath === "index.html" ? "" : relPath}`,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  const assemblerPageMatch = /^\/([a-z0-9][a-z0-9-]{0,31})\/assembler(?:\/(.*))?$/.exec(path);
+  if (assemblerPageMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const slug = assemblerPageMatch[1];
+    const hasTrailing = path.length > `/${slug}/assembler`.length;
+    const rawRest = (assemblerPageMatch[2] || "").replace(/^\/+/, "");
+    if (!isValidChannelSlug(slug) || slug === SUPERUSER_CHANNEL) return null;
+
+    const rbac = await loadRbacState(env);
+    if (!rbac.channels[slug]) return null;
+
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      if (!rawRest || rawRest.startsWith("slide/") || rawRest.startsWith("slides/") || !rawRest.includes(".")) {
+        return redirectToLogin(hasTrailing ? path : `/${slug}/assembler/`, securityHeaders);
+      }
+      return jsonResp({ ok: false, error: "Sign-in required" }, 401, securityHeaders);
+    }
+    if (!canViewChannel(env, rbac, ident.email, slug)) {
+      return htmlResp(
+        `<!doctype html><html><body style="background:#0c0c0c;color:#fff;font-family:monospace;padding:32px"><h2>403 Access Required for /${escapeHtml(slug)}/assembler</h2><p>Signed in as <code>${escapeHtml(ident.email)}</code>, which is not a member of channel <code>#${escapeHtml(slug)}</code>.</p><p>Request access to <code>#${escapeHtml(slug)}</code> via <a style="color:#38bdf8" href="/join">/join</a> or ask a channel admin to add you at <code>/${escapeHtml(slug)}/admin</code>.</p><p><a style="color:#fff" href="/">Return to dialtone.earth</a> | <a style="color:#fff" href="/auth/logout">Sign out</a></p></body></html>`,
+        403,
+        securityHeaders,
+      );
+    }
+    // Canonicalize /<channel>/assembler -> /<channel>/assembler/ so relative asset URLs resolve cleanly.
+    if (!hasTrailing) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          ...securityHeaders,
+          Location: `/${slug}/assembler/${url.search || ""}`,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    if (!r2) {
+      return htmlResp(
+        `<!doctype html><html><body style="background:#0c0c0c;color:#fff;font-family:monospace;padding:32px"><h2>503 Storage Unavailable</h2><p>DIALTONE_REGISTRY R2 binding is not configured.</p></body></html>`,
+        503,
+        securityHeaders,
+      );
+    }
+
+    const isSpaRoute =
+      !rawRest ||
+      rawRest === "index.html" ||
+      rawRest.startsWith("slide/") ||
+      rawRest.startsWith("slides/") ||
+      !rawRest.split("/").pop()?.includes(".");
+    const relPath = isSpaRoute ? "index.html" : rawRest;
+    if (relPath.includes("..") || relPath.includes("\\") || /[\x00-\x1f]/.test(relPath)) {
+      return new Response("Bad Request", { status: 400, headers: securityHeaders });
+    }
+
+    let obj = await r2.get(`channels/${slug}/assembler/${relPath}`);
+    if (!obj) {
+      obj = await r2.get(`plugins/assembler/web/${relPath}`);
+    }
+    if (!obj) {
+      if (isSpaRoute) {
+        return htmlResp(
+          `<!doctype html><html><body style="background:#0c0c0c;color:#fff;font-family:monospace;padding:32px"><h2>Assembler not published on #${escapeHtml(slug)} yet</h2><p>Publish the Assembler web bundle to <code>PUT /api/channels/${escapeHtml(slug)}/assembler/assets/index.html</code>.</p></body></html>`,
+          503,
+          securityHeaders,
+        );
+      }
+      return new Response("Not Found", { status: 404, headers: securityHeaders });
+    }
+
+    const body = request.method === "HEAD" ? null : await obj.arrayBuffer();
+    const contentType =
+      obj.httpMetadata?.contentType ||
+      (relPath.endsWith(".html")
+        ? "text/html; charset=utf-8"
+        : relPath.endsWith(".js") || relPath.endsWith(".mjs")
+          ? "application/javascript; charset=utf-8"
+          : relPath.endsWith(".css")
+            ? "text/css; charset=utf-8"
+            : relPath.endsWith(".wasm")
+              ? "application/wasm"
+              : relPath.endsWith(".json")
+                ? "application/json; charset=utf-8"
+                : relPath.endsWith(".svg")
+                  ? "image/svg+xml"
+                  : relPath.endsWith(".png")
+                    ? "image/png"
+                    : "application/octet-stream");
+
+    const headers = new Headers(securityHeaders);
+    headers.set("Content-Type", contentType);
+    headers.set("X-Dialtone-Channel", slug);
+    headers.set("X-Dialtone-Plugin", "assembler");
+    if (isSpaRoute) {
+      headers.set("Cache-Control", "private, no-store");
+      headers.set(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      );
+    } else {
+      headers.set("Cache-Control", "private, max-age=300");
+    }
+    return new Response(body, { status: 200, headers });
+  }
+
   // --- 10. Scoped Channel Live View (/<channel>, e.g. https://dialtone.earth/metal) ---
   const channelViewMatch = /^\/([a-z0-9][a-z0-9-]{0,31})\/?$/.exec(path);
   if (

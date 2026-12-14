@@ -2656,6 +2656,139 @@ test("agent self-join: direct /api/agent/tokens/<id>/approve and KV-only fallbac
   }
 });
 
+test("channel-hosted Assembler (/<channel>/assembler): any #metal member can access SPA + assets; non-members 403; anon redirects to /login", async () => {
+  const kv = makeKv();
+  const r2Store = new Map();
+  const r2 = {
+    async get(key) {
+      const entry = r2Store.get(key);
+      if (!entry) return null;
+      return {
+        httpMetadata: entry.httpMetadata,
+        customMetadata: entry.customMetadata,
+        async arrayBuffer() {
+          return entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength);
+        },
+        async text() {
+          return new TextDecoder().decode(entry.bytes);
+        },
+      };
+    },
+    async put(key, value, opts) {
+      const bytes =
+        value instanceof ArrayBuffer
+          ? new Uint8Array(value)
+          : ArrayBuffer.isView(value)
+            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : new TextEncoder().encode(String(value));
+      r2Store.set(key, { bytes, httpMetadata: opts?.httpMetadata, customMetadata: opts?.customMetadata });
+    },
+  };
+  const env = {
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+    SESSION_SIGNING_KEY: "test-signing-key-metal-assembler-hosting-2026",
+    LIVE_CONTROL_TOKEN: "owner-live-control-token-metal-assembler",
+    OWNER_EMAIL: "timcash@gmail.com",
+  };
+
+  // Seed #metal with alice@example.com as a regular viewer member
+  const rbac = await loadRbacState(env);
+  rbac.channels.metal.members["alice@example.com"] = {
+    email: "alice@example.com",
+    role: "viewer",
+    added_by: "timcash@gmail.com",
+    updated_at: "2026-12-14T00:00:00Z",
+  };
+  await saveRbacState(env, rbac);
+
+  const aliceCli = await mintCliDeviceToken(env, { email: "alice@example.com", deviceName: "alice-laptop", channel: "metal" });
+  const strangerCli = await mintCliDeviceToken(env, { email: "stranger@example.com", deviceName: "stranger", channel: "metal" });
+
+  // 1. Viewer cannot upload assets (403); owner/admin CAN upload index.html + JS asset (200)
+  const deniedUpload = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/assembler/assets/index.html", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${aliceCli.token}` },
+      body: "<html>blocked</html>",
+    }),
+    env,
+  );
+  assert.equal(deniedUpload.status, 403);
+
+  const upHtml = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/assembler/assets/index.html", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+      body: "<!doctype html><html><head><title>dialtone.earth</title></head><body>ASSEMBLER_METAL_OK</body></html>",
+    }),
+    env,
+  );
+  assert.equal(upHtml.status, 200);
+  assert.equal((await upHtml.json()).ok, true);
+
+  const upJs = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/channels/metal/assembler/assets/assets/main.js", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+      body: "console.log('metal-assembler');",
+    }),
+    env,
+  );
+  assert.equal(upJs.status, 200);
+
+  // 2. Unauthenticated browser -> 302 /login?next=%2Fmetal%2Fassembler%2F
+  const anonRes = await handleGatewayRequest(new Request("https://dialtone.earth/metal/assembler/"), env);
+  assert.equal(anonRes.status, 302);
+  assert.match(anonRes.headers.get("location") || "", /^\/login\?next=%2Fmetal%2Fassembler%2F/);
+
+  // 3. Authenticated non-member -> 403
+  const strangerRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/metal/assembler/", {
+      headers: { Authorization: `Bearer ${strangerCli.token}` },
+    }),
+    env,
+  );
+  assert.equal(strangerRes.status, 403);
+
+  // 4. Bare /metal/assembler canonicalizes -> 302 /metal/assembler/ for #metal member
+  const bareRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/metal/assembler", {
+      headers: { Authorization: `Bearer ${aliceCli.token}` },
+    }),
+    env,
+  );
+  assert.equal(bareRes.status, 302);
+  assert.equal(bareRes.headers.get("location"), "/metal/assembler/");
+
+  // 5. Regular #metal viewer (alice@example.com) gets HTTP 200 on /, /slide/<id>, /slides/<id>, and /assets/main.js
+  for (const p of ["/metal/assembler/", "/metal/assembler/slide/open-stack", "/metal/assembler/slides/local-economies"]) {
+    const res = await handleGatewayRequest(
+      new Request(`https://dialtone.earth${p}`, {
+        headers: { Authorization: `Bearer ${aliceCli.token}` },
+      }),
+      env,
+    );
+    assert.equal(res.status, 200, `expected 200 on ${p}`);
+    assert.equal(res.headers.get("x-dialtone-channel"), "metal");
+    assert.equal(res.headers.get("x-dialtone-plugin"), "assembler");
+    assert.match(res.headers.get("content-security-policy") || "", /wasm-unsafe-eval/);
+    const html = await res.text();
+    assert.ok(html.includes("ASSEMBLER_METAL_OK"), `expected SPA HTML on ${p}`);
+  }
+
+  const assetRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/metal/assembler/assets/main.js", {
+      headers: { Authorization: `Bearer ${aliceCli.token}` },
+    }),
+    env,
+  );
+  assert.equal(assetRes.status, 200);
+  assert.match(assetRes.headers.get("content-type") || "", /javascript/);
+  assert.match(await assetRes.text(), /metal-assembler/);
+});
+
+
 
 
 
