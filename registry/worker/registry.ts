@@ -2098,13 +2098,20 @@ export async function handleRegistryRoute(
     }
     if (rawAsset.endsWith(".sha256")) {
       const asset = rawAsset.slice(0, -".sha256".length);
-      if (!ASSET_RE.test(asset) || !kv) {
+      if (!ASSET_RE.test(asset)) {
         return textResp("Not found\n", 404, securityHeaders);
       }
-      const rec = await readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
-      const entry = rec?.assets?.[asset];
-      if (!entry?.sha256) return textResp("Not found\n", 404, securityHeaders);
-      return textResp(`${entry.sha256}  ${asset}\n`, 200, securityHeaders);
+      let sha = "";
+      if (kv) {
+        const rec = await readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
+        sha = rec?.assets?.[asset]?.sha256 || "";
+      }
+      if (!sha && r2) {
+        const obj = await r2.get(`plugins/${name}/${asset}`);
+        sha = obj?.customMetadata?.sha256 || "";
+      }
+      if (!sha) return textResp("Not found\n", 404, securityHeaders);
+      return textResp(`${sha}  ${asset}\n`, 200, securityHeaders);
     }
     if (!ASSET_RE.test(rawAsset) || !r2) {
       return jsonResp({ error: "Plugin asset not found" }, 404, securityHeaders);

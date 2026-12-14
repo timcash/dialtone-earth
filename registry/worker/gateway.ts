@@ -449,6 +449,21 @@ export async function handleGatewayRequest(
   }
 
   if (
+    (url.pathname === "/install.sh" || url.pathname === "/install.ps1") &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    const file = url.pathname.slice(1);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        ...SECURITY_HEADERS,
+        Location: `/releases/dialtone/latest/download/${file}`,
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  if (
     url.pathname === "/api/code" ||
     url.pathname.startsWith("/api/code/") ||
     url.pathname === "/api/releases" ||
