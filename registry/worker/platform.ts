@@ -1711,6 +1711,45 @@ export async function handlePlatformRoute({
     );
   }
 
+  if (path === "/api/admin/email" && request.method === "POST") {
+    const rbac = await loadRbacState(env);
+    const ident = await resolvePlatformIdentity(request, env, host, rbac, nowSec);
+    if (!ident.authenticated) {
+      return jsonResp({ error: "Sign-in required" }, 401, securityHeaders);
+    }
+    if (!ident.isSuperuser) {
+      return jsonResp({ error: "Superuser access required" }, 403, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      to?: string;
+      subject?: string;
+      text?: string;
+      html?: string;
+    };
+    const to = normalizeEmail(String(body.to || ""));
+    const subject = String(body.subject || "").trim().slice(0, 200);
+    const text = String(body.text || "").trim().slice(0, 32000);
+    const html = typeof body.html === "string" && body.html.trim() ? body.html.trim().slice(0, 64000) : undefined;
+    if (!isValidEmail(to)) {
+      return jsonResp({ ok: false, error: "Valid recipient 'to' email is required" }, 400, securityHeaders);
+    }
+    if (!subject || !text) {
+      return jsonResp({ ok: false, error: "'subject' and 'text' are required" }, 400, securityHeaders);
+    }
+    const from = (env.MAGIC_LINK_FROM || "login@dialtone.earth").trim();
+    const sent = await sendPlatformEmail(env, deps, {
+      from,
+      to,
+      subject,
+      text,
+      html,
+    });
+    if (!sent) {
+      return jsonResp({ ok: false, error: "SEND_EMAIL binding not configured" }, 503, securityHeaders);
+    }
+    return jsonResp({ ok: true, sent: true, to, subject, by: ident.email }, 200, securityHeaders);
+  }
+
   if (path === "/auth/cli-verify") {
     if (request.method === "GET" || request.method === "HEAD") {
       const stateParam = (url.searchParams.get("state") || "").trim();
