@@ -240,3 +240,122 @@ test("iOS OTA manifest.plist includes a fresh cache-busting attempt nonce and lo
   assert.ok(logs.entries.some((e) => e.code === "OTA_UPLOADED"));
   assert.ok(logs.entries.some((e) => e.code === "OTA_MANIFEST_SERVED"));
 });
+
+test("iOS OTA supports attempt correlation, HEAD Content-Length, HTTP 206 Range downloads, and full structured logs", async () => {
+  const kv = makeKv();
+  const r2 = makeR2();
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    LIVE_CONTROL_TOKEN: "owner-secret-token-12345678",
+    DIALTONE_AUTH_TOKENS: kv,
+    DIALTONE_REGISTRY: r2,
+  };
+  const fakeIpa = new Uint8Array(4096);
+  for (let i = 0; i < fakeIpa.length; i++) fakeIpa[i] = i & 0xff;
+  fakeIpa.set([80, 75, 3, 4], 0);
+
+  const upRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/ios/ota/upload", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "X-Dialtone-Build": "33",
+        "X-Dialtone-Version": "2.0.0",
+        "X-Dialtone-Bundle-Id": "earth.dialtone.tasks.dev",
+        "X-Dialtone-Notes": "Build 33 OTA watchdog",
+      },
+      body: fakeIpa,
+    }),
+    env,
+  );
+  assert.equal(upRes.status, 200);
+
+  // 1. /latest?attempt=ota_abc12345 threads attempt into manifest_url & install_url
+  const latestRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/ios/ota/latest?attempt=ota_abc12345", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(latestRes.status, 200);
+  const latest = await latestRes.json();
+  assert.equal(latest.attempt_id, "ota_abc12345");
+  assert.match(latest.manifest_url, /attempt=ota_abc12345/);
+
+  // 2. Manifest HEAD + GET preserve client attempt prefix and append cache-busting nonce
+  const mHead = await handleGatewayRequest(new Request(latest.manifest_url, { method: "HEAD" }), env);
+  assert.equal(mHead.status, 200);
+  assert.ok(Number(mHead.headers.get("Content-Length")) > 100);
+
+  const mGet = await handleGatewayRequest(
+    new Request(latest.manifest_url, { headers: { "User-Agent": "itunesstored/1.0" } }),
+    env,
+  );
+  assert.equal(mGet.status, 200);
+  const plist = await mGet.text();
+  const ipaUrlMatch = plist.match(/<string>(https:\/\/dialtone\.earth\/api\/ios\/ota\/Dialtone\.ipa[^<]+)<\/string>/);
+  assert.ok(ipaUrlMatch, "plist must contain IPA URL");
+  const ipaUrl = ipaUrlMatch[1].replace(/&amp;/g, "&");
+  assert.match(ipaUrl, /attempt=ota_abc12345_[0-9a-f]{8}/);
+
+  // 3. IPA HEAD reports Accept-Ranges + exact Content-Length
+  const ipaHead = await handleGatewayRequest(
+    new Request(ipaUrl, { method: "HEAD", headers: { "User-Agent": "itunesstored/1.0" } }),
+    env,
+  );
+  assert.equal(ipaHead.status, 200);
+  assert.equal(ipaHead.headers.get("Accept-Ranges"), "bytes");
+  assert.equal(ipaHead.headers.get("Content-Length"), "4096");
+
+  // 4. IPA Range request returns 206 Partial Content + Content-Range + exact slice
+  const range1 = await handleGatewayRequest(
+    new Request(ipaUrl, { headers: { Range: "bytes=0-511", "User-Agent": "itunesstored/1.0" } }),
+    env,
+  );
+  assert.equal(range1.status, 206);
+  assert.equal(range1.headers.get("Content-Range"), "bytes 0-511/4096");
+  assert.equal((await range1.arrayBuffer()).byteLength, 512);
+
+  // Final tail Range marks last_ipa_at & last_ipa_attempt in /status
+  const rangeTail = await handleGatewayRequest(
+    new Request(ipaUrl, { headers: { Range: "bytes=512-4095", "User-Agent": "itunesstored/1.0" } }),
+    env,
+  );
+  assert.equal(rangeTail.status, 206);
+  assert.equal((await rangeTail.arrayBuffer()).byteLength, 3584);
+
+  // Invalid range returns 416
+  const badRange = await handleGatewayRequest(
+    new Request(ipaUrl, { headers: { Range: "bytes=9999-10000" } }),
+    env,
+  );
+  assert.equal(badRange.status, 416);
+
+  // 5. /api/ios/ota/status exposes correlated manifest & IPA attempts
+  const stRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/ios/ota/status", {
+      headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+    }),
+    env,
+  );
+  const st = await stRes.json();
+  assert.equal(st.last_manifest_attempt, "ota_abc12345");
+  assert.match(st.last_ipa_attempt, /^ota_abc12345_/);
+  assert.equal(st.last_ipa_build, 33);
+  assert.equal(st.last_ipa_status, 206);
+
+  // 6. All server OTA telemetry codes recorded in #metal logs
+  const logs = await (
+    await handleGatewayRequest(
+      new Request("https://dialtone.earth/api/channels/metal/logs?plugin=dialtone-ios&limit=30", {
+        headers: { Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}` },
+      }),
+      env,
+    )
+  ).json();
+  const codes = new Set(logs.entries.map((e) => e.code));
+  for (const expected of ["OTA_UPLOADED", "OTA_MANIFEST_HEAD", "OTA_MANIFEST_SERVED", "OTA_IPA_HEAD", "OTA_IPA_RANGE"]) {
+    assert.ok(codes.has(expected), `expected ${expected} in #metal logs`);
+  }
+});
+

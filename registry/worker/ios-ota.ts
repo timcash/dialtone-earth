@@ -246,7 +246,10 @@ export async function handleIosOtaRoute(opts: {
     if (!rec) {
       return jsonResp({ ok: true, available: false, build_number: 0 }, 200, securityHeaders);
     }
-    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(rec.download_token)}`;
+    const rawAttempt = (url.searchParams.get("attempt") || "").trim();
+    const clientAttempt = /^[a-z0-9_-]{3,32}$/i.test(rawAttempt) ? rawAttempt : "";
+    const attemptQuery = clientAttempt ? `&attempt=${encodeURIComponent(clientAttempt)}` : "";
+    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(rec.download_token)}&b=${rec.build_number}${attemptQuery}`;
     const installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
     return jsonResp(
       {
@@ -260,6 +263,7 @@ export async function handleIosOtaRoute(opts: {
         bytes: rec.bytes,
         sha256: rec.sha256,
         updated_at: rec.updated_at,
+        ...(clientAttempt ? { attempt_id: clientAttempt } : {}),
         manifest_url: manifestUrl,
         install_url: installUrl,
       },
@@ -283,7 +287,8 @@ export async function handleIosOtaRoute(opts: {
         { status: 404, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...securityHeaders } },
       );
     }
-    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(rec.download_token)}`;
+    const safariAttempt = `safari_${randomTokenHex(4)}`;
+    const manifestUrl = `${url.origin}/api/ios/ota/manifest.plist?tok=${encodeURIComponent(rec.download_token)}&b=${rec.build_number}&attempt=${encodeURIComponent(safariAttempt)}`;
     const installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
     const html = `<!doctype html>
 <html lang="en">
@@ -320,9 +325,12 @@ export async function handleIosOtaRoute(opts: {
   interface IosOtaProgress {
     last_manifest_at?: string;
     last_manifest_build?: number;
+    last_manifest_attempt?: string;
     last_ipa_at?: string;
     last_ipa_build?: number;
     last_ipa_bytes?: number;
+    last_ipa_attempt?: string;
+    last_ipa_status?: number;
     last_error?: string;
     last_error_at?: string;
   }
@@ -340,7 +348,7 @@ export async function handleIosOtaRoute(opts: {
 
   const recordOtaEvent = async (
     patch: Partial<IosOtaProgress>,
-    logItem?: { level: "info" | "warn" | "error"; code: string; message: string; http_status?: number },
+    logItem?: { level: "info" | "warn" | "error"; code: string; message: string; detail?: string; http_status?: number },
   ): Promise<void> => {
     if (!kv) return;
     const prev = await loadProgress();
@@ -359,6 +367,7 @@ export async function handleIosOtaRoute(opts: {
             user: email || "itunesstored",
             code: logItem.code,
             message: logItem.message,
+            detail: logItem.detail,
             http_status: logItem.http_status,
           },
         ],
@@ -382,9 +391,12 @@ export async function handleIosOtaRoute(opts: {
         ipa_bytes: rec?.bytes ?? 0,
         last_manifest_at: prog.last_manifest_at ?? null,
         last_manifest_build: prog.last_manifest_build ?? 0,
+        last_manifest_attempt: prog.last_manifest_attempt ?? null,
         last_ipa_at: prog.last_ipa_at ?? null,
         last_ipa_build: prog.last_ipa_build ?? 0,
         last_ipa_bytes: prog.last_ipa_bytes ?? 0,
+        last_ipa_attempt: prog.last_ipa_attempt ?? null,
+        last_ipa_status: prog.last_ipa_status ?? 0,
         last_error: prog.last_error ?? null,
         last_error_at: prog.last_error_at ?? null,
         server_now: nowIso,
@@ -398,16 +410,26 @@ export async function handleIosOtaRoute(opts: {
   if (path === "/api/ios/ota/manifest.plist" && (request.method === "GET" || request.method === "HEAD")) {
     const rec = await loadLatest();
     const tok = (url.searchParams.get("tok") || "").trim();
+    const rawAttempt = (url.searchParams.get("attempt") || "").trim();
+    const safeClientAttempt = /^[a-z0-9_-]{3,48}$/i.test(rawAttempt) ? rawAttempt : "";
+    const ua = (request.headers.get("User-Agent") || "unknown").slice(0, 80);
     if (!rec || !constantTimeEqual(tok, rec.download_token)) {
       await recordOtaEvent(
         { last_error: "manifest_token_mismatch", last_error_at: nowIso },
-        { level: "warn", code: "OTA_MANIFEST_403", message: "iOS OTA manifest.plist rejected (invalid/stale token)", http_status: 403 },
+        {
+          level: "warn",
+          code: "OTA_MANIFEST_403",
+          message: `iOS OTA manifest.plist rejected (invalid/stale token${safeClientAttempt ? `, attempt=${safeClientAttempt}` : ""})`,
+          detail: `ua=${ua}`,
+          http_status: 403,
+        },
       );
       return jsonResp({ ok: false, error: "Invalid or expired OTA manifest token" }, 403, securityHeaders);
     }
-    // Unique attempt nonce prevents iOS itunesstored from skipping re-download on retry.
-    const attemptNonce = randomTokenHex(4);
-    const ipaUrl = `${url.origin}/api/ios/ota/Dialtone.ipa?tok=${encodeURIComponent(rec.download_token)}&b=${rec.build_number}&attempt=${attemptNonce}`;
+    // Unique attempt nonce prevents iOS itunesstored from skipping re-download on retry while preserving client attempt correlation.
+    const nonce = randomTokenHex(4);
+    const attemptTag = safeClientAttempt ? `${safeClientAttempt}_${nonce}` : nonce;
+    const ipaUrl = `${url.origin}/api/ios/ota/Dialtone.ipa?tok=${encodeURIComponent(rec.download_token)}&b=${rec.build_number}&attempt=${encodeURIComponent(attemptTag)}`;
     const plist = buildOtaManifestPlist({
       ipaUrl,
       bundleId: rec.bundle_id,
@@ -415,35 +437,63 @@ export async function handleIosOtaRoute(opts: {
       buildNumber: rec.build_number,
       title: rec.title,
     });
+    const plistBytes = new TextEncoder().encode(plist);
     if (request.method === "GET") {
       await recordOtaEvent(
-        { last_manifest_at: nowIso, last_manifest_build: rec.build_number, last_error: undefined },
+        {
+          last_manifest_at: nowIso,
+          last_manifest_build: rec.build_number,
+          last_manifest_attempt: safeClientAttempt || attemptTag,
+          last_error: undefined,
+        },
         {
           level: "info",
           code: "OTA_MANIFEST_SERVED",
-          message: `Served manifest.plist for ${rec.bundle_id} Build ${rec.build_number} to iOS`,
+          message: `Served manifest.plist for ${rec.bundle_id} Build ${rec.build_number} to iOS (attempt=${safeClientAttempt || attemptTag})`,
+          detail: `ua=${ua}`,
+          http_status: 200,
+        },
+      );
+    } else {
+      await recordOtaEvent(
+        {},
+        {
+          level: "info",
+          code: "OTA_MANIFEST_HEAD",
+          message: `HEAD manifest.plist for ${rec.bundle_id} Build ${rec.build_number} (attempt=${safeClientAttempt || attemptTag})`,
+          detail: `ua=${ua}`,
           http_status: 200,
         },
       );
     }
-    return new Response(request.method === "HEAD" ? null : plist, {
+    return new Response(request.method === "HEAD" ? null : plistBytes, {
       status: 200,
       headers: {
         "Content-Type": "application/xml; charset=utf-8",
+        "Content-Length": String(plistBytes.byteLength),
         "Cache-Control": "no-store",
         ...securityHeaders,
       },
     });
   }
 
-  // 4. GET /api/ios/ota/Dialtone.ipa?tok=<download_token> — Streamed by iOS itunesstored
+  // 4. GET/HEAD /api/ios/ota/Dialtone.ipa?tok=<download_token> — Streamed by iOS itunesstored (with HTTP Range support)
   if (path === "/api/ios/ota/Dialtone.ipa" && (request.method === "GET" || request.method === "HEAD")) {
     const rec = await loadLatest();
     const tok = (url.searchParams.get("tok") || "").trim();
+    const rawAttempt = (url.searchParams.get("attempt") || "").trim();
+    const safeAttempt = /^[a-z0-9_-]{3,64}$/i.test(rawAttempt) ? rawAttempt : "none";
+    const ua = (request.headers.get("User-Agent") || "unknown").slice(0, 80);
     if (!rec || !constantTimeEqual(tok, rec.download_token)) {
       await recordOtaEvent(
         { last_error: "ipa_token_mismatch", last_error_at: nowIso },
-        { level: "warn", code: "OTA_IPA_403", message: "iOS OTA Dialtone.ipa rejected (invalid/stale token)", http_status: 403 },
+        {
+          level: "warn",
+          code: "OTA_IPA_403",
+          message: `iOS OTA Dialtone.ipa rejected (invalid/stale token, attempt=${safeAttempt})`,
+          detail: `ua=${ua}`,
+          http_status: 403,
+        },
       );
       return jsonResp({ ok: false, error: "Invalid or expired OTA IPA token" }, 403, securityHeaders);
     }
@@ -454,31 +504,129 @@ export async function handleIosOtaRoute(opts: {
     if (!obj) {
       await recordOtaEvent(
         { last_error: "ipa_missing_r2", last_error_at: nowIso },
-        { level: "error", code: "OTA_IPA_404", message: `OTA IPA missing in R2 for Build ${rec.build_number}`, http_status: 404 },
+        {
+          level: "error",
+          code: "OTA_IPA_404",
+          message: `OTA IPA missing in R2 for Build ${rec.build_number} (attempt=${safeAttempt})`,
+          detail: `ua=${ua}`,
+          http_status: 404,
+        },
       );
       return jsonResp({ ok: false, error: "OTA IPA object missing in R2" }, 404, securityHeaders);
     }
-    const bytes = request.method === "HEAD" ? null : await obj.arrayBuffer();
-    if (request.method === "GET") {
+
+    const baseHeaders: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": `attachment; filename="Dialtone-b${rec.build_number}.ipa"`,
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store",
+      "X-Dialtone-Build": String(rec.build_number),
+      "X-Dialtone-Sha256": rec.sha256,
+      ...securityHeaders,
+    };
+
+    if (request.method === "HEAD") {
       await recordOtaEvent(
-        { last_ipa_at: nowIso, last_ipa_build: rec.build_number, last_ipa_bytes: rec.bytes, last_error: undefined },
+        {},
         {
           level: "info",
-          code: "OTA_IPA_SERVED",
-          message: `Streamed Dialtone.ipa (${(rec.bytes / 1024 / 1024).toFixed(1)} MB) for ${rec.bundle_id} Build ${rec.build_number} to iOS`,
+          code: "OTA_IPA_HEAD",
+          message: `HEAD Dialtone.ipa (${(rec.bytes / 1024 / 1024).toFixed(1)} MB) for ${rec.bundle_id} Build ${rec.build_number} (attempt=${safeAttempt})`,
+          detail: `ua=${ua}`,
           http_status: 200,
         },
       );
+      return new Response(null, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "Content-Length": String(rec.bytes),
+        },
+      });
     }
-    return new Response(bytes, {
+
+    const buf = await obj.arrayBuffer();
+    const total = buf.byteLength;
+    const rangeHeader = (request.headers.get("Range") || "").trim();
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+      if (!m || (!m[1] && !m[2])) {
+        await recordOtaEvent(
+          { last_error: "ipa_invalid_range", last_error_at: nowIso },
+          {
+            level: "warn",
+            code: "OTA_IPA_416",
+            message: `Invalid Range '${rangeHeader}' for Build ${rec.build_number} (attempt=${safeAttempt})`,
+            detail: `ua=${ua}`,
+            http_status: 416,
+          },
+        );
+        return new Response(null, {
+          status: 416,
+          headers: { ...baseHeaders, "Content-Range": `bytes */${total}` },
+        });
+      }
+      let start = 0;
+      let end = total - 1;
+      if (!m[1] && m[2]) {
+        const suffix = Number(m[2]);
+        start = Math.max(0, total - suffix);
+      } else {
+        start = Number(m[1]);
+        end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      }
+      if (start < 0 || start >= total || end < start) {
+        return new Response(null, {
+          status: 416,
+          headers: { ...baseHeaders, "Content-Range": `bytes */${total}` },
+        });
+      }
+      const slice = buf.slice(start, end + 1);
+      const isTail = end >= total - 1;
+      await recordOtaEvent(
+        {
+          ...(isTail ? { last_ipa_at: nowIso, last_ipa_build: rec.build_number, last_ipa_bytes: total, last_ipa_attempt: safeAttempt, last_ipa_status: 206, last_error: undefined } : {}),
+        },
+        {
+          level: "info",
+          code: "OTA_IPA_RANGE",
+          message: `Served Range ${start}-${end}/${total} (${slice.byteLength} B) for ${rec.bundle_id} Build ${rec.build_number} (attempt=${safeAttempt})`,
+          detail: `ua=${ua}`,
+          http_status: 206,
+        },
+      );
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          "Content-Range": `bytes ${start}-${end}/${total}`,
+          "Content-Length": String(slice.byteLength),
+        },
+      });
+    }
+
+    await recordOtaEvent(
+      {
+        last_ipa_at: nowIso,
+        last_ipa_build: rec.build_number,
+        last_ipa_bytes: total,
+        last_ipa_attempt: safeAttempt,
+        last_ipa_status: 200,
+        last_error: undefined,
+      },
+      {
+        level: "info",
+        code: "OTA_IPA_SERVED",
+        message: `Streamed Dialtone.ipa (${(total / 1024 / 1024).toFixed(1)} MB) for ${rec.bundle_id} Build ${rec.build_number} to iOS (attempt=${safeAttempt})`,
+        detail: `ua=${ua}`,
+        http_status: 200,
+      },
+    );
+    return new Response(buf, {
       status: 200,
       headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": `attachment; filename="Dialtone-b${rec.build_number}.ipa"`,
-        "Cache-Control": "no-store",
-        "X-Dialtone-Build": String(rec.build_number),
-        "X-Dialtone-Sha256": rec.sha256,
-        ...securityHeaders,
+        ...baseHeaders,
+        "Content-Length": String(total),
       },
     });
   }
