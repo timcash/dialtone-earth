@@ -1461,7 +1461,21 @@ async function commitGrantDecision(opts: {
     if (!obj) {
       return { ok: false, statusCode: 404, error: `Vault blob for '${service}' not found in R2` };
     }
-    const rawBytes = new Uint8Array(await obj.arrayBuffer());
+    let rawBytes = new Uint8Array(await obj.arrayBuffer());
+    const metaRaw = await kv.get(`${VAULT_META_PREFIX}${service}`);
+    if (metaRaw) {
+      try {
+        const meta = JSON.parse(metaRaw) as VaultBlobMeta;
+        if (meta.status === "revoked") {
+          return { ok: false, statusCode: 410, error: `Vault key '${service}' has been revoked` };
+        }
+        if (meta.format === "worker-sealed-aes256gcm") {
+          rawBytes = await unsealAtRest(env, `vault-secret:${service}`, rawBytes);
+        }
+      } catch {
+        // Keep rawBytes if metadata is malformed or legacy client-encrypted
+      }
+    }
     const sealed = await sealAuthBox1(rec.x25519_pubkey, rawBytes);
     rec.sealed_payload_b64 = b64Encode(sealed);
   } else if (rec.grant_type === "channel_join" && env.METAL_ORIGIN) {
