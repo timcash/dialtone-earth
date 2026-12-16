@@ -1005,13 +1005,13 @@ function renderGraphHtml(): string {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <title>dialtone.earth/graph — H3 Globe & Distributed DAG</title>
   <style>
     :root { --bg:#000; --panel:rgba(10,10,11,0.88); --line:#27272a; --ink:#fff; --muted:#a1a1aa; --dim:#52525b; --err:#ef4444; }
     * { box-sizing:border-box; margin:0; padding:0; }
     html,body { width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--ink); font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; }
-    #stage { position:fixed; inset:0; width:100%; height:100%; display:block; cursor:grab; }
+    #stage { position:fixed; inset:0; width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
     #stage:active { cursor:grabbing; }
     .hud { position:fixed; background:var(--panel); border:1px solid var(--line); backdrop-filter:blur(6px); padding:10px 12px; }
     #hud-top { top:12px; left:12px; right:356px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
@@ -1038,8 +1038,27 @@ function renderGraphHtml(): string {
     a { color:#fff; text-decoration:none; border-bottom:1px solid var(--dim); }
     a:hover { border-bottom-color:#fff; }
     @media (max-width:900px) {
-      #hud-top,#hud-bottom { right:12px; }
-      #hud-right { top:auto; height:42%; width:auto; left:12px; }
+      #hud-top { top:env(safe-area-inset-top, 8px); left:8px; right:8px; padding:7px 10px; gap:6px; }
+      #hud-top .title { font-size:11.5px; }
+      #hud-bottom { display:none; }
+      #hud-right {
+        top:auto;
+        left:0;
+        right:0;
+        bottom:0;
+        width:100%;
+        height:40vh;
+        height:40dvh;
+        border-left:none;
+        border-right:none;
+        border-bottom:none;
+        border-top:1px solid #3f3f46;
+        padding:10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+        overflow-y:auto;
+        -webkit-overflow-scrolling:touch;
+        background:rgba(8,8,9,0.96);
+      }
+      #events { flex:0 0 auto; max-height:150px; }
     }
   </style>
 </head>
@@ -1255,10 +1274,13 @@ function renderGraphClientJs(): string {
 
     if (spinning && !dragging) yaw += 0.0022;
 
-    const rightMargin = w > 900 ? 344 : 0;
+    const isMobile = w <= 900;
+    const rightMargin = isMobile ? 0 : 344;
     const cx = (w - rightMargin) * 0.5;
-    const cy = h * 0.51;
-    const scale = Math.min(w - rightMargin, h) * 0.165;
+    const cy = isMobile ? h * 0.31 : h * 0.51;
+    const scale = isMobile
+      ? Math.min(w, h * 0.58) * 0.175
+      : Math.min(w - rightMargin, h) * 0.165;
 
     // 1. Subtle orbital rings around the H3 Globe
     ctx.strokeStyle = "rgba(255,255,255,0.08)";
@@ -1401,10 +1423,11 @@ function renderGraphClientJs(): string {
   canvas.addEventListener("pointerdown", (e) => {
     dragging = true; lastX = e.clientX; lastY = e.clientY;
     // Hit test orbiting DAG nodes
+    const hitR = window.innerWidth <= 900 ? 24 : 16;
     for (let i = screenNodes.length - 1; i >= 0; i--) {
       const it = screenNodes[i];
       const dx = e.clientX - it.sx, dy = e.clientY - it.sy;
-      if (dx * dx + dy * dy <= 16 * 16) {
+      if (dx * dx + dy * dy <= hitR * hitR) {
         selectedId = it.n.id;
         renderInspector();
         break;
