@@ -633,7 +633,24 @@ export function listDescendantIds(state: GraphState, rootId: number): number[] {
   return out;
 }
 
+const GRAPH_STATE_R2_KEY = "graph/state-v1.json";
+
 async function loadGraphState(env: GatewayEnv, nowSec?: number): Promise<GraphState> {
+  // Prefer strongly consistent R2 so immediate read-after-write (create node -> attach blob) never hits stale KV cache.
+  if (env.DIALTONE_REGISTRY) {
+    try {
+      const obj = await env.DIALTONE_REGISTRY.get(GRAPH_STATE_R2_KEY);
+      if (obj) {
+        const raw = new TextDecoder().decode(await obj.arrayBuffer());
+        const parsed = JSON.parse(raw) as GraphState;
+        if (parsed && parsed.schema === "dialtone.graph.v1" && Array.isArray(parsed.nodes)) {
+          return parsed;
+        }
+      }
+    } catch {
+      // fall through to KV migration
+    }
+  }
   const kv = env.DIALTONE_AUTH_TOKENS;
   if (kv) {
     try {
@@ -641,6 +658,15 @@ async function loadGraphState(env: GatewayEnv, nowSec?: number): Promise<GraphSt
       if (raw) {
         const parsed = JSON.parse(raw) as GraphState;
         if (parsed && parsed.schema === "dialtone.graph.v1" && Array.isArray(parsed.nodes)) {
+          if (env.DIALTONE_REGISTRY) {
+            try {
+              await env.DIALTONE_REGISTRY.put(GRAPH_STATE_R2_KEY, raw, {
+                httpMetadata: { contentType: "application/json; charset=utf-8" },
+              });
+            } catch {
+              // ignore
+            }
+          }
           return parsed;
         }
       }
@@ -649,13 +675,7 @@ async function loadGraphState(env: GatewayEnv, nowSec?: number): Promise<GraphSt
     }
   }
   const seeded = buildDefaultGraphState(nowIso(nowSec));
-  if (kv) {
-    try {
-      await kv.put(GRAPH_STATE_KEY, JSON.stringify(seeded));
-    } catch {
-      // ignore read-only test mocks
-    }
-  }
+  await saveGraphState(env, seeded, nowSec);
   return seeded;
 }
 
@@ -664,8 +684,22 @@ async function saveGraphState(env: GatewayEnv, state: GraphState, nowSec?: numbe
   if (state.events.length > 120) {
     state.events = state.events.slice(-120);
   }
+  const serialized = JSON.stringify(state);
+  if (env.DIALTONE_REGISTRY) {
+    try {
+      await env.DIALTONE_REGISTRY.put(GRAPH_STATE_R2_KEY, serialized, {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+    } catch {
+      // ignore read-only test mocks
+    }
+  }
   if (env.DIALTONE_AUTH_TOKENS) {
-    await env.DIALTONE_AUTH_TOKENS.put(GRAPH_STATE_KEY, JSON.stringify(state));
+    try {
+      await env.DIALTONE_AUTH_TOKENS.put(GRAPH_STATE_KEY, serialized);
+    } catch {
+      // ignore read-only test mocks
+    }
   }
 }
 
@@ -1726,6 +1760,14 @@ export async function handleGraphRoute(opts: {
     });
 
     if (wantsJson) {
+      const safeMd = buildReadmeMarkdown({
+        origin,
+        redeemed: true,
+        principal,
+        token: "<REDACTED_USE_JSON_TOKEN_FIELD>",
+        inviteCode,
+        accessibleNodeIds,
+      });
       return jsonResp(
         {
           ok: true,
@@ -1743,7 +1785,7 @@ export async function handleGraphRoute(opts: {
             events: `${origin}/graph/api/events`,
             acl: `${origin}/graph/api/acl`,
           },
-          markdown: md,
+          markdown: safeMd,
         },
         200,
         extraHdrs,
