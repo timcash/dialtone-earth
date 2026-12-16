@@ -276,3 +276,104 @@ test("1-time invite auto-authenticates via /graph/readme, burns on first use, an
   assert.equal(getParsed.ok, true);
   assert.equal(getParsed.content, "Iroh 1.x collaborative blob");
 });
+
+test("agent auth 1-click email approval unlocks dtagent bearer token for editing dialtone graph", async () => {
+  const env = makeMemoryEnv();
+  const sentEmails: Array<{ to: string; subject: string; text?: string; html?: string }> = [];
+  const deps = {
+    sendEmail: async (payload: { to: string; subject: string; text?: string; html?: string }) => {
+      sentEmails.push(payload);
+    },
+  };
+
+  // 1) Neon Cloud worker starts zero-secret agent auth
+  const startRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent_name: "neon-cloud-worker",
+        channel: "metal",
+        role: "implementer",
+        repos: ["dialtone", "dialtone-earth", "assembler"],
+        reason: "Collaborate on Dialtone Graph via CLI",
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(startRes.status, 202);
+  const startJson = (await startRes.json()) as {
+    ok: boolean;
+    session_id: string;
+    email_sent: boolean;
+    verify_code: string;
+  };
+  assert.equal(startJson.ok, true);
+  assert.equal(startJson.email_sent, true);
+  assert.equal(sentEmails.length, 1);
+
+  const match = /https:\/\/dialtone\.earth\/api\/agent\/auth\/email-decide\?token=[^&\s"]+&decision=approve/.exec(
+    sentEmails[0].text || "",
+  );
+  assert.ok(match, "Expected 1-click approve URL in email text");
+  const approveUrl = match[0];
+
+  // 2) Link-preview bots (HEAD or Slackbot) must NOT consume the 1-click token
+  const botPreview = await handleGatewayRequest(
+    new Request(approveUrl, { method: "GET", headers: { "User-Agent": "Slackbot-LinkExpanding 1.0" } }),
+    env,
+    deps,
+  );
+  assert.equal(botPreview.status, 200);
+
+  // 3) Owner clicks the 1-click Approve link in email
+  const clickApprove = await handleGatewayRequest(new Request(approveUrl, { method: "GET" }), env, deps);
+  assert.equal(clickApprove.status, 200);
+  const html = await clickApprove.text();
+  assert.match(html, /APPROVED/);
+  assert.match(html, /neon-cloud-worker/);
+
+  // 4) Replay of the single-use email link is rejected with 410
+  const replay = await handleGatewayRequest(new Request(approveUrl, { method: "GET" }), env, deps);
+  assert.equal(replay.status, 410);
+
+  // 5) Worker polls /api/agent/auth/poll and receives dtagent_... token
+  const pollRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/agent/auth/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: startJson.session_id }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(pollRes.status, 200);
+  const pollJson = (await pollRes.json()) as { status: string; token: string };
+  assert.equal(pollJson.status, "active");
+  assert.ok(pollJson.token.startsWith("dtagent_"));
+
+  // 6) Worker uses dtagent_... token to create a child node on Dialtone Graph (same endpoint as dialtone-graph CLI)
+  const createNodeRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/graph/api/nodes", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${pollJson.token}`,
+      },
+      body: JSON.stringify({
+        parentId: 14,
+        kind: "task",
+        title: "Neon worker live graph edit",
+        summary: "Created via 1-click email approved dtagent token",
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(createNodeRes.status, 201);
+  const created = (await createNodeRes.json()) as { ok: boolean; node: { id: number; updatedBy: string } };
+  assert.equal(created.ok, true);
+  assert.equal(created.node.updatedBy, "agent:neon-cloud-worker");
+});
+

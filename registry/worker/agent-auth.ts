@@ -1,4 +1,4 @@
-import { verifySessionCookie, type KvNamespaceBinding } from "./auth.ts";
+import { verifySessionCookie, type KvNamespaceBinding, type SendEmailPayload } from "./auth.ts";
 import { appendChannelLogEntries } from "./channel-logs.ts";
 import {
   readVaultBlobForLease,
@@ -1605,11 +1605,101 @@ function buildAgentSpec(origin: string) {
   };
 }
 
+const AGENT_EMAIL_APPROVE_PREFIX = "agent:email-approve:";
+
+interface AgentEmailApproveRecord {
+  grant_id: string;
+  session_id: string;
+  approver_email: string;
+  agent_name: string;
+  channel: string;
+  role: string;
+  verify_code: string;
+  created_at: string;
+}
+
+function escapeAgentHtml(raw: string): string {
+  return String(raw)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderAgentEmailDecisionHtml(opts: {
+  title: string;
+  badge: string;
+  isError?: boolean;
+  summary: string;
+  details: Array<[string, string]>;
+  origin: string;
+}): string {
+  const accent = opts.isError ? "#ef4444" : "#ffffff";
+  const rows = opts.details
+    .map(
+      ([k, v]) =>
+        `<tr><td style="padding:6px 0;color:#8a8a8e;width:110px;">${escapeAgentHtml(k)}</td><td style="padding:6px 0;color:#ffffff;">${escapeAgentHtml(v)}</td></tr>`,
+    )
+    .join("");
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeAgentHtml(opts.title)} — dialtone.earth</title></head>
+<body style="margin:0;padding:24px;background:#000000;color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">
+  <div style="max-width:520px;margin:28px auto;background:#0a0a0c;border:1px solid ${opts.isError ? "#7f1d1d" : "#27272a"};border-radius:8px;padding:24px;">
+    <div style="display:inline-block;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:700;letter-spacing:0.1em;background:${opts.isError ? "#3b0a0a" : "#ffffff"};color:${opts.isError ? "#fca5a5" : "#000000"};margin-bottom:14px;">${escapeAgentHtml(opts.badge)}</div>
+    <h1 style="margin:0 0 10px;font-size:18px;color:${accent};">${escapeAgentHtml(opts.title)}</h1>
+    <p style="margin:0 0 18px;font-size:13px;line-height:1.5;color:#a1a1aa;">${escapeAgentHtml(opts.summary)}</p>
+    <table style="width:100%;border-collapse:collapse;font-size:12.5px;margin:0 0 20px;border-top:1px solid #1f1f23;border-bottom:1px solid #1f1f23;">${rows}</table>
+    <a href="${escapeAgentHtml(opts.origin)}/graph" style="display:inline-block;padding:10px 16px;background:#ffffff;color:#000000;text-decoration:none;border-radius:5px;font-weight:700;font-size:12.5px;">Open Dialtone Graph →</a>
+  </div>
+</body>
+</html>`;
+}
+
+function renderAgentApprovalEmailHtml(opts: {
+  host: string;
+  agentName: string;
+  principal: string;
+  channel: string;
+  roleLabel: string;
+  repoSummary: string;
+  ttlMin: number;
+  verifyCode: string;
+  reason: string;
+  approveUrl: string;
+  denyUrl: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#000000;color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">
+  <div style="max-width:540px;margin:0 auto;background:#0a0a0c;border:1px solid #27272a;border-radius:8px;padding:24px;">
+    <p style="margin:0 0 6px;font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#8a8a8e;">DIALTONE // EARTH — 1-CLICK AGENT APPROVAL</p>
+    <h1 style="margin:0 0 14px;font-size:18px;color:#ffffff;">Approve ${escapeAgentHtml(opts.agentName)} on #${escapeAgentHtml(opts.channel)}</h1>
+    <table style="width:100%;border-collapse:collapse;font-size:13px;margin:0 0 20px;border-top:1px solid #1f1f23;border-bottom:1px solid #1f1f23;">
+      <tr><td style="padding:7px 0;color:#8a8a8e;width:110px;">Agent</td><td style="padding:7px 0;color:#ffffff;"><strong>${escapeAgentHtml(opts.principal)}</strong></td></tr>
+      <tr><td style="padding:7px 0;color:#8a8a8e;">Channel</td><td style="padding:7px 0;color:#ffffff;">#${escapeAgentHtml(opts.channel)}</td></tr>
+      <tr><td style="padding:7px 0;color:#8a8a8e;">Role</td><td style="padding:7px 0;color:#ffffff;">${escapeAgentHtml(opts.roleLabel)} (${escapeAgentHtml(opts.repoSummary)})</td></tr>
+      <tr><td style="padding:7px 0;color:#8a8a8e;">Verify Code</td><td style="padding:7px 0;color:#ffffff;"><strong>${escapeAgentHtml(opts.verifyCode)}</strong></td></tr>
+      <tr><td style="padding:7px 0;color:#8a8a8e;">TTL</td><td style="padding:7px 0;color:#ffffff;">${opts.ttlMin} min</td></tr>
+      <tr><td style="padding:7px 0;color:#8a8a8e;">Reason</td><td style="padding:7px 0;color:#d4d4d8;">${escapeAgentHtml(opts.reason)}</td></tr>
+    </table>
+    <p style="margin:0 0 16px;">
+      <a href="${escapeAgentHtml(opts.approveUrl)}" style="display:inline-block;padding:12px 22px;background:#ffffff;color:#000000;text-decoration:none;border-radius:6px;font-weight:700;font-size:14px;margin-right:10px;">Approve Access (1 Click)</a>
+      <a href="${escapeAgentHtml(opts.denyUrl)}" style="display:inline-block;padding:12px 18px;background:#18181b;color:#fca5a5;border:1px solid #7f1d1d;text-decoration:none;border-radius:6px;font-weight:700;font-size:13px;">Deny</a>
+    </p>
+    <p style="margin:0;font-size:11.5px;color:#8a8a8e;">Single-use link expires in 15 minutes. You can also approve in the Dialtone iOS app (AUTH tab) on ${escapeAgentHtml(opts.host)}.</p>
+  </div>
+</body>
+</html>`;
+}
+
 export async function handleAgentAuthRoute(opts: {
   request: Request;
   env: AgentAuthEnv;
   securityHeaders: Record<string, string>;
   fetchImpl?: typeof fetch;
+  sendEmail?: (payload: SendEmailPayload) => Promise<unknown>;
   nowSec?: number;
   onUpgradeRequested?: (opts: {
     actor: UnifiedActor;
@@ -1634,6 +1724,130 @@ export async function handleAgentAuthRoute(opts: {
   }
 
   const kv = env.DIALTONE_AUTH_TOKENS;
+
+  // 0. 1-Click Email Approval / Denial: GET or POST /api/agent/auth/email-decide?token=...&decision=approve|deny
+  if (path === "/api/agent/auth/email-decide" && (request.method === "GET" || request.method === "POST" || request.method === "HEAD")) {
+    const ua = request.headers.get("user-agent") || "";
+    if (request.method === "HEAD" || /Slackbot|Twitterbot|facebookexternalhit|WhatsApp|Discordbot|LinkedInBot/i.test(ua)) {
+      return new Response(null, { status: 200, headers: securityHeaders });
+    }
+    const htmlHeaders = {
+      ...securityHeaders,
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    };
+    if (!kv) {
+      return new Response(
+        renderAgentEmailDecisionHtml({
+          title: "Auth storage unavailable",
+          badge: "ERROR",
+          isError: true,
+          summary: "DIALTONE_AUTH_TOKENS KV binding is not configured.",
+          details: [],
+          origin: url.origin,
+        }),
+        { status: 503, headers: htmlHeaders },
+      );
+    }
+    const rawToken = (url.searchParams.get("token") || "").trim();
+    const decisionParam = (url.searchParams.get("decision") || "approve").trim().toLowerCase();
+    const decision: "approve" | "deny" = decisionParam === "deny" ? "deny" : "approve";
+    if (!rawToken || rawToken.length < 16) {
+      return new Response(
+        renderAgentEmailDecisionHtml({
+          title: "Missing approval token",
+          badge: "INVALID LINK",
+          isError: true,
+          summary: "This 1-click approval link is incomplete.",
+          details: [],
+          origin: url.origin,
+        }),
+        { status: 400, headers: htmlHeaders },
+      );
+    }
+    const tokenHash = await sha256HexString(rawToken);
+    const kvKey = `${AGENT_EMAIL_APPROVE_PREFIX}${tokenHash}`;
+    const rawRec = await kv.get(kvKey);
+    if (!rawRec) {
+      return new Response(
+        renderAgentEmailDecisionHtml({
+          title: "Link already used or expired",
+          badge: "EXPIRED",
+          isError: true,
+          summary: "This 1-click email link was already used or has expired (15 min limit).",
+          details: [],
+          origin: url.origin,
+        }),
+        { status: 410, headers: htmlHeaders },
+      );
+    }
+    await kv.delete(kvKey).catch(() => {});
+    let emailRec: AgentEmailApproveRecord;
+    try {
+      emailRec = JSON.parse(rawRec) as AgentEmailApproveRecord;
+    } catch {
+      return new Response(
+        renderAgentEmailDecisionHtml({
+          title: "Corrupt approval link",
+          badge: "ERROR",
+          isError: true,
+          summary: "Could not parse approval record.",
+          details: [],
+          origin: url.origin,
+        }),
+        { status: 400, headers: htmlHeaders },
+      );
+    }
+    const rbac = await loadRbacState(env);
+    const result = await decidePendingAgentGrantByGrantId({
+      env,
+      rbac,
+      kv,
+      grantId: emailRec.grant_id,
+      decision,
+      approverEmail: emailRec.approver_email,
+      nowSec,
+      nowIso,
+    });
+    if (!result.found || !result.ok) {
+      return new Response(
+        renderAgentEmailDecisionHtml({
+          title: result.error || "Request already decided",
+          badge: "NOT PENDING",
+          isError: true,
+          summary: "This agent request was already approved, denied, or expired.",
+          details: [
+            ["Agent", emailRec.agent_name],
+            ["Channel", `#${emailRec.channel}`],
+            ["Code", emailRec.verify_code],
+          ],
+          origin: url.origin,
+        }),
+        { status: result.statusCode || 409, headers: htmlHeaders },
+      );
+    }
+    const approved = decision === "approve";
+    return new Response(
+      renderAgentEmailDecisionHtml({
+        title: approved ? `Approved ${emailRec.agent_name}` : `Denied ${emailRec.agent_name}`,
+        badge: approved ? "APPROVED · 1-CLICK" : "DENIED",
+        isError: !approved,
+        summary: approved
+          ? "The agent's poll call has been unlocked with a scoped Bearer token for dialtone.earth & Dialtone Graph. You can close this tab."
+          : "The agent join request was denied and no token was issued.",
+        details: [
+          ["Agent", emailRec.agent_name],
+          ["Channel", `#${emailRec.channel}`],
+          ["Role", emailRec.role],
+          ["Verify Code", emailRec.verify_code],
+          ["Approver", emailRec.approver_email],
+          ["Expires", result.expires_at || "—"],
+        ],
+        origin: url.origin,
+      }),
+      { status: 200, headers: htmlHeaders },
+    );
+  }
 
   // 1. Public discovery spec: GET /api/agent/spec.json
   if ((path === "/api/agent/spec.json" || path === "/api/agent") && (request.method === "GET" || request.method === "HEAD")) {
@@ -1987,11 +2201,11 @@ export async function handleAgentAuthRoute(opts: {
     const roleLabel = loopRole || "custom";
     const repoSummary = reqRepos.length > 0 ? reqRepos.join(", ") : "all repos";
 
-    // Notify superuser via Dialtone iOS push notification (appears in iOS Approvals panel & notification actions).
+    // Notify superuser via Dialtone iOS push notification AND 1-click approval email.
+    const owner = getOwnerEmail(env);
     let pushSent = 0;
     let pushAttempted = 0;
     try {
-      const owner = getOwnerEmail(env);
       const pushRes = await sendApprovalPushToEmails({
         env,
         emails: [owner],
@@ -2016,6 +2230,74 @@ export async function handleAgentAuthRoute(opts: {
       // Non-fatal push failure
     }
 
+    let emailSent = false;
+    try {
+      const emailToken = randomTokenHex(24);
+      const emailTokenHash = await sha256HexString(emailToken);
+      const emailRec: AgentEmailApproveRecord = {
+        grant_id: grantId,
+        session_id: sessionId,
+        approver_email: owner,
+        agent_name: agentName,
+        channel,
+        role: roleLabel,
+        verify_code: verifyCode,
+        created_at: nowIso,
+      };
+      await kv.put(`${AGENT_EMAIL_APPROVE_PREFIX}${emailTokenHash}`, JSON.stringify(emailRec), {
+        expirationTtl: pendingWindowSec,
+      });
+      const emailApproveUrl = `${url.origin}/api/agent/auth/email-decide?token=${encodeURIComponent(emailToken)}&decision=approve`;
+      const emailDenyUrl = `${url.origin}/api/agent/auth/email-decide?token=${encodeURIComponent(emailToken)}&decision=deny`;
+      const fromEmail = (env.MAGIC_LINK_FROM || `auth@${host}`).trim();
+      const ttlMin = Math.max(1, Math.round(ttlSec / 60));
+      const emailPayload: SendEmailPayload = {
+        from: { email: fromEmail, name: "dialtone.earth" },
+        to: owner,
+        subject: `Approve ${agentName} on #${channel} (1-click · code ${verifyCode})`,
+        text: [
+          `1-Click Agent Approval on ${host}`,
+          ``,
+          `Agent:       ${rec.principal}`,
+          `Channel:     #${channel}`,
+          `Role:        ${roleLabel} (${repoSummary})`,
+          `Verify Code: ${verifyCode}`,
+          `TTL:         ${ttlMin} min`,
+          `Reason:      ${rec.reason}`,
+          ``,
+          `APPROVE (1 CLICK):`,
+          emailApproveUrl,
+          ``,
+          `DENY:`,
+          emailDenyUrl,
+          ``,
+          `Expires in 15 minutes. You can also approve inside the Dialtone iOS app (AUTH tab).`,
+        ].join("\n"),
+        html: renderAgentApprovalEmailHtml({
+          host,
+          agentName,
+          principal: rec.principal,
+          channel,
+          roleLabel,
+          repoSummary,
+          ttlMin,
+          verifyCode,
+          reason: rec.reason,
+          approveUrl: emailApproveUrl,
+          denyUrl: emailDenyUrl,
+        }),
+      };
+      if (opts.sendEmail) {
+        await opts.sendEmail(emailPayload);
+        emailSent = true;
+      } else if (env.SEND_EMAIL) {
+        await env.SEND_EMAIL.send(emailPayload);
+        emailSent = true;
+      }
+    } catch {
+      // Non-fatal email failure
+    }
+
     await appendChannelLogEntries(
       kv,
       channel,
@@ -2027,7 +2309,7 @@ export async function handleAgentAuthRoute(opts: {
           plugin: "auth",
           user: rec.principal,
           code: "AGENT_AUTH_REQUESTED",
-          message: `Pending LLM join request: ${rec.principal} role=${roleLabel} repos=[${repoSummary}] code=${verifyCode} (grant=${grantId}, push_sent=${pushSent})`,
+          message: `Pending LLM join request: ${rec.principal} role=${roleLabel} repos=[${repoSummary}] code=${verifyCode} (grant=${grantId}, push_sent=${pushSent}, email_sent=${emailSent})`,
         },
       ],
       { host: rec.node_id, plugin: "auth", user: rec.principal, nowIso },
@@ -2050,9 +2332,11 @@ export async function handleAgentAuthRoute(opts: {
         pending_expires_in_sec: pendingWindowSec,
         push_sent: pushSent,
         push_attempted: pushAttempted,
+        email_sent: emailSent,
         expanded_scopes: effectiveScopes,
         poll_url: `${url.origin}/api/agent/auth/poll`,
         mcp_url: `${url.origin}/mcp`,
+        graph_mcp_url: `${url.origin}/graph/mcp`,
         approve_url: `${url.origin}/api/agent/tokens/${sessionId}/approve`,
         admin_url: `${url.origin}/dialtone/admin`,
       },

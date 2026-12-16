@@ -233,6 +233,7 @@ export async function handleGatewayRequest(
       env,
       securityHeaders: SECURITY_HEADERS,
       fetchImpl,
+      sendEmail: deps.sendEmail,
       nowSec: deps.nowSec ? deps.nowSec() : undefined,
       onUpgradeRequested: async ({ actor, upgrade, pushSent, nowIso }) => {
         const kv = env.DIALTONE_AUTH_TOKENS;
