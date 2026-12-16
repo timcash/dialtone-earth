@@ -1038,8 +1038,9 @@ function renderGraphHtml(): string {
     a { color:#fff; text-decoration:none; border-bottom:1px solid var(--dim); }
     a:hover { border-bottom-color:#fff; }
     @media (max-width:900px) {
-      #hud-top { top:env(safe-area-inset-top, 8px); left:8px; right:8px; padding:7px 10px; gap:6px; }
-      #hud-top .title { font-size:11.5px; }
+      #hud-top { top:env(safe-area-inset-top, 6px); left:8px; right:8px; padding:6px 8px; gap:5px; }
+      #hud-top .title { font-size:11px; }
+      #stat-iroh { display:none; }
       #hud-bottom { display:none; }
       #hud-right {
         top:auto;
@@ -1277,9 +1278,9 @@ function renderGraphClientJs(): string {
     const isMobile = w <= 900;
     const rightMargin = isMobile ? 0 : 344;
     const cx = (w - rightMargin) * 0.5;
-    const cy = isMobile ? h * 0.31 : h * 0.51;
+    const cy = isMobile ? h * 0.35 : h * 0.51;
     const scale = isMobile
-      ? Math.min(w, h * 0.58) * 0.175
+      ? Math.min(w, h * 0.50) * 0.175
       : Math.min(w - rightMargin, h) * 0.165;
 
     // 1. Subtle orbital rings around the H3 Globe
