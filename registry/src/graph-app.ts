@@ -595,8 +595,8 @@ class DialtoneGraphScene {
 
     // Camera & OrbitControls (North-Up, matching main dialtone.earth globe)
     this.camera.up.set(0, 1, 0);
-    const camDist = 365;
-    const camLat = 21 * DEG_TO_RAD;
+    const camDist = 435;
+    const camLat = 20 * DEG_TO_RAD;
     const camAz = 34 * DEG_TO_RAD;
     this.camera.position.set(
       Math.cos(camLat) * Math.sin(camAz) * camDist,

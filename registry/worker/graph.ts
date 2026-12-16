@@ -1006,6 +1006,7 @@ function renderGraphHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <title>dialtone.earth/graph — R3 Cube · S2 H3 Globe · Collaborative DAG Shell</title>
   <style>
     :root { --bg:#000; --panel:rgba(10,10,11,0.88); --line:#27272a; --ink:#fff; --muted:#a1a1aa; --dim:#52525b; --err:#ef4444; }
@@ -1023,7 +1024,7 @@ function renderGraphHtml(): string {
     .hud { position:fixed; background:var(--panel); border:1px solid var(--line); backdrop-filter:blur(6px); padding:10px 12px; z-index:5; }
     #hud-top { top:12px; left:12px; right:356px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
     #hud-right { top:12px; right:12px; bottom:12px; width:332px; display:flex; flex-direction:column; gap:10px; overflow:hidden; }
-    #hud-scale { left:12px; bottom:56px; display:flex; align-items:center; gap:12px; padding:8px 12px; }
+    #hud-scale { left:12px; bottom:54px; display:flex; align-items:center; gap:12px; padding:8px 12px; }
     #xyz-triad { display:block; width:64px; height:64px; border:1px solid #18181b; background:rgba(0,0,0,0.55); flex:0 0 auto; }
     .scale-col { display:flex; flex-direction:column; gap:4px; }
     .scale-head { font-size:9.5px; letter-spacing:0.08em; color:var(--muted); text-transform:uppercase; }
@@ -1033,7 +1034,7 @@ function renderGraphHtml(): string {
     #scale-bar-text { font-size:10.5px; color:#fff; font-weight:700; white-space:nowrap; }
     .scale-legend { font-size:9.5px; color:var(--muted); display:flex; gap:10px; flex-wrap:wrap; }
     .scale-legend b { color:#fff; font-weight:600; }
-    #hud-bottom { left:12px; bottom:12px; right:356px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:11px; color:var(--muted); }
+    #hud-bottom { left:12px; bottom:12px; right:356px; padding:7px 12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:nowrap; overflow:hidden; white-space:nowrap; font-size:10.5px; color:var(--muted); }
     .title { font-weight:700; letter-spacing:0.06em; font-size:13px; }
     .pill { display:inline-block; border:1px solid var(--line); padding:2px 7px; font-size:10.5px; color:var(--muted); }
     .pill.on { border-color:#fff; color:#fff; }
