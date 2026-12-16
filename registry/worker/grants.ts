@@ -1461,7 +1461,7 @@ async function commitGrantDecision(opts: {
     if (!obj) {
       return { ok: false, statusCode: 404, error: `Vault blob for '${service}' not found in R2` };
     }
-    let rawBytes = new Uint8Array(await obj.arrayBuffer());
+    let rawBytes: Uint8Array = new Uint8Array(await obj.arrayBuffer());
     const metaRaw = await kv.get(`${VAULT_META_PREFIX}${service}`);
     if (metaRaw) {
       try {

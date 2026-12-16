@@ -17,6 +17,7 @@ import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
 import { handleDocsRoute } from "./docs.ts";
 import { handleEnrollRoute } from "./enroll.ts";
 import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
+import { handleGraphRoute } from "./graph.ts";
 import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
@@ -155,6 +156,18 @@ export async function handleGatewayRequest(
   });
   if (docsResp) {
     return docsResp;
+  }
+
+  if (url.pathname === "/graph" || url.pathname.startsWith("/graph/")) {
+    const graphResp = await handleGraphRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (graphResp) {
+      return graphResp;
+    }
   }
 
   if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
