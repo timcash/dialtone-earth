@@ -794,6 +794,38 @@ async function resolveGraphPrincipal(
     }
   }
 
+  // 1b) Approved Dialtone Agent Bearer token (`dtagent_...`, approved via Dialtone iOS app or email)
+  if (rawTok && rawTok.startsWith("dtagent_")) {
+    try {
+      const ag = await verifyAgentBearerToken(request, env, nowSec);
+      if (ag.valid) {
+        const scopes = ag.effective_scopes || [];
+        const isPlanOnly =
+          (ag.tags || []).includes("planning") &&
+          !scopes.some((s) => s.startsWith("code:write") || s.startsWith("graph:write") || s === "*");
+        const perm: GraphPerm = isPlanOnly ? "read" : "write";
+        return {
+          principal: {
+            id: ag.principal || `agent:${ag.agent_name}`,
+            label: `${ag.agent_name} (Approved #${ag.channel || "metal"})`,
+            grants: [
+              { nodeId: 4, perm },
+              { nodeId: 14, perm },
+              { nodeId: 73, perm },
+              { nodeId: 123, perm },
+            ],
+            createdAt: nowIso(nowSec),
+            lastSeenAt: nowIso(nowSec),
+            transport: "dtagent-approved",
+          },
+          via: "dialtone_agent_bearer",
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   // 2) Owner fallback (so Tim's browser & CLI automatically have root admin on /graph)
   const owner = await isOwnerRequest(request, env, host, nowSec);
   if (owner.isOwner) {
@@ -2054,6 +2086,9 @@ export async function handleGraphRoute(opts: {
       updatedBy: principal!.id,
       updatedAt: nowIso(nowSec),
     };
+    if (!state.principals[principal!.id]) {
+      state.principals[principal!.id] = principal!;
+    }
     state.nodes.push(node);
     state.events.push({
       id: `evt-${randomHex(6)}`,
@@ -2350,6 +2385,9 @@ export async function handleGraphRoute(opts: {
           updatedBy: principal.id,
           updatedAt: nowIso(nowSec),
         };
+        if (!state.principals[principal.id]) {
+          state.principals[principal.id] = principal;
+        }
         state.nodes.push(node);
         state.events.push({
           id: `evt-${randomHex(6)}`,
