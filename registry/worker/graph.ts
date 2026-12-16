@@ -1006,16 +1006,33 @@ function renderGraphHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <title>dialtone.earth/graph — H3 Globe & Distributed DAG</title>
+  <title>dialtone.earth/graph — R3 Cube · S2 H3 Globe · Collaborative DAG Shell</title>
   <style>
     :root { --bg:#000; --panel:rgba(10,10,11,0.88); --line:#27272a; --ink:#fff; --muted:#a1a1aa; --dim:#52525b; --err:#ef4444; }
     * { box-sizing:border-box; margin:0; padding:0; }
     html,body { width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--ink); font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; }
-    #stage { position:fixed; inset:0; width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
+    #stage { position:fixed; inset:0; width:100%; height:100%; cursor:grab; touch-action:none; }
     #stage:active { cursor:grabbing; }
-    .hud { position:fixed; background:var(--panel); border:1px solid var(--line); backdrop-filter:blur(6px); padding:10px 12px; }
-    #hud-top { top:12px; left:12px; right:356px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    #labels { position:fixed; inset:0; pointer-events:none; overflow:hidden; z-index:2; }
+    .axis-lbl { position:absolute; top:0; left:0; font-size:10px; letter-spacing:0.06em; color:#71717a; pointer-events:none; user-select:none; white-space:nowrap; }
+    .axis-lbl.hi { color:#fff; font-weight:700; text-shadow:0 0 6px rgba(0,0,0,0.95); }
+    .node-lbl { position:absolute; top:0; left:0; pointer-events:auto; background:rgba(0,0,0,0.68); border:1px solid #27272a; color:#d4d4d8; padding:1px 5px; font:10px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:nowrap; cursor:pointer; }
+    .node-lbl.rw { color:#fff; border-color:#52525b; }
+    .node-lbl.locked { color:#71717a; border-color:#18181b; }
+    .node-lbl.sel { background:#fff; color:#000; border-color:#fff; font-weight:700; z-index:4; }
+    .hud { position:fixed; background:var(--panel); border:1px solid var(--line); backdrop-filter:blur(6px); padding:10px 12px; z-index:5; }
+    #hud-top { top:12px; left:12px; right:356px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
     #hud-right { top:12px; right:12px; bottom:12px; width:332px; display:flex; flex-direction:column; gap:10px; overflow:hidden; }
+    #hud-scale { left:12px; bottom:56px; display:flex; align-items:center; gap:12px; padding:8px 12px; }
+    #xyz-triad { display:block; width:64px; height:64px; border:1px solid #18181b; background:rgba(0,0,0,0.55); flex:0 0 auto; }
+    .scale-col { display:flex; flex-direction:column; gap:4px; }
+    .scale-head { font-size:9.5px; letter-spacing:0.08em; color:var(--muted); text-transform:uppercase; }
+    .scale-bar-row { display:flex; align-items:center; gap:8px; }
+    #scale-bar-fill { width:100px; height:7px; border-left:1.5px solid #fff; border-right:1.5px solid #fff; border-bottom:1.5px solid #fff; position:relative; }
+    #scale-bar-fill::after { content:""; position:absolute; left:50%; bottom:0; width:1px; height:4px; background:#a1a1aa; }
+    #scale-bar-text { font-size:10.5px; color:#fff; font-weight:700; white-space:nowrap; }
+    .scale-legend { font-size:9.5px; color:var(--muted); display:flex; gap:10px; flex-wrap:wrap; }
+    .scale-legend b { color:#fff; font-weight:600; }
     #hud-bottom { left:12px; bottom:12px; right:356px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:11px; color:var(--muted); }
     .title { font-weight:700; letter-spacing:0.06em; font-size:13px; }
     .pill { display:inline-block; border:1px solid var(--line); padding:2px 7px; font-size:10.5px; color:var(--muted); }
@@ -1042,6 +1059,9 @@ function renderGraphHtml(): string {
       #hud-top .title { font-size:11px; }
       #stat-iroh { display:none; }
       #hud-bottom { display:none; }
+      #hud-scale { left:8px; bottom:calc(40vh + 6px); bottom:calc(40dvh + 6px); padding:5px 8px; gap:8px; }
+      #xyz-triad { width:42px; height:42px; }
+      .scale-legend { display:none; }
       #hud-right {
         top:auto;
         left:0;
@@ -1064,20 +1084,39 @@ function renderGraphHtml(): string {
   </style>
 </head>
 <body>
-  <canvas id="stage"></canvas>
+  <div id="stage"></div>
+  <div id="labels"></div>
   <header id="hud-top" class="hud">
     <div>
       <span class="title">DIALTONE.EARTH / GRAPH</span>
       <span id="stat-nodes" class="pill">0 NODES</span>
-      <span id="stat-iroh" class="pill on">IROH QUIC · H3 GLOBE</span>
+      <span id="stat-iroh" class="pill on">R3 · S2 H3 EARTH · S2 GRAPH SHELL</span>
     </div>
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-      <label style="color:var(--muted);font-size:10.5px">ACL VIEW:</label>
+      <label style="color:var(--muted);font-size:10.5px">ACL:</label>
       <select id="acl-principal"></select>
+      <button id="btn-r3">R3: ON</button>
+      <button id="btn-shell">S2 H3: ON</button>
       <button id="btn-spin">SPIN: ON</button>
       <a class="pill" href="/graph/readme">README / MCP</a>
     </div>
   </header>
+
+  <section id="hud-scale" class="hud" aria-label="R3 XYZ orientation and metric scale bar">
+    <canvas id="xyz-triad" width="64" height="64"></canvas>
+    <div class="scale-col">
+      <div class="scale-head">R3 SCALE BAR · XYZ FRAME</div>
+      <div class="scale-bar-row">
+        <div id="scale-bar-fill"></div>
+        <span id="scale-bar-text">5,000 km (0.78 R⊕)</span>
+      </div>
+      <div class="scale-legend">
+        <span><b>R3 CUBE</b> ±12,232 km</span>
+        <span><b>S2 EARTH</b> H3 Land/Ocean R=6,371 km</span>
+        <span><b>S2 GRAPH</b> Single Shell R=9,429 km</span>
+      </div>
+    </div>
+  </section>
 
   <aside id="hud-right" class="hud">
     <div>
@@ -1110,10 +1149,10 @@ function renderGraphHtml(): string {
   </aside>
 
   <footer id="hud-bottom" class="hud">
-    <span>Drag to orbit H3 Earth Globe + DAG · Click any node to inspect subtree RBAC, blobs, code &amp; MCP</span>
+    <span>Drag to orbit R3 cube + S2 H3 Earth + concentric S2 Graph Shell · Scroll to zoom · Click any node to inspect subtree RBAC</span>
     <span id="sync-meta">syncing...</span>
   </footer>
-  <script src="/graph/app.js"></script>
+  <script type="module" src="/graph-app.js"></script>
 </body>
 </html>`;
 }

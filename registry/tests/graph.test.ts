@@ -113,20 +113,23 @@ test("checkNodeAccess enforces hierarchical DAG subtree inheritance for user:14"
   }
 });
 
-test("/graph UI serves minimal monochrome HTML + H3 Globe script (CSP script-src self)", async () => {
+test("/graph UI serves monochrome R3 + S2 H3 Globe + S2 Graph Shell HTML (CSP script-src self)", async () => {
   const env = makeMemoryEnv();
   const rHtml = await handleGatewayRequest(new Request("https://dialtone.earth/graph"), env);
   assert.equal(rHtml.status, 200);
   const html = await rHtml.text();
   assert.match(html, /DIALTONE\.EARTH \/ GRAPH/);
-  assert.match(html, /<script src="\/graph\/app\.js"><\/script>/);
+  assert.match(html, /<script type="module" src="\/graph-app\.js"><\/script>/);
+  assert.match(html, /id="xyz-triad"/);
+  assert.match(html, /id="scale-bar-fill"/);
+  assert.match(html, /S2 GRAPH/);
   assert.match(rHtml.headers.get("Content-Security-Policy") || "", /script-src 'self'/);
 
   const rJs = await handleGatewayRequest(new Request("https://dialtone.earth/graph/app.js"), env);
   assert.equal(rJs.status, 200);
   const js = await rJs.text();
   assert.match(js, /H3_LAND/);
-  assert.ok(js.length > 5000, "embedded H3 land hexes + canvas renderer present");
+  assert.ok(js.length > 5000, "fallback H3 land hexes + canvas renderer present");
 });
 
 test("1-time invite auto-authenticates via /graph/readme, burns on first use, and gates REST + Blobs + MCP by DAG ACL", async () => {

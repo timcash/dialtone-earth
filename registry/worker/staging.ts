@@ -105,6 +105,7 @@ export async function handleStagingRoute({
     url.pathname === "/favicon.ico" ||
     url.pathname === "/land.h3.json" ||
     url.pathname === "/auth-globe.js" ||
+    url.pathname === "/graph-app.js" ||
     url.pathname.startsWith("/assets/");
   if (
     isPublicAuthAsset &&
