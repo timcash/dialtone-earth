@@ -394,32 +394,27 @@ export async function loadRbacState(env: RbacEnv): Promise<RbacState> {
         };
       }
     }
-    // Always keep owner guaranteed in superuser & test channels so owner can never be locked out.
+    // Always keep primary owner (timcash@gmail.com) guaranteed as superuser/admin on ALL channels
+    // (including dialtone, test, metal, and every newly created channel) so owner can never be locked out.
     const owner = getOwnerEmail(env);
     const superCh = channels[SUPERUSER_CHANNEL] || fallback.channels[SUPERUSER_CHANNEL];
-    superCh.members = {
-      ...(superCh.members || {}),
-      [owner]: {
-        email: owner,
-        role: "admin",
-        test_access: true,
-        added_by: superCh.members?.[owner]?.added_by || "system",
-        updated_at: superCh.members?.[owner]?.updated_at || fallback.channels[SUPERUSER_CHANNEL].updated_at,
-      },
-    };
     channels[SUPERUSER_CHANNEL] = superCh;
     const testCh = channels[TEST_CHANNEL] || fallback.channels[TEST_CHANNEL];
-    testCh.members = {
-      ...(testCh.members || {}),
-      [owner]: {
-        email: owner,
-        role: "admin",
-        test_access: true,
-        added_by: testCh.members?.[owner]?.added_by || "system",
-        updated_at: testCh.members?.[owner]?.updated_at || fallback.channels[TEST_CHANNEL].updated_at,
-      },
-    };
     channels[TEST_CHANNEL] = testCh;
+    for (const slug of Object.keys(channels)) {
+      const ch = channels[slug];
+      if (!ch) continue;
+      ch.members = {
+        ...(ch.members || {}),
+        [owner]: {
+          email: owner,
+          role: "admin",
+          ...(slug === SUPERUSER_CHANNEL || slug === TEST_CHANNEL ? { test_access: true } : {}),
+          added_by: ch.members?.[owner]?.added_by || "system",
+          updated_at: ch.members?.[owner]?.updated_at || ch.updated_at || fallback.channels[SUPERUSER_CHANNEL].updated_at,
+        },
+      };
+    }
     // Ensure metal has default video & robot-chat authorized if not explicitly populated yet.
     const metalCh = channels.metal || fallback.channels.metal;
     if (!metalCh.authorized_plugins || Object.keys(metalCh.authorized_plugins).length === 0) {

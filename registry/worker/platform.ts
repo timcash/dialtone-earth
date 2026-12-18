@@ -2308,12 +2308,19 @@ export async function handlePlatformRoute({
         if (rawAdminEmail && !isValidEmail(adminEmail)) {
           return jsonResp({ error: `Invalid channel admin email: ${rawAdminEmail}` }, 400, securityHeaders);
         }
+        const primaryOwner = getOwnerEmail(env);
         let changed = false;
         if (!rbac.channels[newSlug]) {
           rbac.channels[newSlug] = {
             slug: newSlug,
             label: String(body.label || `${newSlug} channel`).trim().slice(0, 80),
             members: {
+              [primaryOwner]: {
+                email: primaryOwner,
+                role: "admin",
+                added_by: "system",
+                updated_at: nowIso,
+              },
               [ident.email]: {
                 email: ident.email,
                 role: "admin",
@@ -2324,10 +2331,22 @@ export async function handlePlatformRoute({
             updated_at: nowIso,
           };
           changed = true;
-        } else if (body.label && String(body.label).trim()) {
-          rbac.channels[newSlug].label = String(body.label).trim().slice(0, 80);
-          rbac.channels[newSlug].updated_at = nowIso;
-          changed = true;
+        } else {
+          if (body.label && String(body.label).trim()) {
+            rbac.channels[newSlug].label = String(body.label).trim().slice(0, 80);
+            rbac.channels[newSlug].updated_at = nowIso;
+            changed = true;
+          }
+          if (rbac.channels[newSlug].members[primaryOwner]?.role !== "admin") {
+            rbac.channels[newSlug].members[primaryOwner] = {
+              email: primaryOwner,
+              role: "admin",
+              added_by: "system",
+              updated_at: nowIso,
+            };
+            rbac.channels[newSlug].updated_at = nowIso;
+            changed = true;
+          }
         }
         if (adminEmail) {
           rbac.channels[newSlug].members[adminEmail] = {
@@ -2366,6 +2385,13 @@ export async function handlePlatformRoute({
         if (!isValidEmail(memberEmail) || !isValidRole(role)) {
           return jsonResp({ error: "Valid email and role (admin|editor|viewer) required" }, 400, securityHeaders);
         }
+        if (memberEmail === getOwnerEmail(env) && role !== "admin") {
+          return jsonResp(
+            { error: `Cannot demote primary superuser ${getOwnerEmail(env)} on /${targetSlug}` },
+            400,
+            securityHeaders,
+          );
+        }
         ch.members[memberEmail] = {
           email: memberEmail,
           role: role as RbacRole,
@@ -2382,8 +2408,12 @@ export async function handlePlatformRoute({
         if (!memberEmail) {
           return jsonResp({ error: "email query param required" }, 400, securityHeaders);
         }
-        if (targetSlug === SUPERUSER_CHANNEL && memberEmail === getOwnerEmail(env)) {
-          return jsonResp({ error: "Cannot remove primary OWNER_EMAIL from /dialtone/admin" }, 400, securityHeaders);
+        if (memberEmail === getOwnerEmail(env)) {
+          return jsonResp(
+            { error: `Cannot remove primary superuser ${getOwnerEmail(env)} from /${targetSlug}` },
+            400,
+            securityHeaders,
+          );
         }
         delete ch.members[memberEmail];
         ch.updated_at = nowIso;

@@ -255,6 +255,26 @@ test("Superuser creates channel + per-channel admin + global plugin pages; chann
     assert.equal(resp.status, 403, `Expected 403 for alice on ${method} ${url}, got ${resp.status}`);
   }
 
+  // 5b. Primary superuser (timcash@gmail.com) is permanent admin on every created channel and cannot be removed or demoted.
+  const delOwnerOnFactory = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/admin/factory/members?email=timcash%40gmail.com", {
+      method: "DELETE",
+      headers: aliceAuth,
+    }),
+    env,
+  );
+  assert.equal(delOwnerOnFactory.status, 400);
+
+  const demoteOwnerOnFactory = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/admin/factory/members", {
+      method: "POST",
+      headers: { ...aliceAuth, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "timcash@gmail.com", role: "viewer" }),
+    }),
+    env,
+  );
+  assert.equal(demoteOwnerOnFactory.status, 400);
+
   // 6. Superuser deletes `lidar` plugin page cleanly.
   const delPlugin = await handleGatewayRequest(
     new Request("https://dialtone.earth/api/admin/dialtone/plugins?name=lidar", {
