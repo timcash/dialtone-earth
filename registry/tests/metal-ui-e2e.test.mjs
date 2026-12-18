@@ -309,6 +309,8 @@ test("metal-globe-h3-arcs: globe overlays are 100% query-driven with zero cloud 
   assert.ok(!materialsTs.includes("createHudAtmosphereMaterial"), "fake atmosphere halo must be removed");
   assert.ok(!globeTs.includes("createHudCloudMaterial"), "overview-globe must not render clouds");
   assert.ok(!globeTs.includes("addRelayMicroNode"), "overview-globe must not render fake relay micro-nodes");
+  assert.ok(globeTs.includes("UnifiedR3S2GraphLayer"), "overview-globe must render unified R3+S2+Graph layer");
+  assert.ok(globeTs.includes("getAllH3CellsAtRes(2)"), "overview-globe must render full-sphere H3 res-2 ocean partition");
   assert.ok(!geodataTs.includes("SIMULATED_GEOSPATIAL_CLUSTERS"), "fake H3 demo clusters must be removed");
   assert.ok(!geodataTs.includes("gridDisk"), "fake 1-ring H3 neighbor halos must be removed");
 

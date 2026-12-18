@@ -13,12 +13,17 @@ import {
   NODE_DOT_RADIUS_RATIO,
   nodeLoadColor,
 } from "./node-load";
+import {
+  buildH3WireframeGeometry,
+  EARTH_RADIUS,
+  getAllH3CellsAtRes,
+  UnifiedR3S2GraphLayer,
+} from "./r3s2-graph-layer";
 import type { NetworkNode } from "./types";
 
-const EARTH_RADIUS = 50;
 const DEG_TO_RAD = Math.PI / 180;
 const BASE_CAMERA_FOV = 34;
-const DEFAULT_CAMERA_DISTANCE = EARTH_RADIUS * 4.8;
+const DEFAULT_CAMERA_DISTANCE = EARTH_RADIUS * 7.6;
 const TRANSITION_MS = 1_400;
 const NODE_DOT_RADIUS = EARTH_RADIUS * NODE_DOT_RADIUS_RATIO;
 const NODE_RING_RADIUS = EARTH_RADIUS * (0.12 / 2.8);
@@ -94,7 +99,7 @@ async function loadLandCells(): Promise<string[]> {
 
 class OverviewGlobe {
   private readonly scene = new THREE.Scene();
-  private readonly camera = new THREE.PerspectiveCamera(BASE_CAMERA_FOV, 1, 0.05, 1000);
+  private readonly camera = new THREE.PerspectiveCamera(BASE_CAMERA_FOV, 1, 0.5, 2200);
   private readonly renderer = new THREE.WebGLRenderer({
     antialias: true,
     alpha: true,
@@ -104,6 +109,7 @@ class OverviewGlobe {
   private readonly globe = new THREE.Group();
   private readonly dynamicLayerGroup = new THREE.Group();
   private readonly hexLayer: HexLayer;
+  private readonly r3s2Layer: UnifiedR3S2GraphLayer;
   private geoOverlay: GeospatialH3Overlay | null = null;
   private readonly markers: MarkerVisual[] = [];
   private readonly arcs: ArcVisual[] = [];
@@ -151,7 +157,7 @@ class OverviewGlobe {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.setAttribute(
       "aria-label",
-      "Interactive H3 Earth globe",
+      "Interactive R3 Cube, S2 H3 Earth Globe, and Dialtone Graph Shell",
     );
     if (getComputedStyle(container).position === "static") {
       container.style.position = "relative";
@@ -169,8 +175,8 @@ class OverviewGlobe {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.055;
     this.controls.enablePan = false;
-    this.controls.minDistance = 118;
-    this.controls.maxDistance = 420;
+    this.controls.minDistance = 128;
+    this.controls.maxDistance = 640;
     // Clamp polar angle to ±78° so panning stays strictly North-Up without polar flip
     this.controls.minPolarAngle = 12 * DEG_TO_RAD;
     this.controls.maxPolarAngle = (180 - 12) * DEG_TO_RAD;
@@ -184,6 +190,16 @@ class OverviewGlobe {
     this.hexLayer = new HexLayer(landCells, EARTH_RADIUS);
     this.globe.add(this.hexLayer.group);
     this.globe.add(this.dynamicLayerGroup);
+
+    // Unified R3 cube + concentric S2 graph shell + live Dialtone Graph system
+    this.r3s2Layer = new UnifiedR3S2GraphLayer(
+      container,
+      this.renderer.domElement,
+      this.scene,
+      this.globe,
+      this.camera,
+      { showHud: !this.autoSpin },
+    );
 
     // Reticle ring highlighting any custom geolocation returned by the TS camera policy
     this.targetReticle = new THREE.LineLoop(
@@ -203,17 +219,23 @@ class OverviewGlobe {
     this.syncQueryLayers(initialLayers);
 
     // Keep Earth's polar axis strictly aligned with world +Y (North-Up)
+    const camAz = 34 * DEG_TO_RAD;
     if (this.autoSpin) {
       this.globe.rotation.set(0, -1.65, 0);
-      const dist = DEFAULT_CAMERA_DISTANCE * 0.92;
-      const latRad = 18 * DEG_TO_RAD;
-      this.camera.position.set(0, Math.sin(latRad) * dist, Math.cos(latRad) * dist);
-    } else {
-      const latRad = 16 * DEG_TO_RAD;
+      const dist = DEFAULT_CAMERA_DISTANCE * 0.96;
+      const latRad = 20 * DEG_TO_RAD;
       this.camera.position.set(
-        0,
+        Math.cos(latRad) * Math.sin(camAz) * dist,
+        Math.sin(latRad) * dist,
+        Math.cos(latRad) * Math.cos(camAz) * dist,
+      );
+    } else {
+      this.globe.rotation.set(0, -1.65, 0);
+      const latRad = 20 * DEG_TO_RAD;
+      this.camera.position.set(
+        Math.cos(latRad) * Math.sin(camAz) * DEFAULT_CAMERA_DISTANCE,
         Math.sin(latRad) * DEFAULT_CAMERA_DISTANCE,
-        Math.cos(latRad) * DEFAULT_CAMERA_DISTANCE,
+        Math.cos(latRad) * Math.cos(camAz) * DEFAULT_CAMERA_DISTANCE,
       );
     }
     this.camera.up.set(0, 1, 0);
@@ -310,7 +332,7 @@ class OverviewGlobe {
     const desiredCamDir = clampNorthUpDirection(worldDir, 78);
     const desiredDist =
       typeof target.distance === "number"
-        ? THREE.MathUtils.clamp(target.distance, 120, 380)
+        ? THREE.MathUtils.clamp(target.distance, 128, 600)
         : DEFAULT_CAMERA_DISTANCE;
 
     if (this.reducedMotion) {
@@ -340,7 +362,7 @@ class OverviewGlobe {
   resetNorthUp(): void {
     const uprightRot = extractUprightYawQuaternion(this.globe.quaternion);
     const curDir = this.camera.position.clone().normalize();
-    const curDist = THREE.MathUtils.clamp(this.camera.position.length(), 118, 420);
+    const curDist = THREE.MathUtils.clamp(this.camera.position.length(), 128, 640);
     const horiz = new THREE.Vector3(curDir.x, 0, curDir.z);
     if (horiz.lengthSq() < 1e-4) {
       horiz.set(0, 0, 1);
@@ -380,6 +402,7 @@ class OverviewGlobe {
     this.controls.removeEventListener("start", this.handleControlStart);
     this.controls.removeEventListener("end", this.handleControlEnd);
     this.controls.dispose();
+    this.r3s2Layer.dispose();
     this.clearDynamicLayers();
     this.hexLayer.dispose();
     this.scene.traverse((object) => {
@@ -463,35 +486,49 @@ class OverviewGlobe {
 
   private addEarth(): void {
     const sphereGeometry = new THREE.SphereGeometry(
-      EARTH_RADIUS,
+      EARTH_RADIUS * 0.996,
+      64,
       48,
-      36,
     );
     const earth = new THREE.Mesh(
       sphereGeometry,
       new THREE.MeshBasicMaterial({
-        colorWrite: false,
+        color: 0x06080c,
         polygonOffset: true,
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1,
       }),
     );
+    earth.renderOrder = 0;
     this.globe.add(earth);
 
     this.limbMaterial = createHudOutlineMaterial(1.6);
-    const limb = new THREE.Mesh(sphereGeometry, this.limbMaterial);
-    limb.scale.setScalar(1.002);
+    const limb = new THREE.Mesh(new THREE.SphereGeometry(EARTH_RADIUS, 48, 36), this.limbMaterial);
+    limb.scale.setScalar(1.003);
     this.globe.add(limb);
 
     const graticule = new THREE.LineSegments(
-      createGraticuleGeometry(EARTH_RADIUS * 1.002),
+      createGraticuleGeometry(EARTH_RADIUS * 1.0005),
       new THREE.LineBasicMaterial({
-        color: 0x474747,
+        color: 0x27272a,
+        transparent: true,
+        opacity: 0.4,
+      }),
+    );
+    this.globe.add(graticule);
+
+    // Full-sphere H3 resolution-2 ocean partitioning on the inner S2 Earth sphere
+    const oceanCellsRes2 = getAllH3CellsAtRes(2);
+    const oceanH3Lines = new THREE.LineSegments(
+      buildH3WireframeGeometry(oceanCellsRes2, EARTH_RADIUS * 1.001),
+      new THREE.LineBasicMaterial({
+        color: 0x27303d,
         transparent: true,
         opacity: 0.42,
       }),
     );
-    this.globe.add(graticule);
+    oceanH3Lines.renderOrder = 1;
+    this.globe.add(oceanH3Lines);
   }
 
   private addBundledPingArcs(layers: GlobeQueryLayers): void {
@@ -724,6 +761,7 @@ class OverviewGlobe {
     this.controls.update();
     this.updateNorthUpAndCompass(dtSec);
     this.renderer.render(this.scene, this.camera);
+    this.r3s2Layer.updateOverlays();
   };
 }
 
