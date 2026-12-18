@@ -893,7 +893,7 @@ test("GET /join + channel_join requested_keys sends Email + iOS pending approval
   );
   assert.equal(decideRes.status, 200);
   assert.equal(originCalls.length, 1);
-  assert.equal(originCalls[0].reqUrl, "http://127.0.0.1:8795/api/origin/invite?channel=metal&ttl=1h");
+  assert.equal(originCalls[0].reqUrl, "http://127.0.0.1:8795/api/origin/invite?channel=metal&ttl=10m");
   assert.equal(originCalls[0].auth, "Bearer mesh-origin-secret-token-9999");
 
   // 6. VM polls with PKCE verifier -> gets one-shot join_invite, then immediately purged
@@ -1041,6 +1041,95 @@ test("channel_join approval fails closed (HTTP 502, stays pending) if METAL_ORIG
   const pollJson = await pollOk.json();
   assert.equal(pollJson.status, "approved");
   assert.equal(pollJson.join_invite, fakeInvite);
+});
+
+test("channel_join approval retries stale 404 replica and sends signed HMAC approval headers", async () => {
+  const kv = makeKv();
+  const edSeed = crypto.randomBytes(32);
+  const fakeInvite = "dialtone-invite-v2:eyJjaGFubmVsIjoibWV0YWwiLCJyZXRyeSI6dHJ1ZX0";
+  let attempts = 0;
+  let capturedHeaders = null;
+  const env = {
+    OWNER_EMAIL: "timcash@gmail.com",
+    SESSION_SIGNING_KEY: "test-signing-key-retry-1234567890",
+    LIVE_CONTROL_TOKEN: "test-live-control-token-retry-1234",
+    GRANT_SIGNING_ED25519_SEED_B64: edSeed.toString("base64"),
+    DIALTONE_AUTH_TOKENS: kv,
+    MESH_ORIGIN_TOKEN: "mesh-origin-hmac-secret-9999",
+    METAL_ORIGIN: {
+      async fetch(_reqUrl, init) {
+        attempts++;
+        capturedHeaders = new Headers(init?.headers || {});
+        if (attempts === 1) {
+          return new Response(JSON.stringify({ error: "Route not allowlisted" }), {
+            status: 404,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Dialtone-Origin-Node": "vm-eu",
+            },
+          });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, invite: fakeInvite, origin_node: "vm-us" }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Dialtone-Origin-Node": "vm-us",
+            },
+          },
+        );
+      },
+    },
+  };
+  const deps = {
+    nowMs: () => 1_776_000_000_000,
+    sendEmail: async () => {},
+  };
+
+  const verifier = crypto.randomBytes(32).toString("hex");
+  const challenge = b64u(crypto.createHash("sha256").update(verifier).digest());
+  const reqRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: "e".repeat(64),
+        node_name: "retry-agent-1",
+        channel: "metal",
+        grant_type: "channel_join",
+        scope: "channel:metal",
+        ttl_sec: 86400,
+        code_challenge: challenge,
+      }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(reqRes.status, 200);
+  const reqData = await reqRes.json();
+
+  const decideRes = await handleGatewayRequest(
+    new Request("https://dialtone.earth/api/grants/decide", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LIVE_CONTROL_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ grant_id: reqData.grant_id, decision: "approve" }),
+    }),
+    env,
+    deps,
+  );
+  assert.equal(decideRes.status, 200);
+  assert.equal(attempts, 2);
+  assert.equal(capturedHeaders.get("x-dialtone-grant-id"), reqData.grant_id);
+  assert.equal(capturedHeaders.get("x-dialtone-approver"), "timcash@gmail.com");
+  assert.equal(capturedHeaders.get("x-dialtone-target-node"), "e".repeat(64));
+  const sig = capturedHeaders.get("x-dialtone-invite-sig") || "";
+  assert.match(sig, /^[a-f0-9]{64}$/);
+  const leaseRaw = await kv.get(`channel_lease:metal:${"e".repeat(64)}`);
+  assert.ok(leaseRaw, "expected channel_lease KV entry to be written");
 });
 
 

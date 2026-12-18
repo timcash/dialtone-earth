@@ -1481,26 +1481,97 @@ async function commitGrantDecision(opts: {
   } else if (rec.grant_type === "channel_join" && env.METAL_ORIGIN) {
     try {
       const originBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
-      const ttlParam =
-        rec.ttl_sec >= 48 * 3600
-          ? "48h"
-          : rec.ttl_sec >= 24 * 3600
-            ? "24h"
-            : rec.ttl_sec >= 12 * 3600
-              ? "12h"
-              : rec.ttl_sec >= 2 * 3600
-                ? "2h"
-                : "1h";
-      const headers = new Headers({ Accept: "application/json" });
+      // Always mint a short-lived 10m join ticket; membership lease duration (rec.ttl_sec)
+      // is tracked separately in KV so a leaked invite cannot be reused for days.
+      const ttlParam = "10m";
+      const targetNode = (rec.node_id || rec.node_name || "").trim();
+      const inviteTs = String(nowSec);
+      const headers = new Headers({
+        Accept: "application/json",
+        "X-Dialtone-Grant-Id": rec.grant_id,
+        "X-Dialtone-Approver": approver,
+        "X-Dialtone-Target-Node": targetNode,
+        "X-Dialtone-Invite-Ts": inviteTs,
+      });
       if (env.MESH_ORIGIN_TOKEN) {
         headers.set("Authorization", `Bearer ${env.MESH_ORIGIN_TOKEN}`);
+        const enc = new TextEncoder();
+        const hmacKey = await crypto.subtle.importKey(
+          "raw",
+          enc.encode(env.MESH_ORIGIN_TOKEN),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"],
+        );
+        const sigPayload = `${inviteTs}:${rec.grant_id}:${rec.channel}:${targetNode}:${approver}`;
+        const sigBuf = await crypto.subtle.sign("HMAC", hmacKey, enc.encode(sigPayload));
+        const sigHex = Array.from(new Uint8Array(sigBuf))
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+        headers.set("X-Dialtone-Invite-Sig", sigHex);
       }
-      const invRes = await env.METAL_ORIGIN.fetch(
-        `${originBase}/api/origin/invite?channel=${encodeURIComponent(rec.channel)}&ttl=${encodeURIComponent(ttlParam)}`,
-        { method: "GET", headers },
-      );
+
+      const inviteUrl = `${originBase}/api/origin/invite?channel=${encodeURIComponent(rec.channel)}&ttl=${encodeURIComponent(ttlParam)}`;
+      const maxAttempts = 3;
+      let invRes: Response | null = null;
+      let lastErrMsg = "";
+      let lastOriginNode = "";
+      let lastStatus = 0;
+      let lastErrBody = "";
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const resp = await env.METAL_ORIGIN.fetch(inviteUrl, { method: "GET", headers });
+          lastOriginNode = resp.headers.get("X-Dialtone-Origin-Node") || lastOriginNode;
+          if (resp.ok) {
+            invRes = resp;
+            break;
+          }
+          lastStatus = resp.status;
+          lastErrBody = await resp.text().catch(() => "");
+          // Retry on 404 (stale replica allowlist) or 5xx (restarting replica)
+          if (resp.status !== 404 && resp.status < 500) {
+            invRes = resp;
+            break;
+          }
+        } catch (fetchErr) {
+          lastErrMsg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+        }
+      }
+
+      if (!invRes) {
+        await addPendingGrantId(kv, rec.grant_id);
+        const replicaTag = lastOriginNode ? ` (replica=${lastOriginNode})` : "";
+        const errDetail = lastStatus
+          ? `HTTP ${lastStatus}${replicaTag}: ${lastErrBody.slice(0, 180) || "no details"}`
+          : `${lastErrMsg || "bridge unreachable"}${replicaTag}`;
+        await appendChannelLogEntries(
+          kv,
+          rec.channel,
+          [
+            {
+              level: "error",
+              kind: "error",
+              host: lastOriginNode || rec.node_name || "worker-edge",
+              plugin: "grants",
+              user: approver,
+              code: lastStatus ? "GRANT_INVITE_ERROR" : "GRANT_INVITE_UNREACHABLE",
+              http_status: lastStatus || 502,
+              message: `Origin invite mint failed after ${maxAttempts} attempts for ${rec.node_name} joining #${rec.channel}${replicaTag}`,
+              detail: errDetail,
+            },
+          ],
+          { nowIso },
+        );
+        return {
+          ok: false,
+          statusCode: 502,
+          error: `Origin invite mint failed${replicaTag}: ${errDetail}`,
+        };
+      }
+
       if (!invRes.ok) {
-        const errBody = await invRes.text().catch(() => "");
+        const replicaTag = lastOriginNode ? ` (replica=${lastOriginNode})` : "";
         await addPendingGrantId(kv, rec.grant_id);
         await appendChannelLogEntries(
           kv,
@@ -1509,13 +1580,13 @@ async function commitGrantDecision(opts: {
             {
               level: "error",
               kind: "error",
-              host: rec.node_name || "worker-edge",
+              host: lastOriginNode || rec.node_name || "worker-edge",
               plugin: "grants",
               user: approver,
               code: "GRANT_INVITE_ERROR",
               http_status: invRes.status,
-              message: `Origin invite mint failed (HTTP ${invRes.status}) for ${rec.node_name} joining #${rec.channel}`,
-              detail: errBody.slice(0, 180) || undefined,
+              message: `Origin invite mint failed (HTTP ${invRes.status}) for ${rec.node_name} joining #${rec.channel}${replicaTag}`,
+              detail: lastErrBody.slice(0, 180) || undefined,
             },
           ],
           { nowIso },
@@ -1523,10 +1594,15 @@ async function commitGrantDecision(opts: {
         return {
           ok: false,
           statusCode: 502,
-          error: `Origin invite mint failed (HTTP ${invRes.status}): ${errBody.slice(0, 180) || "no details"}`,
+          error: `Origin invite mint failed (HTTP ${invRes.status})${replicaTag}: ${lastErrBody.slice(0, 180) || "no details"}`,
         };
       }
-      const invData = (await invRes.json()) as { invite?: string; token?: string; expires_at_unix?: number };
+      const invData = (await invRes.json()) as {
+        invite?: string;
+        token?: string;
+        expires_at_unix?: number;
+        origin_node?: string;
+      };
       const inviteStr = String(invData.invite || invData.token || "").trim();
       if (!inviteStr.startsWith("dialtone-invite-v2:")) {
         await addPendingGrantId(kv, rec.grant_id);
@@ -1537,7 +1613,7 @@ async function commitGrantDecision(opts: {
             {
               level: "error",
               kind: "error",
-              host: rec.node_name || "worker-edge",
+              host: invData.origin_node || lastOriginNode || rec.node_name || "worker-edge",
               plugin: "grants",
               user: approver,
               code: "GRANT_INVITE_INVALID",
@@ -1568,6 +1644,23 @@ async function commitGrantDecision(opts: {
         rec.sealed_payload_b64 = b64Encode(sealed);
       } else {
         rec.join_invite = inviteStr;
+      }
+      if (rec.node_id) {
+        await kv.put(
+          `channel_lease:${rec.channel}:${rec.node_id}`,
+          JSON.stringify({
+            grant_id: rec.grant_id,
+            node_id: rec.node_id,
+            node_name: rec.node_name,
+            channel: rec.channel,
+            approved_by: approver,
+            approved_at: nowIso,
+            ttl_sec: rec.ttl_sec,
+            expires_at: rec.expires_at,
+            origin_node: invData.origin_node || lastOriginNode || null,
+          }),
+          { expirationTtl: Math.max(3600, rec.ttl_sec + 86400) },
+        );
       }
     } catch (err) {
       await addPendingGrantId(kv, rec.grant_id);

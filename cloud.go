@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,10 +112,17 @@ type CloudServerConfig struct {
 	DiagRunnerFunc  func(ctx context.Context) (*DiagLoopReport, error)
 }
 
+const (
+	cloudOriginMaxInviteTTLSecs      int64 = 600 // Hard 10-minute cap for join tickets
+	cloudOriginInviteRateLimitPerMin       = 10  // Max minted invites per minute per replica
+	cloudOriginInviteSigMaxSkewSecs  int64 = 120 // Max clock skew for Worker HMAC approval context
+)
+
 type cloudOriginServer struct {
-	cfg        CloudServerConfig
-	httpClient *http.Client
-	runnerNode string
+	cfg         CloudServerConfig
+	httpClient  *http.Client
+	runnerNode  string
+	buildSHA256 string
 
 	mu        sync.Mutex
 	running   bool
@@ -120,6 +131,9 @@ type cloudOriginServer struct {
 
 	videoMu    sync.Mutex
 	videoCache map[string]cachedVideoResponse
+
+	inviteRateMu     sync.Mutex
+	inviteTimestamps []time.Time
 }
 
 func runCloud(args []string, stdout, stderr io.Writer) error {
@@ -344,15 +358,56 @@ func newCloudOriginServer(cfg CloudServerConfig) (*cloudOriginServer, error) {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
 	s := &cloudOriginServer{
-		cfg:        cfg,
-		httpClient: client,
-		runnerNode: detectRunnerNode(cfg.DialtoneBin),
-		videoCache: make(map[string]cachedVideoResponse),
+		cfg:         cfg,
+		httpClient:  client,
+		runnerNode:  detectRunnerNode(cfg.DialtoneBin),
+		buildSHA256: detectOriginBinarySHA256(),
+		videoCache:  make(map[string]cachedVideoResponse),
 	}
 	if latest := s.loadLatestReport(); latest != nil {
 		s.lastRun = latest
 	}
 	return s, nil
+}
+
+func detectOriginBinarySHA256() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return "unknown"
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return "unknown"
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "unknown"
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func cloudOriginAllowlistedRoutes() []string {
+	routes := make([]string, 0, len(cloudAllowedMeshRoutes)+12)
+	for r := range cloudAllowedMeshRoutes {
+		routes = append(routes, r)
+	}
+	routes = append(routes,
+		"/api/origin/capabilities",
+		"/api/origin/invite",
+		"/api/tests",
+		"/api/robot-chat/telemetry",
+		"/api/robot-chat/history",
+		"/api/robot-chat/prompt",
+		"/api/robot-chat/estop",
+		"/video/health",
+		"/video/cameras.json",
+		"/video/tags.json",
+		"/video/telemetry.json",
+		"/cam/<id>/frame.jpg",
+	)
+	sort.Strings(routes)
+	return routes
 }
 
 func constantTimeTokenEqual(provided, expected string) bool {
@@ -419,6 +474,12 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeCloudJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		return
 	}
+	if s.runnerNode != "" {
+		w.Header().Set("X-Dialtone-Origin-Node", s.runnerNode)
+	}
+	if s.buildSHA256 != "" {
+		w.Header().Set("X-Dialtone-Origin-Build", s.buildSHA256)
+	}
 
 	if isStaging {
 		owner := strings.TrimSpace(r.Header.Get("X-Dialtone-Staging-Owner"))
@@ -469,6 +530,10 @@ func (s *cloudOriginServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if upstreamVideoPath, ttl, ok := resolveAllowlistedVideoPath(path); ok {
 		s.proxyVideoRoute(w, r, upstreamVideoPath, ttl)
+		return
+	}
+	if path == "/api/origin/capabilities" {
+		s.serveOriginCapabilities(w, r)
 		return
 	}
 	if path == "/api/origin/invite" {
@@ -684,7 +749,65 @@ func (s *cloudOriginServer) proxyRobotChatPrompt(w http.ResponseWriter, r *http.
 	_, _ = w.Write(respBody)
 }
 
+func (s *cloudOriginServer) serveOriginCapabilities(w http.ResponseWriter, r *http.Request) {
+	originBase := strings.TrimRight(strings.TrimSpace(s.cfg.MeshOrigin), "/")
+	if originBase == "" {
+		originBase = "http://127.0.0.1:8788"
+	}
+	if !strings.HasPrefix(originBase, "http://") && !strings.HasPrefix(originBase, "https://") {
+		originBase = "http://" + originBase
+	}
+	meshOK := false
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, originBase+"/api/probe", nil); err == nil {
+		req.Header.Set("Accept", "application/json")
+		if resp, err := s.httpClient.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			meshOK = resp.StatusCode == http.StatusOK
+		}
+	}
+	writeCloudJSON(w, http.StatusOK, map[string]any{
+		"ok":                        true,
+		"node":                      s.runnerNode,
+		"build_sha256":              s.buildSHA256,
+		"routes":                    cloudOriginAllowlistedRoutes(),
+		"invite_route_enabled":      true,
+		"invite_max_ttl_sec":        cloudOriginMaxInviteTTLSecs,
+		"invite_rate_limit_per_min": cloudOriginInviteRateLimitPerMin,
+		"mesh_ok":                   meshOK,
+		"timestamp":                 time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *cloudOriginServer) allowOriginInviteRate(now time.Time) bool {
+	cutoff := now.Add(-time.Minute)
+	s.inviteRateMu.Lock()
+	defer s.inviteRateMu.Unlock()
+	kept := s.inviteTimestamps[:0]
+	for _, ts := range s.inviteTimestamps {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= cloudOriginInviteRateLimitPerMin {
+		s.inviteTimestamps = kept
+		return false
+	}
+	s.inviteTimestamps = append(kept, now)
+	return true
+}
+
+func computeOriginInviteHMAC(token, ts, grantID, channel, targetNode, approver string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	payload := fmt.Sprintf("%s:%s:%s:%s:%s", ts, grantID, channel, targetNode, approver)
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UTC()
 	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
 	if channel == "" {
 		channel = "metal"
@@ -693,33 +816,62 @@ func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Req
 		writeCloudJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid channel"})
 		return
 	}
-	ttl := strings.TrimSpace(r.URL.Query().Get("ttl"))
-	if ttl == "" {
-		ttl = "24h"
+
+	grantID := strings.TrimSpace(r.Header.Get("X-Dialtone-Grant-Id"))
+	approver := strings.TrimSpace(r.Header.Get("X-Dialtone-Approver"))
+	targetNode := strings.TrimSpace(r.Header.Get("X-Dialtone-Target-Node"))
+	inviteTs := strings.TrimSpace(r.Header.Get("X-Dialtone-Invite-Ts"))
+	inviteSig := strings.TrimSpace(r.Header.Get("X-Dialtone-Invite-Sig"))
+	sigVerified := false
+	if inviteSig != "" {
+		tsUnix, err := strconv.ParseInt(inviteTs, 10, 64)
+		if err != nil {
+			writeCloudJSON(w, http.StatusForbidden, map[string]string{"error": "Invalid X-Dialtone-Invite-Ts header"})
+			return
+		}
+		skew := now.Unix() - tsUnix
+		if skew < 0 {
+			skew = -skew
+		}
+		if skew > cloudOriginInviteSigMaxSkewSecs {
+			writeCloudJSON(w, http.StatusForbidden, map[string]string{"error": "Expired X-Dialtone-Invite-Ts header"})
+			return
+		}
+		expectedSig := computeOriginInviteHMAC(s.cfg.Token, inviteTs, grantID, channel, targetNode, approver)
+		if !constantTimeTokenEqual(strings.ToLower(inviteSig), expectedSig) {
+			writeCloudJSON(w, http.StatusForbidden, map[string]string{"error": "Invalid X-Dialtone-Invite-Sig signature"})
+			return
+		}
+		sigVerified = true
 	}
-	var ttlSecs int64 = 86400
-	switch ttl {
-	case "15m":
-		ttlSecs = 900
-	case "30m":
-		ttlSecs = 1800
-	case "1h":
-		ttlSecs = 3600
-	case "2h":
-		ttlSecs = 7200
-	case "6h":
-		ttlSecs = 21600
-	case "12h":
-		ttlSecs = 43200
-	case "24h":
-		ttlSecs = 86400
-	case "48h":
-		ttlSecs = 172800
-	case "72h":
-		ttlSecs = 259200
+
+	if !s.allowOriginInviteRate(now) {
+		writeCloudJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "Origin invite rate limit exceeded (max 10/min per replica)",
+		})
+		return
+	}
+
+	// Hard cap join ticket TTL to 10 minutes: dialtone-invite-v2 is a one-shot join ticket,
+	// never a multi-day membership token. Membership expiry is enforced separately by the hub.
+	rawTTL := strings.TrimSpace(r.URL.Query().Get("ttl"))
+	ttl := "10m"
+	var ttlSecs int64 = cloudOriginMaxInviteTTLSecs
+	ttlClamped := false
+	switch rawTTL {
+	case "1m":
+		ttl = "1m"
+		ttlSecs = 60
+	case "5m":
+		ttl = "5m"
+		ttlSecs = 300
+	case "10m", "":
+		ttl = "10m"
+		ttlSecs = cloudOriginMaxInviteTTLSecs
 	default:
-		ttl = "24h"
-		ttlSecs = 86400
+		ttl = "10m"
+		ttlSecs = cloudOriginMaxInviteTTLSecs
+		ttlClamped = true
 	}
 
 	originBase := strings.TrimRight(strings.TrimSpace(s.cfg.MeshOrigin), "/")
@@ -732,6 +884,11 @@ func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Req
 
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
+
+	auditMint := func() {
+		fmt.Fprintf(os.Stderr, "[origin-invite] node=%s channel=%s ttl=%s ttl_clamped=%t grant_id=%s target_node=%s approver=%s sig_verified=%t\n",
+			s.runnerNode, channel, ttl, ttlClamped, grantID, targetNode, approver, sigVerified)
+	}
 
 	// Primary path: call local dialtone HTTP API directly (works cleanly on Windows & Unix without spawning a subprocess).
 	var apiToken string
@@ -761,6 +918,17 @@ func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Req
 						parsed["ok"] = true
 						parsed["channel"] = channel
 						parsed["ttl"] = ttl
+						parsed["ttl_secs"] = ttlSecs
+						parsed["ttl_clamped"] = ttlClamped
+						parsed["origin_node"] = s.runnerNode
+						parsed["build_sha256"] = s.buildSHA256
+						if grantID != "" {
+							parsed["grant_id"] = grantID
+						}
+						if targetNode != "" {
+							parsed["target_node"] = targetNode
+						}
+						auditMint()
 						writeCloudJSON(w, http.StatusOK, parsed)
 						return
 					}
@@ -800,6 +968,17 @@ func (s *cloudOriginServer) serveOriginInvite(w http.ResponseWriter, r *http.Req
 	parsed["ok"] = true
 	parsed["channel"] = channel
 	parsed["ttl"] = ttl
+	parsed["ttl_secs"] = ttlSecs
+	parsed["ttl_clamped"] = ttlClamped
+	parsed["origin_node"] = s.runnerNode
+	parsed["build_sha256"] = s.buildSHA256
+	if grantID != "" {
+		parsed["grant_id"] = grantID
+	}
+	if targetNode != "" {
+		parsed["target_node"] = targetNode
+	}
+	auditMint()
 	writeCloudJSON(w, http.StatusOK, parsed)
 }
 

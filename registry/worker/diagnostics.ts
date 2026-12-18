@@ -1,4 +1,5 @@
 import type { KvNamespaceBinding } from "./auth.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
 import type { R2BucketBinding } from "./registry.ts";
 import { redactText } from "./redact.ts";
 
@@ -8,6 +9,8 @@ export interface DiagnosticsEnv {
   SESSION_SIGNING_KEY?: string;
   MESH_ORIGINS_MAP?: string;
   MESH_ORIGIN_TOKEN?: string;
+  METAL_ORIGIN?: { fetch: typeof fetch };
+  METAL_ORIGIN_URL?: string;
   STAGING_ORIGIN?: { fetch: typeof fetch };
   BROWSER?: unknown;
 }
@@ -1943,6 +1946,112 @@ export async function runCloudEndToEndSuite(
         status: "info",
         summary: `0/${origins.length} enrolled origin(s) reachable from edge (pure Cloudflare Edge fallback active)`,
         details: { healthy_origins: 0, total_origins: origins.length, mode: "cloudflare-edge-fallback" },
+      };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.metal_origin.capabilities",
+    "METAL_ORIGIN /api/origin/capabilities allowlist & replica SHA parity",
+    async () => {
+      if (!env.METAL_ORIGIN || !(env.MESH_ORIGIN_TOKEN || "").trim()) {
+        return {
+          status: "info",
+          summary: "METAL_ORIGIN or MESH_ORIGIN_TOKEN unbound in this test/env",
+        };
+      }
+      const originBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+      const headers = {
+        Authorization: `Bearer ${env.MESH_ORIGIN_TOKEN!.trim()}`,
+        Accept: "application/json",
+      };
+      const seenBuilds = new Set<string>();
+      const seenNodes = new Set<string>();
+      const failures: string[] = [];
+
+      for (let i = 0; i < 3; i++) {
+        try {
+          const resp = await env.METAL_ORIGIN.fetch(`${originBase}/api/origin/capabilities`, {
+            method: "GET",
+            headers,
+          });
+          const replicaNode = resp.headers.get("X-Dialtone-Origin-Node") || `sample-${i + 1}`;
+          if (!resp.ok) {
+            const body = (await resp.text().catch(() => "")).slice(0, 120);
+            failures.push(`${replicaNode}: HTTP ${resp.status} ${body}`);
+            continue;
+          }
+          const data = (await resp.json()) as {
+            ok?: boolean;
+            node?: string;
+            build_sha256?: string;
+            routes?: string[];
+            invite_max_ttl_sec?: number;
+            mesh_ok?: boolean;
+          };
+          const nodeName = (data.node || replicaNode).trim();
+          seenNodes.add(nodeName);
+          if (data.build_sha256) seenBuilds.add(data.build_sha256);
+          const routes = Array.isArray(data.routes) ? data.routes : [];
+          if (!routes.includes("/api/origin/invite")) {
+            failures.push(`${nodeName}: missing /api/origin/invite in allowlist`);
+          }
+          if (typeof data.invite_max_ttl_sec === "number" && data.invite_max_ttl_sec > 600) {
+            failures.push(`${nodeName}: invite_max_ttl_sec=${data.invite_max_ttl_sec} exceeds 600s cap`);
+          }
+          if (data.mesh_ok === false) {
+            failures.push(`${nodeName}: local dialtone mesh probe unhealthy`);
+          }
+        } catch (err) {
+          failures.push(`sample-${i + 1}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (seenBuilds.size > 1) {
+        failures.push(`replica build_sha256 drift detected across [${Array.from(seenNodes).join(", ")}] (${seenBuilds.size} distinct hashes)`);
+      }
+
+      if (failures.length > 0) {
+        if (env.DIALTONE_AUTH_TOKENS) {
+          await appendChannelLogEntries(
+            env.DIALTONE_AUTH_TOKENS,
+            "metal",
+            [
+              {
+                level: "error",
+                kind: "error",
+                host: "worker-cron",
+                plugin: "diagnostics",
+                user: "cron@dialtone.earth",
+                code: "ORIGIN_CAPABILITY_DRIFT",
+                message: `METAL_ORIGIN parity check failed: ${failures[0]}`,
+                detail: failures.join(" | ").slice(0, 240),
+              },
+            ],
+            { nowIso: new Date(nowMs()).toISOString() },
+          ).catch(() => {});
+        }
+        return {
+          status: "fail",
+          summary: `METAL_ORIGIN drift/failure: ${failures[0]}`,
+          error: failures.join("; "),
+          details: {
+            nodes: Array.from(seenNodes).sort(),
+            builds: Array.from(seenBuilds),
+            failures,
+          },
+        };
+      }
+
+      const buildShort = Array.from(seenBuilds)[0]?.slice(0, 12) || "unknown";
+      return {
+        status: "pass",
+        summary: `METAL_ORIGIN parity OK (${Array.from(seenNodes).sort().join(", ") || "origin"}, build=${buildShort}, /api/origin/invite <= 600s)`,
+        details: {
+          nodes: Array.from(seenNodes).sort(),
+          build_sha256: Array.from(seenBuilds)[0] || null,
+          invite_max_ttl_sec: 600,
+        },
       };
     },
   );

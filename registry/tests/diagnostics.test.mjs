@@ -485,3 +485,52 @@ test("diagnostics page groups checks by category and displays pending-migration 
   assert.match(html, /data-category-group="gb35"/, "gb35 category group must be present");
   assert.equal(html.includes("\u2014"), false, "HTML must not contain em-dashes");
 });
+
+test("scheduled cron edge.metal_origin.capabilities detects replica build SHA drift", async () => {
+  const kv = createMemoryKv();
+  const r2 = createMemoryR2();
+  const builds = ["aaa111222333444555", "bbb999888777666555", "aaa111222333444555"];
+  const nodes = ["vm-us", "vm-eu", "vm-asia"];
+  let idx = 0;
+  const env = {
+    ...makeEnv(kv, r2),
+    MESH_ORIGIN_TOKEN: "mesh-origin-test-token-123456",
+    METAL_ORIGIN: {
+      async fetch() {
+        const i = idx++;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            node: nodes[i % nodes.length],
+            build_sha256: builds[i % builds.length],
+            routes: ["/api/origin/capabilities", "/api/origin/invite", "/api/mesh"],
+            invite_max_ttl_sec: 600,
+            mesh_ok: true,
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Dialtone-Origin-Node": nodes[i % nodes.length],
+            },
+          },
+        );
+      },
+    },
+  };
+  const fakeFetch = async () =>
+    new Response('<html><div id="app"></div></html>', {
+      status: 200,
+      headers: {
+        "strict-transport-security": "max-age=31536000",
+        "content-security-policy": "default-src 'self'",
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  const report = await runScheduledHttpDiagnostics(env, { fetchImpl: fakeFetch });
+  const capCheck = report.checks.find((c) => c.check_id === "edge.metal_origin.capabilities");
+  assert.ok(capCheck, "expected edge.metal_origin.capabilities check");
+  assert.equal(capCheck.status, "fail");
+  assert.match(capCheck.error || "", /build_sha256 drift detected/);
+});
