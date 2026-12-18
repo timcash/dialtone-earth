@@ -534,3 +534,93 @@ test("scheduled cron edge.metal_origin.capabilities detects replica build SHA dr
   assert.equal(capCheck.status, "fail");
   assert.match(capCheck.error || "", /build_sha256 drift detected/);
 });
+
+test("http.dialtone.releases_latest uses redirect=manual and edge.grants.channel_lease_sweeper flags expired leases once", async () => {
+  const store = new Map();
+  const kv = {
+    store,
+    async get(k) {
+      return store.has(k) ? store.get(k) : null;
+    },
+    async put(k, v) {
+      store.set(k, v);
+    },
+    async delete(k) {
+      store.delete(k);
+    },
+    async list({ prefix = "" } = {}) {
+      const keys = [];
+      for (const name of store.keys()) {
+        if (name.startsWith(prefix)) keys.push({ name });
+      }
+      return { keys, list_complete: true };
+    },
+  };
+  const r2 = createMemoryR2();
+  const env = makeEnv(kv, r2);
+  const nowMs = Date.parse("2026-12-18T20:00:00Z");
+
+  // Seed one active and one expired temporary #metal channel lease
+  await kv.put(
+    "channel_lease:metal:aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
+    JSON.stringify({
+      grant_id: "gr_expired_1",
+      node_id: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
+      node_name: "temp-worker-expired",
+      channel: "metal",
+      approved_by: "timcash@gmail.com",
+      expires_at: "2026-12-18T19:00:00Z",
+    }),
+  );
+  await kv.put(
+    "channel_lease:metal:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+    JSON.stringify({
+      grant_id: "gr_active_1",
+      node_id: "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+      node_name: "temp-worker-active",
+      channel: "metal",
+      approved_by: "timcash@gmail.com",
+      expires_at: "2026-12-18T22:00:00Z",
+    }),
+  );
+
+  let sawManualForReleasesLatest = false;
+  const fakeFetch = async (url, init) => {
+    const u = String(url);
+    if (u === "https://dialtone.earth/releases/dialtone/latest") {
+      sawManualForReleasesLatest = init?.redirect === "manual";
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://dialtone.earth/releases/dialtone/tag/v0.6.12" },
+      });
+    }
+    return new Response('<html><div id="app"></div></html>', {
+      status: 200,
+      headers: {
+        "strict-transport-security": "max-age=31536000",
+        "content-security-policy": "default-src 'self'",
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  };
+
+  const report1 = await runScheduledHttpDiagnostics(env, { fetchImpl: fakeFetch, nowMs: () => nowMs });
+  assert.equal(sawManualForReleasesLatest, true, "http.dialtone.releases_latest must use redirect=manual");
+  const relCheck = report1.checks.find((c) => c.check_id === "http.dialtone.releases_latest");
+  assert.equal(relCheck?.status, "pass");
+
+  const sweep1 = report1.checks.find((c) => c.check_id === "edge.grants.channel_lease_sweeper");
+  assert.equal(sweep1?.status, "pass");
+  assert.equal(sweep1?.details?.checked, 2);
+  assert.equal(sweep1?.details?.active, 1);
+  assert.equal(sweep1?.details?.expired, 1);
+  assert.equal(sweep1?.details?.newly_flagged, 1);
+
+  // Second tick does not double-flag the same expired lease
+  const report2 = await runScheduledHttpDiagnostics(env, { fetchImpl: fakeFetch, nowMs: () => nowMs + 600_000 });
+  const sweep2 = report2.checks.find((c) => c.check_id === "edge.grants.channel_lease_sweeper");
+  assert.equal(sweep2?.details?.expired, 1);
+  assert.equal(sweep2?.details?.newly_flagged, 0);
+});
+

@@ -1,5 +1,6 @@
 import type { KvNamespaceBinding } from "./auth.ts";
 import { appendChannelLogEntries } from "./channel-logs.ts";
+import { sweepExpiredChannelLeases } from "./grants.ts";
 import type { R2BucketBinding } from "./registry.ts";
 import { redactText } from "./redact.ts";
 
@@ -1693,6 +1694,7 @@ export async function runCloudEndToEndSuite(
       }
       return null;
     },
+    "manual",
   );
 
   await runHttpCheck(
@@ -2051,6 +2053,40 @@ export async function runCloudEndToEndSuite(
           nodes: Array.from(seenNodes).sort(),
           build_sha256: Array.from(seenBuilds)[0] || null,
           invite_max_ttl_sec: 600,
+        },
+      };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.grants.channel_lease_sweeper",
+    "Temporary #metal channel lease expiry sweeper",
+    async () => {
+      if (!env.DIALTONE_AUTH_TOKENS) {
+        return {
+          status: "info",
+          summary: "DIALTONE_AUTH_TOKENS KV unbound; skipped lease sweep",
+        };
+      }
+      const sweep = await sweepExpiredChannelLeases(
+        env.DIALTONE_AUTH_TOKENS as unknown as Parameters<typeof sweepExpiredChannelLeases>[0],
+        { nowMs: nowMs() },
+      );
+      if (!sweep.kv_list_supported) {
+        return {
+          status: "info",
+          summary: "KV list() unavailable in this runtime; lease sweep skipped",
+        };
+      }
+      return {
+        status: "pass",
+        summary: `Swept ${sweep.checked} channel lease(s): ${sweep.active} active, ${sweep.expired} expired (${sweep.newly_flagged} newly flagged)`,
+        details: {
+          checked: sweep.checked,
+          active: sweep.active,
+          expired: sweep.expired,
+          newly_flagged: sweep.newly_flagged,
+          expired_nodes: sweep.expired_leases.map((l) => l.node_name),
         },
       };
     },

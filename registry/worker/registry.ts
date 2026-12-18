@@ -1865,6 +1865,37 @@ export async function handleRegistryRoute(
     return new Response(null, { status: 302, headers });
   }
 
+  const relTagInfoMatch =
+    /^\/releases\/([^/]+)(?:\/channel\/([^/]+))?\/tag\/([^/]+)\/?$/.exec(path);
+  if (relTagInfoMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relTagInfoMatch[1];
+    const channel = relTagInfoMatch[2] ? relTagInfoMatch[2].toLowerCase() : undefined;
+    const tag = relTagInfoMatch[3];
+    if (!REPO_RE.test(repo) || !TAG_RE.test(tag) || (channel && !CHANNEL_RE.test(channel))) {
+      return jsonResp({ error: "Invalid repo, channel, or tag" }, 400, securityHeaders);
+    }
+    const rec = kv ? await readJsonKv<StoredReleaseRecord>(kv, releaseRecordKey(repo, tag)) : null;
+    if (!rec) {
+      return jsonResp({ error: "Release not found" }, 404, securityHeaders);
+    }
+    if (request.method === "HEAD") {
+      return new Response(null, { status: 200, headers: { ...securityHeaders, "Content-Type": "application/json; charset=utf-8" } });
+    }
+    return jsonResp(
+      {
+        ...rec,
+        ok: true,
+        repo,
+        tag,
+        ...(channel ? { channel } : {}),
+        download_base: `${url.origin}/releases/${repo}/download/${tag}`,
+        manifest_url: `${url.origin}/releases/${repo}/download/${tag}/dialtone-release.json`,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
   const relChannelLatestMatch =
     /^\/releases\/([^/]+)\/channel\/([^/]+)\/latest\/download\/([^/]+)$/.exec(path);
   if (relChannelLatestMatch && request.method === "GET") {

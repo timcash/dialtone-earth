@@ -3427,3 +3427,127 @@ export async function handleGrantsRoute(opts: {
 
   return jsonResp({ error: "Grants route not found" }, 404, securityHeaders);
 }
+
+export interface ChannelLeaseRecord {
+  grant_id: string;
+  node_id: string;
+  node_name?: string;
+  channel: string;
+  approved_by?: string;
+  approved_at?: string;
+  ttl_sec?: number;
+  expires_at: string;
+  origin_node?: string | null;
+  expired_flagged_at?: string;
+}
+
+export interface ChannelLeaseSweepResult {
+  checked: number;
+  active: number;
+  expired: number;
+  newly_flagged: number;
+  expired_leases: Array<{
+    key: string;
+    grant_id: string;
+    channel: string;
+    node_id: string;
+    node_name: string;
+    expires_at: string;
+  }>;
+  kv_list_supported: boolean;
+}
+
+interface KvListableLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>;
+  list?: (opts?: { prefix?: string; cursor?: string; limit?: number }) => Promise<{
+    keys: Array<{ name: string }>;
+    list_complete?: boolean;
+    cursor?: string;
+  }>;
+}
+
+/**
+ * 10-minute cron sweeper checking `channel_lease:<channel>:<node_id>` KV entries
+ * to flag and log expired temporary channel leases (fail-safe when kv.list is absent in mocks).
+ */
+export async function sweepExpiredChannelLeases(
+  kv: KvListableLike | undefined,
+  opts: { nowMs?: number; channel?: string } = {},
+): Promise<ChannelLeaseSweepResult> {
+  const result: ChannelLeaseSweepResult = {
+    checked: 0,
+    active: 0,
+    expired: 0,
+    newly_flagged: 0,
+    expired_leases: [],
+    kv_list_supported: Boolean(kv && typeof kv.list === "function"),
+  };
+  if (!kv || typeof kv.list !== "function") {
+    return result;
+  }
+
+  const nowMs = opts.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const prefix = opts.channel ? `channel_lease:${opts.channel}:` : "channel_lease:";
+  let cursor: string | undefined;
+
+  for (let page = 0; page < 10; page++) {
+    const listed = await kv.list({ prefix, cursor, limit: 100 });
+    for (const k of listed.keys || []) {
+      const raw = await kv.get(k.name);
+      if (!raw) continue;
+      let rec: ChannelLeaseRecord;
+      try {
+        rec = JSON.parse(raw) as ChannelLeaseRecord;
+      } catch {
+        continue;
+      }
+      result.checked += 1;
+      const expMs = Date.parse(rec.expires_at || "");
+      if (!Number.isFinite(expMs) || expMs > nowMs) {
+        result.active += 1;
+        continue;
+      }
+      result.expired += 1;
+      result.expired_leases.push({
+        key: k.name,
+        grant_id: rec.grant_id || "",
+        channel: rec.channel || "metal",
+        node_id: rec.node_id || "",
+        node_name: rec.node_name || rec.node_id || "unknown",
+        expires_at: rec.expires_at,
+      });
+
+      if (!rec.expired_flagged_at) {
+        result.newly_flagged += 1;
+        rec.expired_flagged_at = nowIso;
+        await kv.put(k.name, JSON.stringify(rec), { expirationTtl: 86400 }).catch(() => {});
+        await appendChannelLogEntries(
+          kv as unknown as Parameters<typeof appendChannelLogEntries>[0],
+          rec.channel || "metal",
+          [
+            {
+              level: "warn",
+              kind: "audit",
+              host: rec.node_name || "worker-cron",
+              plugin: "grants",
+              user: rec.approved_by || "cron@dialtone.earth",
+              code: "CHANNEL_LEASE_EXPIRED",
+              message: `Temporary #${rec.channel || "metal"} lease expired for ${rec.node_name || rec.node_id} (grant=${rec.grant_id})`,
+              detail: `node_id=${rec.node_id} expired_at=${rec.expires_at}`,
+            },
+          ],
+          { nowIso },
+        ).catch(() => {});
+      }
+    }
+    if (listed.list_complete !== false || !listed.cursor) {
+      break;
+    }
+    cursor = listed.cursor;
+  }
+
+  return result;
+}
+

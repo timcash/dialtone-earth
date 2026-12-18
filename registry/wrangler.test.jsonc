@@ -14,8 +14,18 @@
     { "binding": "DIALTONE_REGISTRY", "bucket_name": "dialtone-earth-test-registry" }
   ],
   "send_email": [ { "name": "SEND_EMAIL" } ],
+  "vpc_services": [
+    {
+      "binding": "METAL_ORIGIN",
+      "service_id": "01a2258b-fc2a-78b0-b59b-dde74cb6642a",
+      "remote": true
+    }
+  ],
+  "vars": {
+    "METAL_ORIGIN_URL": "http://127.0.0.1:8795"
+  },
   // test.dialtone.earth runs 100% on Cloudflare Edge (KV + R2 + */10 cron + POST /api/tests/run)
-  // and optional GCP VM cloud origins in MESH_ORIGINS_MAP — zero Legion/Rosie/Build-1 VPC tunnel dependency.
+  // and always-on GCP VM cloud origins (METAL_ORIGIN) — zero Legion/Rosie/Build-1 dependency.
   "triggers": { "crons": ["*/10 * * * *"] },
   // Mesh snapshots pushed by nodes (cloud serve --publish-mesh); one SQLite DO per channel.
   "durable_objects": { "bindings": [{ "name": "MESH_CHANNEL", "class_name": "MeshChannelDO" }] },
