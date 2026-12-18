@@ -25,6 +25,13 @@ func TestWorkerDOConfigFromRegistryWranglerFiles(t *testing.T) {
 		if len(cfg.Migrations) != 1 || cfg.Migrations[0].Tag != "v1-mesh-channel" || cfg.Migrations[0].NewSqliteClasses[0] != "MeshChannelDO" {
 			t.Fatalf("%s migrations: %+v", script, cfg.Migrations)
 		}
+		vpc, _, err := loadWorkerVPCServiceBindings(wranglerConfigForScript(root, script))
+		if err != nil {
+			t.Fatalf("%s vpc: %v", script, err)
+		}
+		if len(vpc) != 1 || vpc[0]["type"] != "vpc_service" || vpc[0]["name"] != "METAL_ORIGIN" {
+			t.Fatalf("%s vpc bindings: %+v", script, vpc)
+		}
 	}
 	if !strings.HasSuffix(filepath.ToSlash(wranglerConfigForScript(root, "dialtone-earth-test")), "registry/wrangler.test.jsonc") {
 		t.Fatal("test target must use wrangler.test.jsonc")

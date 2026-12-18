@@ -295,3 +295,41 @@ func planWorkerDO(ctx context.Context, client *http.Client, root, scriptName, ap
 	}
 	return bindings, mig, summary, nil
 }
+
+type workerVPCServiceBinding struct {
+	Binding   string `json:"binding"`
+	ServiceID string `json:"service_id"`
+}
+
+func loadWorkerVPCServiceBindings(path string) ([]map[string]any, []string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	var parsed struct {
+		VPCServices []workerVPCServiceBinding `json:"vpc_services"`
+	}
+	if err := json.Unmarshal(stripJSONC(raw), &parsed); err != nil {
+		return nil, nil, fmt.Errorf("parse vpc_services in %s: %w", filepath.Base(path), err)
+	}
+	var bindings []map[string]any
+	var summary []string
+	for _, v := range parsed.VPCServices {
+		name := strings.TrimSpace(v.Binding)
+		sid := strings.TrimSpace(v.ServiceID)
+		if name == "" || sid == "" {
+			continue
+		}
+		bindings = append(bindings, map[string]any{
+			"type":       "vpc_service",
+			"name":       name,
+			"service_id": sid,
+		})
+		summary = append(summary, fmt.Sprintf("vpc_service %s -> %s", name, sid))
+	}
+	return bindings, summary, nil
+}
+
