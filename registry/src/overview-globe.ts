@@ -53,6 +53,11 @@ export type OverviewGlobeController = {
   setCameraTarget: (target: CameraTarget | null) => void;
   syncQueryLayers: (layers: GlobeQueryLayers) => void;
   resetNorthUp: () => void;
+  setR3S2Layers: (opts: {
+    showR3?: boolean;
+    showShellS2?: boolean;
+    showGraph?: boolean;
+  }) => void;
 };
 
 export type OverviewGlobeOptions = {
@@ -71,6 +76,7 @@ export async function mountOverviewGlobe(
     setCameraTarget: (target) => globe.setCameraTarget(target),
     syncQueryLayers: (layers) => globe.syncQueryLayers(layers),
     resetNorthUp: () => globe.resetNorthUp(),
+    setR3S2Layers: (opts) => globe.setR3S2Layers(opts),
   };
 }
 
@@ -247,6 +253,14 @@ class OverviewGlobe {
     this.resizeObserver.observe(container);
     this.resize();
     this.animate();
+  }
+
+  setR3S2Layers(opts: {
+    showR3?: boolean;
+    showShellS2?: boolean;
+    showGraph?: boolean;
+  }): void {
+    this.r3s2Layer.setLayerVisibility(opts);
   }
 
   /**

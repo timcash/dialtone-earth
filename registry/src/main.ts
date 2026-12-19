@@ -153,6 +153,9 @@ type AppState = {
   paneContents: string[];
   activePaneIndex: number;
   maximizedPaneIndex: number | null;
+  globeShowR3: boolean;
+  globeShowShellS2: boolean;
+  globeShowGraph: boolean;
   configOpen: boolean;
   profileOpen: boolean;
   robotChatOpen: boolean;
@@ -234,6 +237,9 @@ const state: AppState = {
   paneContents: [GLOBE_PANE_ID, initialQueries[0].id],
   activePaneIndex: 0,
   maximizedPaneIndex: null,
+  globeShowR3: true,
+  globeShowShellS2: true,
+  globeShowGraph: true,
   configOpen: false,
   profileOpen: false,
   robotChatOpen: false,
@@ -1364,7 +1370,6 @@ function renderQueryPane(query: SavedQuery, paneIndex: number): string {
   const testRun = activeTestRun(net);
   const { columns, rowsHtml } = buildSingleQueryTable(query, net, host, testRun);
   const focused = paneIndex === state.activePaneIndex ? "is-focused" : "";
-  const isMax = state.maximizedPaneIndex === paneIndex;
   const sourceTag = query.source === "cloudflare" ? "CF GATEWAY" : "DIALTONE CH";
   const statsText = `${query.rate} · ${query.estBytesPerSec} B/s · Δ${query.deltas} · ${query.notModified}×304${query.lastUpdatedAt ? ` · ${query.lastUpdatedAt}` : ""}`;
 
@@ -1378,7 +1383,6 @@ function renderQueryPane(query: SavedQuery, paneIndex: number): string {
         </div>
         <div class="pane-head-right">
           <span class="pane-stats">${escapeHtml(statsText)}</span>
-          <button type="button" class="tbl-chip ${isMax ? "is-active" : ""}" data-max-pane="${paneIndex}">${isMax ? "split" : "full"}</button>
         </div>
       </div>
       <div class="earth-table-scroll">
@@ -1721,6 +1725,10 @@ function renderConfigPage(): void {
   const quickTableLinksHtml =
     robotChatTileHtml +
     llmAccessTileHtml +
+    `<a class="big-tile-btn" href="/graph" data-testid="menu-link-graph">
+      <span class="big-tile-title">Dialtone Graph</span>
+      <span class="big-tile-sub">R3 · S2 Shell · DAG Inspector</span>
+    </a>` +
     [
       { kind: "hosts" as TableQuery, label: "Peers", sub: "Mesh nodes & RTT" },
       { kind: "agents" as TableQuery, label: "Agents", sub: "Active agents table" },
@@ -1759,6 +1767,12 @@ function renderConfigPage(): void {
         </a>`
       : "";
 
+  const globeLayerBtnsHtml = `
+    <button type="button" class="tbl-chip big-btn ${state.globeShowR3 ? "is-active" : ""}" data-globe-layer="r3" data-testid="menu-globe-r3">R3 Cube: ${state.globeShowR3 ? "ON" : "OFF"}</button>
+    <button type="button" class="tbl-chip big-btn ${state.globeShowShellS2 ? "is-active" : ""}" data-globe-layer="s2" data-testid="menu-globe-s2">S2 Shell: ${state.globeShowShellS2 ? "ON" : "OFF"}</button>
+    <button type="button" class="tbl-chip big-btn ${state.globeShowGraph ? "is-active" : ""}" data-globe-layer="graph" data-testid="menu-globe-graph">Dialtone Graph: ${state.globeShowGraph ? "ON" : "OFF"}</button>
+  `;
+
   cfgEl.hidden = false;
   cfgEl.innerHTML = `
     <div class="cfg-frame">
@@ -1788,18 +1802,26 @@ function renderConfigPage(): void {
         </section>
 
         <section class="cfg-section">
-          <div class="cfg-section-title">3. WINDOW LAYOUT (AUTO = LEFT/RIGHT WIDE · TOP/BOTTOM MOBILE)</div>
+          <div class="cfg-section-title">3. 3D GLOBE LAYERS (R3 · S2 · DIALTONE GRAPH)</div>
+          <div class="cfg-layout-row">${globeLayerBtnsHtml}</div>
+        </section>
+
+        <section class="cfg-section">
+          <div class="cfg-section-title">4. WINDOW LAYOUT (AUTO = LEFT/RIGHT WIDE · TOP/BOTTOM MOBILE)</div>
           <div class="cfg-layout-row">${layoutCards}</div>
         </section>
 
         <section class="cfg-section">
-          <div class="cfg-section-title">4. PANE MAP — TAP A PANE (#${state.activePaneIndex + 1} SELECTED), THEN ASSIGN GLOBE OR ANY TABLE</div>
+          <div class="cfg-section-head">
+            <span class="cfg-section-title">5. PANE MAP — TAP A PANE (#${state.activePaneIndex + 1} SELECTED), THEN ASSIGN OR SWAP</span>
+            <button type="button" class="tbl-chip big-btn" data-action="swap-panes" data-testid="menu-swap-panes">Swap Panes</button>
+          </div>
           <div class="cfg-pane-map" data-layout="${resolvedEff}" data-testid="cfg-pane-map">${paneSlots}</div>
         </section>
 
         <section class="cfg-section">
           <div class="cfg-section-head">
-            <span class="cfg-section-title">5. PANEL &amp; QUERY CONFIG</span>
+            <span class="cfg-section-title">6. PANEL &amp; QUERY CONFIG</span>
             <span class="cfg-btn-row">${addButtons}</span>
           </div>
           <div class="cfg-table-wrap">
@@ -3122,6 +3144,35 @@ function bindInteractions(): void {
         state.maximizedPaneIndex !== null ? null : state.activePaneIndex;
       state.configOpen = false;
       renderAll();
+    });
+
+  // Menu: toggle unified 3D globe layers (R3 Cube, S2 Shell, Dialtone Graph)
+  app.querySelectorAll<HTMLButtonElement>("[data-globe-layer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const layer = btn.dataset.globeLayer;
+      if (layer === "r3") state.globeShowR3 = !state.globeShowR3;
+      if (layer === "s2") state.globeShowShellS2 = !state.globeShowShellS2;
+      if (layer === "graph") state.globeShowGraph = !state.globeShowGraph;
+      globeController?.setR3S2Layers({
+        showR3: state.globeShowR3,
+        showShellS2: state.globeShowShellS2,
+        showGraph: state.globeShowGraph,
+      });
+      renderAll();
+    });
+  });
+
+  // Menu: 1-click pane swap (rotates pane assignments cleanly)
+  app
+    .querySelector<HTMLButtonElement>('[data-action="swap-panes"]')
+    ?.addEventListener("click", () => {
+      if (state.paneContents.length >= 2) {
+        const first = state.paneContents[0];
+        state.paneContents = [...state.paneContents.slice(1), first];
+        persistUserConfig();
+        renderAll();
+        syncGlobeFocus();
+      }
     });
 
   // Open / close visual Config Page & Fullscreen Camera Studio

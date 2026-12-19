@@ -520,12 +520,10 @@ export class UnifiedR3S2GraphLayer {
   private readonly overlayRoot: HTMLDivElement;
   private readonly labelLayer: HTMLDivElement;
   private readonly axisLabelEls: HTMLDivElement[] = [];
-  private readonly controlsBar: HTMLDivElement | null = null;
   private readonly triadCanvas: HTMLCanvasElement | null = null;
   private readonly triadCtx: CanvasRenderingContext2D | null = null;
   private readonly scaleFillEl: HTMLDivElement | null = null;
   private readonly scaleTextEl: HTMLSpanElement | null = null;
-  private readonly selectedCardEl: HTMLDivElement | null = null;
 
   private nodeHandles: ShellNodeHandle[] = [];
   private state: GraphState | null = null;
@@ -535,6 +533,7 @@ export class UnifiedR3S2GraphLayer {
   private lastGraphSig = "";
   private showR3 = true;
   private showGraph = true;
+  private readonly allowLabels: boolean;
   private pollTimer: number | null = null;
   private disposed = false;
   private pointerDownPos = { x: 0, y: 0 };
@@ -548,6 +547,7 @@ export class UnifiedR3S2GraphLayer {
     options: UnifiedR3S2Options = {},
   ) {
     const showHud = options.showHud !== false;
+    this.allowLabels = showHud;
 
     // 1. R3 Ambient Reference Cube + XYZ Axes (world-fixed around Earth)
     const r3 = buildR3CubeGroup();
@@ -591,7 +591,7 @@ export class UnifiedR3S2GraphLayer {
     this.shellGroup.add(this.dynamicGraphGroup);
     globeGroup.add(this.shellGroup);
 
-    // 3. Projected labels + compact R3/S2/Graph HUD overlay inside the globe container
+    // 3. Minimal non-button projected labels + XYZ triad & metric scale bar
     this.overlayRoot = document.createElement("div");
     this.overlayRoot.className = "r3s2-overlay-root";
     Object.assign(this.overlayRoot.style, {
@@ -632,86 +632,7 @@ export class UnifiedR3S2GraphLayer {
     }
 
     if (showHud) {
-      // Top-left compact R3 / S2 / GRAPH toggle chips
-      const bar = document.createElement("div");
-      bar.className = "r3s2-layer-controls";
-      Object.assign(bar.style, {
-        position: "absolute",
-        top: "12px",
-        left: "12px",
-        display: "flex",
-        alignItems: "center",
-        gap: "5px",
-        pointerEvents: "auto",
-      });
-
-      const makeToggle = (
-        label: string,
-        initial: boolean,
-        onToggle: (next: boolean) => void,
-      ): HTMLButtonElement => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        let active = initial;
-        const paint = () => {
-          btn.textContent = `${label} ${active ? "ON" : "OFF"}`;
-          btn.dataset.active = active ? "true" : "false";
-          Object.assign(btn.style, {
-            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-            fontSize: "10px",
-            fontWeight: "700",
-            letterSpacing: "0.05em",
-            padding: "4px 8px",
-            borderRadius: "4px",
-            border: active
-              ? "1px solid rgba(255,255,255,0.45)"
-              : "1px solid rgba(255,255,255,0.16)",
-            background: active
-              ? "rgba(255,255,255,0.14)"
-              : "rgba(12,12,14,0.72)",
-            color: active ? "#ffffff" : "rgba(180,180,188,0.75)",
-            cursor: "pointer",
-            backdropFilter: "blur(6px)",
-          });
-        };
-        paint();
-        btn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          active = !active;
-          paint();
-          onToggle(active);
-        });
-        return btn;
-      };
-
-      bar.appendChild(
-        makeToggle("R3", true, (v) => {
-          this.showR3 = v;
-          this.r3Group.visible = v;
-        }),
-      );
-      bar.appendChild(
-        makeToggle("S2", true, (v) => {
-          this.shellLattice.visible = v;
-          this.shellEquator.visible = v;
-        }),
-      );
-      bar.appendChild(
-        makeToggle("GRAPH", true, (v) => {
-          this.showGraph = v;
-          this.dynamicGraphGroup.visible = v;
-          for (const h of this.nodeHandles) {
-            if (h.labelEl) h.labelEl.style.display = v ? "block" : "none";
-          }
-          if (this.selectedCardEl) {
-            this.selectedCardEl.style.display = v ? "flex" : "none";
-          }
-        }),
-      );
-      this.controlsBar = bar;
-      this.overlayRoot.appendChild(bar);
-
-      // Bottom-left XYZ orientation triad + metric scale bar
+      // Bottom-left XYZ orientation triad + metric scale bar (zero buttons on globe)
       const bottomLeft = document.createElement("div");
       Object.assign(bottomLeft.style, {
         position: "absolute",
@@ -775,27 +696,6 @@ export class UnifiedR3S2GraphLayer {
       this.scaleFillEl = scaleFill;
       this.scaleTextEl = scaleText;
       this.overlayRoot.appendChild(bottomLeft);
-
-      // Bottom-right selected S2 graph node badge + link to full /graph workspace
-      const card = document.createElement("div");
-      card.className = "r3s2-selected-node-card";
-      Object.assign(card.style, {
-        position: "absolute",
-        right: "12px",
-        bottom: "12px",
-        display: "flex",
-        alignItems: "center",
-        gap: "8px",
-        padding: "6px 10px",
-        borderRadius: "6px",
-        background: "rgba(10,10,12,0.82)",
-        border: "1px solid rgba(255,255,255,0.22)",
-        backdropFilter: "blur(6px)",
-        pointerEvents: "auto",
-        maxWidth: "320px",
-      });
-      this.selectedCardEl = card;
-      this.overlayRoot.appendChild(card);
     }
 
     this.container.appendChild(this.overlayRoot);
@@ -806,6 +706,28 @@ export class UnifiedR3S2GraphLayer {
 
     void this.pollGraphState();
     this.pollTimer = window.setInterval(() => void this.pollGraphState(), 5000);
+  }
+
+  setLayerVisibility(opts: {
+    showR3?: boolean;
+    showShellS2?: boolean;
+    showGraph?: boolean;
+  }): void {
+    if (typeof opts.showR3 === "boolean") {
+      this.showR3 = opts.showR3;
+      this.r3Group.visible = opts.showR3;
+    }
+    if (typeof opts.showShellS2 === "boolean") {
+      this.shellLattice.visible = opts.showShellS2;
+      this.shellEquator.visible = opts.showShellS2;
+    }
+    if (typeof opts.showGraph === "boolean") {
+      this.showGraph = opts.showGraph;
+      this.dynamicGraphGroup.visible = opts.showGraph;
+      for (const h of this.nodeHandles) {
+        if (h.labelEl) h.labelEl.style.display = opts.showGraph ? "block" : "none";
+      }
+    }
   }
 
   private handlePointerDown = (ev: PointerEvent): void => {
@@ -844,7 +766,6 @@ export class UnifiedR3S2GraphLayer {
       }
       this.domElement.dataset.graphNodeCount = String(this.state.nodes.length);
       this.rebuildGraphOnShell(false);
-      this.renderSelectedCard();
     } catch {
       // Keep existing graph state if offline
     }
@@ -882,7 +803,7 @@ export class UnifiedR3S2GraphLayer {
     const writeCells: string[] = [];
     const lockedCells: string[] = [];
     let selectedCell: string | null = null;
-    const allowLabels = this.controlsBar !== null;
+    const allowLabels = this.allowLabels;
 
     nodes.forEach((node, idx) => {
       const { lat, lng } = graphNodeLatLng(node, idx, nodes.length);
@@ -1123,68 +1044,6 @@ export class UnifiedR3S2GraphLayer {
   private selectNode(nodeId: number): void {
     this.selectedId = nodeId;
     this.rebuildGraphOnShell(true);
-    this.renderSelectedCard();
-  }
-
-  private renderSelectedCard(): void {
-    if (!this.selectedCardEl || !this.state) return;
-    const node =
-      this.state.nodes.find((n) => n.id === this.selectedId) ||
-      this.state.nodes[0];
-    if (!node) return;
-    const acl = computeGraphAccess(
-      this.state,
-      this.inspectedPrincipalId,
-      node.id,
-    );
-    this.selectedCardEl.replaceChildren();
-
-    const info = document.createElement("div");
-    Object.assign(info.style, {
-      display: "flex",
-      flexDirection: "column",
-      gap: "1px",
-      minWidth: "0",
-    });
-
-    const top = document.createElement("div");
-    top.textContent = `#${node.id} ${node.slug} · ${acl.perm === "none" ? "LOCKED" : acl.perm.toUpperCase()}`;
-    Object.assign(top.style, {
-      fontSize: "10.5px",
-      fontWeight: "700",
-      color: "#ffffff",
-      whiteSpace: "nowrap",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-    });
-
-    const sub = document.createElement("div");
-    sub.textContent = `${this.state.nodes.length}N · R3 ±12,232 km · S2 9,429 km`;
-    Object.assign(sub.style, {
-      fontSize: "9.5px",
-      color: "rgba(190,190,198,0.78)",
-      whiteSpace: "nowrap",
-    });
-
-    info.appendChild(top);
-    info.appendChild(sub);
-
-    const link = document.createElement("a");
-    link.href = "/graph";
-    link.textContent = "GRAPH ↗";
-    Object.assign(link.style, {
-      fontSize: "10px",
-      fontWeight: "700",
-      color: "#000000",
-      background: "#ffffff",
-      padding: "4px 7px",
-      borderRadius: "4px",
-      textDecoration: "none",
-      whiteSpace: "nowrap",
-    });
-
-    this.selectedCardEl.appendChild(info);
-    this.selectedCardEl.appendChild(link);
   }
 
   private pickNodeAt(clientX: number, clientY: number): void {
