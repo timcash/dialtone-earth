@@ -1,4 +1,12 @@
 import {
+  actorVisibleChannels,
+  decidePendingAgentGrantByGrantId,
+  handleAgentAuthRoute,
+  listAgentSessions,
+  listPendingAgentGrantsForEmail,
+  resolveUnifiedActor,
+} from "./agent-auth.ts";
+import {
   handleAuthRoute,
   isMagicLinkEnabledForHost,
   verifySessionCookie,
@@ -6,14 +14,45 @@ import {
   type MagicLinkEnv,
 } from "./auth.ts";
 import { handleBootstrapRoute, type BootstrapEnv } from "./bootstrap.ts";
+import { handleDocsRoute } from "./docs.ts";
 import { handleEnrollRoute } from "./enroll.ts";
+import { handleGrantsRoute, type GrantsEnv } from "./grants.ts";
+import { handleGraphRoute } from "./graph.ts";
+import { handleHubRoute } from "./hub.ts";
 import { handleLiveRoute, type LiveControlEnv } from "./live.ts";
 import { tryServeLaneAsset } from "./lanes.ts";
+import {
+  decidePendingLoopPromoteGrantByGrantId,
+  listPendingLoopPromoteGrantsForEmail,
+} from "./loop-fsm.ts";
+import {
+  handleLoopsAndInviteRoute,
+  promoteGoalFromApprovedGrant,
+  recordChannelLoopCoordination,
+} from "./loops.ts";
+import { handleMcpRoute } from "./mcp.ts";
 import { handlePlatformRoute } from "./platform.ts";
-import { canViewChannel, loadRbacState, verifyCliBearerToken } from "./rbac.ts";
+import { handlePushRoute } from "./push.ts";
+import {
+  SUPERUSER_CHANNEL,
+  TEST_CHANNEL,
+  canAdminChannel,
+  canViewChannel,
+  hasTestWorkbenchAccess,
+  isSiteSuperuser,
+  listUserChannels,
+  loadRbacState,
+  verifyCliBearerToken,
+} from "./rbac.ts";
 import { handleRegistryRoute, type RegistryEnv } from "./registry.ts";
 import { handleStagingRoute } from "./staging.ts";
 import { handleUserUiConfigRoute } from "./user-config.ts";
+import {
+  handleVideoControlRoute,
+  listChannelEnabledPlugins,
+  type VideoControlEnv,
+} from "./video-control.ts";
+import { handleIosOtaRoute, type IosOtaEnv } from "./ios-ota.ts";
 import {
   buildRedactedShellAuditLog,
   listNetworkPresence,
@@ -22,12 +61,18 @@ import {
   recordUserPresence,
 } from "./presence.ts";
 import { redactText } from "./redact.ts";
+import {
+  readMeshJson,
+  serveMeshRead,
+  snapshotKeyForGatewayPath,
+  type MeshSnapshotEnv,
+} from "./mesh-snapshots.ts";
 
 export interface AssetFetcher {
   fetch(request: Request): Promise<Response>;
 }
 
-export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv {
+export interface GatewayEnv extends MagicLinkEnv, LiveControlEnv, RegistryEnv, BootstrapEnv, GrantsEnv, MeshSnapshotEnv {
   ASSETS?: AssetFetcher;
   /** Optional Workers VPC service binding that reaches the test.dialtone.earth dashboard origin through a Cloudflare Tunnel (no public hostname). */
   STAGING_ORIGIN?: { fetch: typeof fetch };
@@ -105,6 +150,227 @@ export async function handleGatewayRequest(
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
 
+  const docsResp = handleDocsRoute({
+    request,
+    securityHeaders: SECURITY_HEADERS,
+  });
+  if (docsResp) {
+    return docsResp;
+  }
+
+  if (url.pathname === "/graph" || url.pathname.startsWith("/graph/")) {
+    const graphResp = await handleGraphRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (graphResp) {
+      return graphResp;
+    }
+  }
+
+  if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
+    const mcpResp = await handleMcpRoute({
+      request,
+      env,
+      deps,
+      fetchImpl,
+      verifyAccessSubject: async () => {
+        const audMap = parseStringMap(env.ACCESS_AUD_MAP);
+        const expectedAud = audMap[host] ?? "";
+        const teamDomain = (env.ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
+        const assertion = extractAccessAssertion(request);
+        if (!assertion || !expectedAud || !teamDomain) return null;
+        const verified = await verifyJwt(assertion, expectedAud, teamDomain, fetchImpl);
+        return verified.valid && verified.subject ? verified.subject : null;
+      },
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (mcpResp) {
+      return mcpResp;
+    }
+  }
+
+  if (
+    url.pathname === "/api/admin/llm-invite" ||
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/loops(\/(coordinate|next|transition))?$/.test(url.pathname)
+  ) {
+    const loopInviteResp = await handleLoopsAndInviteRoute({
+      request,
+      env,
+      deps,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (loopInviteResp) {
+      return loopInviteResp;
+    }
+  }
+
+  if (url.pathname.startsWith("/api/push/")) {
+    const pushResp = await handlePushRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      fetchImpl,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (pushResp) {
+      return pushResp;
+    }
+  }
+
+  if (
+    url.pathname === "/api/agent" ||
+    url.pathname.startsWith("/api/agent/") ||
+    url.pathname.startsWith("/api/vault/lease/") ||
+    url.pathname === "/api/grants/revocations"
+  ) {
+    const agentResp = await handleAgentAuthRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      fetchImpl,
+      sendEmail: deps.sendEmail,
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+      onUpgradeRequested: async ({ actor, upgrade, pushSent, nowIso }) => {
+        const kv = env.DIALTONE_AUTH_TOKENS;
+        if (!kv) return undefined;
+        const fromLabel = upgrade.current_role || "custom";
+        const repoLabel = upgrade.requested_repos.length > 0 ? upgrade.requested_repos.join(", ") : "all repos";
+        const coord = await recordChannelLoopCoordination({
+          kv,
+          channel: upgrade.channel,
+          actor,
+          nowIso,
+          input: {
+            goal_id: upgrade.goal_id,
+            parent_id: upgrade.parent_id,
+            kind: "proposal",
+            status: "open",
+            title: `Access upgrade: ${upgrade.agent_name} (${fromLabel} -> ${upgrade.requested_role})`,
+            summary: `Requested ${fromLabel} -> ${upgrade.requested_role} [${repoLabel}] — For: ${upgrade.reason} (grant=${upgrade.grant_id}, upgrade=${upgrade.upgrade_id}, push_sent=${pushSent})`,
+            target_repos: upgrade.requested_repos,
+            host: upgrade.agent_name,
+            transport: "http",
+          },
+        }).catch(() => null);
+        return coord?.ok ? coord.entry?.id : undefined;
+      },
+    });
+    if (agentResp) {
+      return agentResp;
+    }
+  }
+
+  if (
+    url.pathname === "/join" ||
+    url.pathname === "/join/llm" ||
+    url.pathname === "/auth/grant" ||
+    url.pathname.startsWith("/api/grants/") ||
+    url.pathname === "/api/vault" ||
+    url.pathname.startsWith("/api/vault/")
+  ) {
+    const grantResp = await handleGrantsRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      deps,
+      agentHooks: {
+        listPendingAgentGrants: async (hOpts) => {
+          const [agentGrants, promoteGrants] = await Promise.all([
+            listPendingAgentGrantsForEmail(hOpts),
+            listPendingLoopPromoteGrantsForEmail(hOpts),
+          ]);
+          return [
+            ...(agentGrants as unknown as Array<Record<string, unknown>>),
+            ...promoteGrants,
+          ];
+        },
+        decidePendingAgentGrant: async (hOpts) => {
+          if (hOpts.grantId.startsWith("gr_prom_")) {
+            const promOut = await decidePendingLoopPromoteGrantByGrantId({
+              ...hOpts,
+              onApproved: async (grant) => {
+                await promoteGoalFromApprovedGrant({
+                  kv: hOpts.kv,
+                  grant,
+                  approverEmail: hOpts.approverEmail,
+                  nowIso: hOpts.nowIso,
+                });
+              },
+            });
+            if (promOut.found && promOut.ok && promOut.channel && promOut.goal_id) {
+              const approved = promOut.status === "approved";
+              await recordChannelLoopCoordination({
+                kv: hOpts.kv,
+                channel: promOut.channel,
+                actor: {
+                  authenticated: true,
+                  kind: "human",
+                  principal: hOpts.approverEmail,
+                  email: hOpts.approverEmail,
+                  isSuperuser: true,
+                  effective_scopes: ["*"],
+                  via: "cli-token",
+                  status: 200,
+                },
+                nowIso: hOpts.nowIso,
+                input: {
+                  goal_id: promOut.goal_id,
+                  kind: approved ? "handoff" : "note",
+                  status: approved ? "done" : "open",
+                  title: `[FSM] ${promOut.goal_id}: ${approved ? "PROMOTED" : "Promotion denied"}`,
+                  summary: `${promOut.scope || promOut.status} by ${hOpts.approverEmail}${promOut.reason ? ` — ${promOut.reason}` : ""} (grant=${promOut.grant_id || hOpts.grantId})`,
+                  host: "dialtone-ios",
+                  transport: "http",
+                },
+              }).catch(() => {});
+            }
+            return promOut;
+          }
+
+          const out = await decidePendingAgentGrantByGrantId(hOpts);
+          if (out.found && out.ok && out.grant_type === "agent_upgrade" && out.channel) {
+            const approved = out.status === "approved";
+            const repoLabel = out.repos && out.repos.length > 0 ? out.repos.join(", ") : "all repos";
+            await recordChannelLoopCoordination({
+              kv: hOpts.kv,
+              channel: out.channel,
+              actor: {
+                authenticated: true,
+                kind: "human",
+                principal: hOpts.approverEmail,
+                email: hOpts.approverEmail,
+                isSuperuser: true,
+                effective_scopes: ["*"],
+                via: "cli-token",
+                status: 200,
+              },
+              nowIso: hOpts.nowIso,
+              input: {
+                kind: approved ? "handoff" : "note",
+                status: approved ? "done" : "blocked",
+                title: `Access upgrade ${approved ? "approved" : "denied"}: ${out.node_name || out.session_id || "agent"}`,
+                summary: `${out.scope || out.status} [${repoLabel}] by ${hOpts.approverEmail}${out.reason ? ` — For: ${out.reason}` : ""} (grant=${out.grant_id || hOpts.grantId})`,
+                target_repos: out.repos,
+                host: "dialtone-ios",
+                transport: "http",
+              },
+            }).catch(() => {});
+          }
+          return out;
+        },
+      },
+      nowSec: deps.nowSec ? deps.nowSec() : undefined,
+    });
+    if (grantResp) {
+      return grantResp;
+    }
+  }
+
   if (
     url.pathname === "/login" ||
     url.pathname.startsWith("/auth/") ||
@@ -151,6 +417,21 @@ export async function handleGatewayRequest(
     return bootstrapResponse;
   }
 
+  // Unified zero-GitHub hub routes: /admin, /p*, /api/p*, /c/<ch>*, /api/c/<ch>/{plugins,invites},
+  // /join/<token>*, /tests, /api/tests/{runs,latest}.
+  {
+    const hubNowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+    const hubResp = await handleHubRoute({
+      request,
+      env,
+      securityHeaders: SECURITY_HEADERS,
+      nowSec: hubNowSec,
+    });
+    if (hubResp) {
+      return hubResp;
+    }
+  }
+
   // LoopClimber-adapted platform routes: /dialtone/admin, /<channel>/admin, /<channel> (e.g. /metal),
   // /dialtone/code*, /dialtone/deployments, /<channel>/logs*, /api/cli/auth/*, /api/lanes/*, /api/admin/*, /api/channels/<ch>/mesh/*.
   {
@@ -179,6 +460,21 @@ export async function handleGatewayRequest(
     if (liveResponse) {
       return liveResponse;
     }
+  }
+
+  if (
+    (url.pathname === "/install.sh" || url.pathname === "/install.ps1") &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    const file = url.pathname.slice(1);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        ...SECURITY_HEADERS,
+        Location: `/releases/dialtone/latest/download/${file}`,
+        "Cache-Control": "no-store",
+      },
+    });
   }
 
   if (
@@ -219,10 +515,19 @@ export async function handleGatewayRequest(
   const isUserUiConfigMutation =
     url.pathname === "/api/user/ui-config" &&
     (request.method === "PUT" || request.method === "DELETE");
+  const isVideoControlMutation =
+    request.method === "POST" &&
+    /^\/api\/channels\/[a-z0-9][a-z0-9-]{0,31}\/(control\/(claim|release|heartbeat)|video\/ticket|robot-chat\/(chat|estop)|agents\/(report|ping|sweep|[a-z0-9._-]+\/(start|stop|restart))|logs)$/.test(
+      url.pathname,
+    );
+  const isIosOtaUpload =
+    url.pathname === "/api/ios/ota/upload" && request.method === "PUT";
 
   if (
     !isPresenceUpdate &&
     !isUserUiConfigMutation &&
+    !isVideoControlMutation &&
+    !isIosOtaUpload &&
     request.method !== "GET" &&
     request.method !== "HEAD"
   ) {
@@ -279,64 +584,181 @@ export async function handleGatewayRequest(
 
   if (url.pathname === "/api/session") {
     const requestedChannel = (url.searchParams.get("channel") || "").trim().toLowerCase();
-    if (requestedChannel) {
-      const rbac = await loadRbacState(env);
-      let email = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
-      if (!email) {
-        const cli = await verifyCliBearerToken(request, env);
-        if (cli.valid) email = cli.email;
-      }
-      if (email && canViewChannel(env, rbac, email, requestedChannel)) {
-        return jsonResponse(
-          {
-            authenticated: true,
-            mode: "live",
-            network: requestedChannel,
-            channel: requestedChannel,
-            api_prefix: `/api/channels/${encodeURIComponent(requestedChannel)}/mesh`,
-            hostname: host,
-            subject: email,
-            gateway: gatewayMode,
-            login_url: loginUrl,
-            logout_url: logoutUrl,
-          },
-          200,
-        );
+    const rbac = await loadRbacState(env);
+    let email = auth.valid && auth.subject ? auth.subject.toLowerCase() : "";
+    let viaBearer = false;
+    if (!email) {
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid) {
+        email = cli.email;
+        viaBearer = true;
       }
     }
-    if (auth.valid && origins.length > 0) {
-      const subject = auth.subject ?? "verified-user";
-      const sessionId = auth.sessionId ?? `sess-${subject}`;
-      await recordUserPresence(env.DIALTONE_AUTH_TOKENS, {
-        request,
-        host,
-        subject,
-        sessionId,
-        nowSec,
-        preserveExistingView: true,
+    if (email) {
+      const isSuperuser = isSiteSuperuser(env, rbac, email);
+      const canTestSite = hasTestWorkbenchAccess(env, rbac, email);
+      const visibleSlugs = listUserChannels(env, rbac, email);
+      const visibleChannels = visibleSlugs.map((slug) => {
+        const ch = rbac.channels[slug];
+        const member = ch?.members?.[email];
+        const canAdmin = canAdminChannel(env, rbac, email, slug);
+        const role: string = isSuperuser
+          ? "superuser"
+          : canAdmin
+            ? "admin"
+            : member?.role || "viewer";
+        const enabledPlugins = listChannelEnabledPlugins(ch);
+        return {
+          slug,
+          label: ch?.label || slug,
+          role,
+          can_admin: canAdmin,
+          is_superuser_channel: slug === SUPERUSER_CHANNEL,
+          is_test_channel: slug === TEST_CHANNEL,
+          member_count: Object.keys(ch?.members || {}).length,
+          plugin_count: enabledPlugins.length,
+          authorized_plugins: enabledPlugins,
+        };
       });
+      const adminChannels = visibleChannels.filter((c) => c.can_admin).map((c) => c.slug);
+      const activeChannel =
+        (requestedChannel && canViewChannel(env, rbac, email, requestedChannel) ? requestedChannel : "") ||
+        (visibleSlugs.includes(networkLabelForHost(host)) ? networkLabelForHost(host) : "") ||
+        (visibleSlugs.includes("metal") ? "metal" : "") ||
+        visibleSlugs[0] ||
+        null;
+
+      let pendingApprovals = 0;
+      if (isSuperuser && env.DIALTONE_AUTH_TOKENS) {
+        try {
+          const rawIdx = await env.DIALTONE_AUTH_TOKENS.get("grant:pending:v1");
+          if (rawIdx) {
+            const ids = JSON.parse(rawIdx) as unknown;
+            if (Array.isArray(ids)) pendingApprovals += ids.length;
+          }
+          const agentSessions = await listAgentSessions(env.DIALTONE_AUTH_TOKENS, nowSec);
+          pendingApprovals += agentSessions.filter((s) => s.status === "pending").length;
+        } catch {
+          // ignore
+        }
+      }
+
+      const sessionId = auth.sessionId ?? `sess-${email}`;
+      if (auth.valid && origins.length > 0) {
+        await recordUserPresence(env.DIALTONE_AUTH_TOKENS, {
+          request,
+          host,
+          subject: email,
+          sessionId,
+          nowSec,
+          preserveExistingView: true,
+        });
+      }
+
+      const topRole = isSuperuser
+        ? "superuser"
+        : adminChannels.length > 0
+          ? "admin"
+          : "member";
+
       return jsonResponse(
         {
           authenticated: true,
           mode: "live",
-          network: networkLabelForHost(host),
+          network: activeChannel,
+          channel: activeChannel,
+          api_prefix: activeChannel
+            ? `/api/channels/${encodeURIComponent(activeChannel)}/mesh`
+            : "/api/mesh",
           hostname: host,
-          subject,
+          subject: email,
+          email,
+          role: topRole,
+          is_superuser: isSuperuser,
+          can_access_test_site: canTestSite,
+          test_site_url: canTestSite ? "https://test.dialtone.earth" : null,
+          channels: visibleChannels,
+          admin_channels: adminChannels,
+          pending_approvals: pendingApprovals,
           session_id: sessionId,
           origin_count: origins.length,
-          gateway: gatewayMode,
+          gateway: viaBearer ? "cli-bearer" : gatewayMode,
           login_url: loginUrl,
           logout_url: logoutUrl,
         },
         200,
       );
     }
+
+    // Scoped LLM agent bearer token support on /api/session
+    const agentActor = await resolveUnifiedActor(request, env, host, nowSec);
+    if (agentActor.authenticated && agentActor.kind === "agent") {
+      const visibleSlugs = actorVisibleChannels(env, rbac, agentActor);
+      const visibleChannels = visibleSlugs.map((slug) => {
+        const ch = rbac.channels[slug];
+        const enabledPlugins = listChannelEnabledPlugins(ch);
+        return {
+          slug,
+          label: ch?.label || slug,
+          role: "agent",
+          can_admin: false,
+          is_superuser_channel: slug === SUPERUSER_CHANNEL,
+          is_test_channel: slug === TEST_CHANNEL,
+          member_count: Object.keys(ch?.members || {}).length,
+          plugin_count: enabledPlugins.length,
+          authorized_plugins: enabledPlugins,
+        };
+      });
+      const activeChannel =
+        (requestedChannel && visibleSlugs.includes(requestedChannel) ? requestedChannel : "") ||
+        agentActor.channel ||
+        visibleSlugs[0] ||
+        null;
+      return jsonResponse(
+        {
+          authenticated: true,
+          mode: "live",
+          kind: "agent",
+          network: activeChannel,
+          channel: activeChannel,
+          hostname: host,
+          subject: agentActor.principal,
+          email: agentActor.principal,
+          sponsor: agentActor.email,
+          role: "agent",
+          is_superuser: false,
+          can_access_test_site: visibleSlugs.includes(TEST_CHANNEL),
+          test_site_url: visibleSlugs.includes(TEST_CHANNEL) ? "https://test.dialtone.earth" : null,
+          channels: visibleChannels,
+          admin_channels: [],
+          effective_scopes: agentActor.effective_scopes,
+          expires_at: agentActor.expires_at_unix
+            ? new Date(agentActor.expires_at_unix * 1000).toISOString()
+            : null,
+          pending_approvals: 0,
+          gateway: "agent-bearer",
+          login_url: loginUrl,
+          logout_url: logoutUrl,
+        },
+        200,
+      );
+    }
+
     return jsonResponse(
       {
         authenticated: false,
         mode: "simulated",
         network: null,
+        channel: null,
         hostname: host,
+        email: null,
+        role: "guest",
+        is_superuser: false,
+        can_access_test_site: false,
+        test_site_url: null,
+        channels: [],
+        admin_channels: [],
+        pending_approvals: 0,
         gateway: gatewayMode,
         login_url: loginUrl,
         logout_url: logoutUrl,
@@ -357,8 +779,79 @@ export async function handleGatewayRequest(
     );
   }
 
+  // 1-Tap Direct Ad-Hoc OTA iOS App Self-Update endpoints (/api/ios/ota/*)
+  if (url.pathname.startsWith("/api/ios/ota/")) {
+    const unified = await resolveUnifiedActor(request, env, host, nowSec);
+    const actorEmail = unified.authenticated
+      ? unified.kind === "agent"
+        ? unified.principal
+        : unified.email
+      : auth.valid && auth.subject
+        ? auth.subject.toLowerCase()
+        : "";
+    const otaResp = await handleIosOtaRoute({
+      request,
+      url,
+      env: env as IosOtaEnv,
+      actorEmail,
+      securityHeaders: SECURITY_HEADERS,
+      nowMs: nowSec * 1000,
+    });
+    if (otaResp) return otaResp;
+  }
+
+  // Channel-scoped P0/P1/P2 Video Priority, Control Lease, Cameras, Agents, Logs, and Robot-Chat Plugin APIs
+  if (url.pathname.startsWith("/api/channels/")) {
+    const unified = await resolveUnifiedActor(request, env, host, nowSec);
+    const actorEmail = unified.authenticated
+      ? unified.kind === "agent"
+        ? unified.principal
+        : unified.email
+      : auth.valid && auth.subject
+        ? auth.subject.toLowerCase()
+        : "";
+    const metalOriginBase =
+      origins[0] ||
+      (env.METAL_ORIGIN ? (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "") : "");
+    const videoOriginFetch: typeof fetch | undefined = metalOriginBase
+      ? async (input, init) => {
+          const headers = new Headers(init?.headers || undefined);
+          if (env.MESH_ORIGIN_TOKEN && !headers.has("Authorization")) {
+            headers.set("Authorization", `Bearer ${env.MESH_ORIGIN_TOKEN}`);
+          }
+          const nextInit: RequestInit = { ...init, headers };
+          if (env.METAL_ORIGIN) {
+            try {
+              return await env.METAL_ORIGIN.fetch(input, nextInit);
+            } catch {
+              return fetchImpl(input, nextInit);
+            }
+          }
+          return effectiveOriginFetch(input, nextInit);
+        }
+      : undefined;
+    const videoCtrlResp = await handleVideoControlRoute({
+      request,
+      url,
+      env: env as VideoControlEnv,
+      actorEmail,
+      actor: unified.authenticated ? unified : undefined,
+      originFetch: videoOriginFetch,
+      pingFetch: fetchImpl,
+      originBaseUrl: metalOriginBase || undefined,
+      securityHeaders: SECURITY_HEADERS,
+      nowMs: nowSec * 1000,
+    });
+    if (videoCtrlResp) return videoCtrlResp;
+  }
+
   if (url.pathname === "/api/user/ui-config") {
-    if (!auth.valid) {
+    let subject = auth.valid && auth.subject ? auth.subject : "";
+    if (!subject) {
+      const cli = await verifyCliBearerToken(request, env);
+      if (cli.valid) subject = cli.email;
+    }
+    if (!subject) {
       return jsonResponse(
         {
           error: magicLinkEnabled
@@ -373,7 +866,7 @@ export async function handleGatewayRequest(
       request,
       kv: env.DIALTONE_AUTH_TOKENS,
       host,
-      subject: auth.subject ?? "verified-user",
+      subject,
       nowSec,
       securityHeaders: SECURITY_HEADERS,
     });
@@ -436,23 +929,39 @@ export async function handleGatewayRequest(
       nowSec,
       preserveExistingView: true,
     });
-    const [sessionsPayload, fullStatePayload] =
-      origins.length > 0
-        ? await Promise.all([
-            fetchJsonFromOrigins(
-              origins,
-              "/api/shell/sessions",
-              env.MESH_ORIGIN_TOKEN,
-              effectiveOriginFetch,
-            ),
-            fetchJsonFromOrigins(
-              origins,
-              "/api/state",
-              env.MESH_ORIGIN_TOKEN,
-              effectiveOriginFetch,
-            ),
-          ])
-        : [null, null];
+    const meshChannel = networkLabelForHost(host);
+    const [sessionsPayload, fullStatePayload] = await Promise.all([
+      readMeshJson(
+        env,
+        meshChannel,
+        "shell/sessions",
+        nowSec * 1000,
+        origins.length > 0
+          ? () =>
+              fetchJsonFromOrigins(
+                origins,
+                "/api/shell/sessions",
+                env.MESH_ORIGIN_TOKEN,
+                effectiveOriginFetch,
+              )
+          : null,
+      ),
+      readMeshJson(
+        env,
+        meshChannel,
+        "full-state",
+        nowSec * 1000,
+        origins.length > 0
+          ? () =>
+              fetchJsonFromOrigins(
+                origins,
+                "/api/state",
+                env.MESH_ORIGIN_TOKEN,
+                effectiveOriginFetch,
+              )
+          : null,
+      ),
+    ]);
 
     const defaultNode =
       typeof fullStatePayload?.node === "string" && fullStatePayload.node
@@ -503,15 +1012,6 @@ export async function handleGatewayRequest(
     );
   }
 
-  if (origins.length === 0) {
-    return jsonResponse(
-      {
-        error: "No Dialtone mesh origin enrolled for this hostname",
-      },
-      503,
-    );
-  }
-
   const isTestRoute =
     url.pathname === "/api/mesh/tests" ||
     url.pathname.startsWith("/api/mesh/test-runs/");
@@ -520,12 +1020,31 @@ export async function handleGatewayRequest(
       ? [env.TEST_DASHBOARD_ORIGIN.trim(), ...origins]
       : origins;
 
-  return proxyToEnrolledOrigins(
-    targetOrigins,
-    upstreamPath,
-    env.MESH_ORIGIN_TOKEN,
-    effectiveOriginFetch,
-  );
+  // DO snapshot first (fresh <= 30s), then the tunnel/origin, then a stale snapshot.
+  return serveMeshRead({
+    env,
+    channel: networkLabelForHost(host),
+    key: snapshotKeyForGatewayPath(url.pathname, url.searchParams),
+    nowMs: nowSec * 1000,
+    securityHeaders: SECURITY_HEADERS,
+    viaOrigin:
+      origins.length === 0
+        ? null
+        : () =>
+            proxyToEnrolledOrigins(
+              targetOrigins,
+              upstreamPath,
+              env.MESH_ORIGIN_TOKEN,
+              effectiveOriginFetch,
+            ),
+    noOrigin: () =>
+      jsonResponse(
+        {
+          error: "No Dialtone mesh origin enrolled for this hostname",
+        },
+        503,
+      ),
+  });
 }
 
 export function resolveAllowedUpstreamPath(

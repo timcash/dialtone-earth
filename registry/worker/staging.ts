@@ -105,6 +105,7 @@ export async function handleStagingRoute({
     url.pathname === "/favicon.ico" ||
     url.pathname === "/land.h3.json" ||
     url.pathname === "/auth-globe.js" ||
+    url.pathname === "/graph-app.js" ||
     url.pathname.startsWith("/assets/");
   if (
     isPublicAuthAsset &&
@@ -133,7 +134,7 @@ export async function handleStagingRoute({
       authorizedOwner = true;
       actorEmail = ownerEmail;
     } else {
-      const cli = await verifyCliBearerToken(request, env);
+      const cli = await verifyCliBearerToken(request, env, fetchImpl);
       if (cli.valid && cli.testAccess) {
         authorizedOwner = true;
         actorEmail = cli.email;
@@ -251,12 +252,39 @@ export async function handleStagingRoute({
     }
   }
 
-  // Explicit Cloudflare Edge E2E trigger (?target=edge): executes directly inside the Worker
-  // without touching any workstation or cloud VM origin.
+  // Owner verified: serve Edge platform & hub routes (/admin, /dialtone/admin, /<channel>/admin, /p*, /tests, /api/admin/*, /api/p*, /api/c/*, /api/vault/*, /api/grants/*, /api/push/*, /api/cli/auth/*)
+  // directly via handleHubRoute / handlePlatformRoute / handleGrantsRoute instead of proxying them to MESH_ORIGINS_MAP.
   if (
-    url.pathname === "/api/tests/run" &&
-    request.method === "POST" &&
-    url.searchParams.get("target") === "edge"
+    url.pathname === "/admin" ||
+    url.pathname === "/admin/" ||
+    url.pathname === "/dialtone/admin" ||
+    url.pathname === "/dialtone/admin/" ||
+    /^\/[a-z0-9][a-z0-9-]{0,31}\/admin\/?$/.test(url.pathname) ||
+    url.pathname === "/p" ||
+    url.pathname === "/p/" ||
+    url.pathname.startsWith("/p/") ||
+    url.pathname === "/tests" ||
+    url.pathname === "/tests/" ||
+    url.pathname === "/api/p" ||
+    url.pathname.startsWith("/api/p/") ||
+    url.pathname.startsWith("/api/c/") ||
+    url.pathname.startsWith("/api/admin/") ||
+    url.pathname.startsWith("/api/vault/") ||
+    url.pathname.startsWith("/api/grants/") ||
+    url.pathname.startsWith("/api/push/") ||
+    url.pathname.startsWith("/api/cli/auth/")
+  ) {
+    return null;
+  }
+
+  // Canonical site capability test specs & explicit Cloudflare Edge E2E endpoints (?target=edge):
+  // execute directly inside the Worker so Web and iOS share identical live capability & E2E data.
+  if (
+    (url.pathname === "/api/tests/capabilities" && (request.method === "GET" || request.method === "HEAD")) ||
+    (url.pathname === "/api/tests/run" && request.method === "POST" && url.searchParams.get("target") === "edge") ||
+    ((url.pathname === "/api/tests" || url.pathname === "/api/pipeline") &&
+      (request.method === "GET" || request.method === "HEAD") &&
+      url.searchParams.get("target") === "edge")
   ) {
     const edgeRun = await handleStagingEdgeFallback(request, env, securityHeaders, {
       fetchImpl,
@@ -329,6 +357,15 @@ export async function handleStagingRoute({
         if (upstream.status >= 502 && upstream.status <= 504) {
           lastUpstreamResp = upstream;
           continue;
+        }
+        // Cloudflare blocks direct-IP Worker fetches with HTTP 403 "error code: 1003".
+        // Treat that as an unusable origin so staging falls back cleanly to the Edge UI.
+        if (upstream.status === 403) {
+          const preview = await upstream.clone().text();
+          if (preview.includes("error code: 1003")) {
+            lastUpstreamResp = upstream;
+            continue;
+          }
         }
         const outHeaders = stagingHeaders(
           securityHeaders,

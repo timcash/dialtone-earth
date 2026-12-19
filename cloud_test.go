@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -180,5 +182,137 @@ func TestCloudOriginStagingDashboardAndDiagRunner(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "cloud serve") {
 		t.Fatalf("cloud help missing 'cloud serve': %s", stdout.String())
+	}
+}
+
+func TestCloudOriginCapabilitiesAndHardenedInvite(t *testing.T) {
+	var lastTTLSecs int64
+	meshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/probe":
+			_, _ = w.Write([]byte(`{"ok":true,"status":"ok"}`))
+		case "/api/invites":
+			var body struct {
+				Channel string `json:"channel"`
+				TTLSecs int64  `json:"ttl_secs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastTTLSecs = body.TTLSecs
+			_, _ = w.Write([]byte(`{"invite":"dialtone-invite-v2:eyJjaGFubmVsIjoibWV0YWwifQ","expires_at_unix":1800000000}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer meshSrv.Close()
+
+	// Create a temp HOME with ~/.dialtone/api-token so primary HTTP /api/invites path runs in test
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	dialtoneDir := tmpHome + "/.dialtone"
+	if err := os.MkdirAll(dialtoneDir, 0o700); err != nil {
+		t.Fatalf("mkdir .dialtone: %v", err)
+	}
+	if err := os.WriteFile(dialtoneDir+"/api-token", []byte("local-dialtone-api-token\n"), 0o600); err != nil {
+		t.Fatalf("write api-token: %v", err)
+	}
+
+	token := "origin-hardening-secret-token-2026"
+	handler, err := NewCloudOriginHandler(CloudServerConfig{
+		MeshOrigin: meshSrv.URL,
+		Token:      token,
+		DataDir:    t.TempDir(),
+		Nodes:      []string{"vm-us", "vm-eu", "vm-asia"},
+	})
+	if err != nil {
+		t.Fatalf("NewCloudOriginHandler failed: %v", err)
+	}
+
+	// 1. GET /api/origin/capabilities -> 200 with build SHA, routes, 600s cap, mesh_ok
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/origin/capabilities", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("capabilities status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Dialtone-Origin-Build") == "" {
+		t.Fatalf("missing X-Dialtone-Origin-Build header")
+	}
+	var caps struct {
+		OK              bool     `json:"ok"`
+		BuildSHA256     string   `json:"build_sha256"`
+		Routes          []string `json:"routes"`
+		InviteMaxTTLSec int64    `json:"invite_max_ttl_sec"`
+		MeshOK          bool     `json:"mesh_ok"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &caps); err != nil {
+		t.Fatalf("decode capabilities: %v", err)
+	}
+	if !caps.OK || !caps.MeshOK || caps.InviteMaxTTLSec != 600 || len(caps.BuildSHA256) < 16 {
+		t.Fatalf("unexpected capabilities payload: %+v", caps)
+	}
+	hasInvite := false
+	for _, rt := range caps.Routes {
+		if rt == "/api/origin/invite" {
+			hasInvite = true
+		}
+	}
+	if !hasInvite {
+		t.Fatalf("capabilities routes missing /api/origin/invite: %v", caps.Routes)
+	}
+
+	// 2. Reject tampered HMAC signature with 403
+	nowTs := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/origin/invite?channel=metal&ttl=48h", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Dialtone-Grant-Id", "gr_test123")
+	req.Header.Set("X-Dialtone-Approver", "timcash@gmail.com")
+	req.Header.Set("X-Dialtone-Target-Node", "node-abc")
+	req.Header.Set("X-Dialtone-Invite-Ts", nowTs)
+	req.Header.Set("X-Dialtone-Invite-Sig", strings.Repeat("0", 64))
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("tampered HMAC status=%d want 403", rec.Code)
+	}
+
+	// 3. Valid HMAC + ttl=48h is clamped to 10m (600s)
+	goodSig := computeOriginInviteHMAC(token, nowTs, "gr_test123", "metal", "node-abc", "timcash@gmail.com")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/origin/invite?channel=metal&ttl=48h", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Dialtone-Grant-Id", "gr_test123")
+	req.Header.Set("X-Dialtone-Approver", "timcash@gmail.com")
+	req.Header.Set("X-Dialtone-Target-Node", "node-abc")
+	req.Header.Set("X-Dialtone-Invite-Ts", nowTs)
+	req.Header.Set("X-Dialtone-Invite-Sig", goodSig)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid HMAC invite status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	if lastTTLSecs != 600 {
+		t.Fatalf("expected 48h to be clamped to 600s, got %d", lastTTLSecs)
+	}
+	if !strings.Contains(rec.Body.String(), `"ttl":"10m"`) || !strings.Contains(rec.Body.String(), `"ttl_clamped":true`) {
+		t.Fatalf("expected ttl=10m and ttl_clamped=true in body: %s", rec.Body.String())
+	}
+
+	// 4. Rate limit kicks in after 10 invites/min -> 11th request returns 429
+	for i := 0; i < 9; i++ {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, "/api/origin/invite?channel=metal&ttl=5m", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("invite #%d status=%d want 200", i+2, rec.Code)
+		}
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/origin/invite?channel=metal&ttl=5m", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th invite status=%d want 429", rec.Code)
 	}
 }

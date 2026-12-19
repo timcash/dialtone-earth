@@ -269,7 +269,9 @@ export async function handleAuthRoute(
     }
     const existing = await verifySessionCookie(request, env, host, nowSec);
     if (existing.valid) {
-      return redirectResponse("/", securityHeaders);
+      const nextRaw = (url.searchParams.get("next") || "").trim();
+      const safeNext = nextRaw.startsWith("/") && !nextRaw.startsWith("//") ? nextRaw : "/";
+      return redirectResponse(safeNext, securityHeaders);
     }
     const sent = url.searchParams.get("sent") === "1";
     const err = url.searchParams.get("error") ?? "";

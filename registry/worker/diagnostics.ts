@@ -1,4 +1,6 @@
 import type { KvNamespaceBinding } from "./auth.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
+import { sweepExpiredChannelLeases } from "./grants.ts";
 import type { R2BucketBinding } from "./registry.ts";
 import { redactText } from "./redact.ts";
 
@@ -8,6 +10,8 @@ export interface DiagnosticsEnv {
   SESSION_SIGNING_KEY?: string;
   MESH_ORIGINS_MAP?: string;
   MESH_ORIGIN_TOKEN?: string;
+  METAL_ORIGIN?: { fetch: typeof fetch };
+  METAL_ORIGIN_URL?: string;
   STAGING_ORIGIN?: { fetch: typeof fetch };
   BROWSER?: unknown;
 }
@@ -89,7 +93,7 @@ const SAFE_LOOP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$/;
 const SAFE_TEST_ID_RE = /^[a-f0-9]{32}$/;
 
 const DIAG_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 function diagHeaders(
   securityHeaders: Record<string, string>,
@@ -708,6 +712,109 @@ export async function handleDiagnosticsRoute(
   return null;
 }
 
+export interface CapabilityUiTestSpec {
+  id: string;
+  category: string;
+  title: string;
+  page: string;
+  selector: string;
+  requiredSelectors: string[];
+  description: string;
+}
+
+export const SITE_CAPABILITY_UI_TESTS: CapabilityUiTestSpec[] = [
+  {
+    id: "ui.superuser.channels_db",
+    category: "Superuser Admin",
+    title: "Channels Database & Per-Channel Admin Assignment",
+    page: "/dialtone/admin",
+    selector: "#channels-table",
+    requiredSelectors: ["#channels-table", "#create-channel-form", ".assign-ch-admin-form"],
+    description: "Database table of all channels, per-channel admin assignment, and channel creation form.",
+  },
+  {
+    id: "ui.superuser.plugins_db",
+    category: "Superuser Admin",
+    title: "Plugins Database & Global Plugin Page Creator",
+    page: "/dialtone/admin",
+    selector: "#plugins-table",
+    requiredSelectors: ["#plugins-table", "#create-plugin-form"],
+    description: "Database table of global /p/<plugin> pages with create/update/delete controls.",
+  },
+  {
+    id: "ui.superuser.vault_keys",
+    category: "Secret Keys & Vault",
+    title: "Secret Keys Add, Rotate, Rollback & Cancel",
+    page: "/dialtone/admin",
+    selector: "#vault-keys-section",
+    requiredSelectors: ["#vault-keys-table", "#vault-key-form"],
+    description: "Superuser encrypted R2 vault key table with add/rotate, rollback, cancel old, and delete controls.",
+  },
+  {
+    id: "ui.superuser.signing_keyring",
+    category: "Secret Keys & Vault",
+    title: "Ed25519 Signing Keyring Roll Out, Roll Back & Cancel",
+    page: "/dialtone/admin",
+    selector: "#signing-keys-section",
+    requiredSelectors: ["#signing-keys-table", "#sk-rotate-keep-btn", "#sk-rotate-cancel-btn"],
+    description: "Roll out new Ed25519 lease signing keys, roll back to previous keys, or cancel old keys.",
+  },
+  {
+    id: "ui.superuser.ios_approvals",
+    category: "iOS Push & Approvals",
+    title: "iOS Approver App 1-Tap Pairing & Push Controls",
+    page: "/dialtone/admin",
+    selector: "#ios-approver-section",
+    requiredSelectors: ["#ios-approver-section", "#pair-ios-btn", "#test-ios-push-btn"],
+    description: "1-tap dialtone://pair deep-link generator, test push trigger, and registered iPhone list.",
+  },
+  {
+    id: "ui.superuser.hosted_code_rbac",
+    category: "Zero-GitHub Code",
+    title: "Hosted Repositories & Email Collaborator Invites",
+    page: "/dialtone/admin",
+    selector: "#repo-invite-form",
+    requiredSelectors: ["#repo-invite-form"],
+    description: "Zero-GitHub code/plugin repository inventory and scoped email invite form.",
+  },
+  {
+    id: "ui.channel.version_pinned_plugins",
+    category: "Channel Admin",
+    title: "Channel-Scoped Version-Pinned Plugin Authorization",
+    page: "/metal/admin",
+    selector: "#channel-plugins-table",
+    requiredSelectors: ["#channel-plugins-table", "#authorize-plugin-form"],
+    description: "Per-channel admin table authorizing specific plugin versions independently of global pages.",
+  },
+  {
+    id: "ui.channel.vm_quick_join",
+    category: "Channel Admin",
+    title: "1-Line VM Quick-Join Bootstrap Links",
+    page: "/metal/admin",
+    selector: "#mint-join-form",
+    requiredSelectors: ["#mint-join-form"],
+    description: "Mint 1-line curl/PowerShell bootstrap commands installing channel-pinned plugins.",
+  },
+  {
+    id: "ui.public.plugin_catalog",
+    category: "Public Hub",
+    title: "Unified /p Plugin & Release Catalog",
+    page: "/p",
+    selector: ".grid",
+    requiredSelectors: ["main", ".grid"],
+    description: "Public zero-GitHub plugin index with install commands, OS binaries, and HEAD SHAs.",
+  },
+  {
+    id: "ui.public.tests_matrix",
+    category: "Public Hub",
+    title: "Live /tests Plugin Verification Matrix",
+    page: "/tests",
+    selector: "table",
+    requiredSelectors: ["table"],
+    description: "Published Mode B plugin test runs and pass/fail matrix across channels.",
+  },
+];
+
 function renderCloudDashboardHtml(
   report: DiagLoopReport | null,
   modeLabel: string,
@@ -718,7 +825,21 @@ function renderCloudDashboardHtml(
   const runnerNode = report?.runner_node || "cloudflare-worker";
   const statusText = report
     ? `${report.status.toUpperCase()} (${summary.passed} pass / ${summary.failed} fail / ${summary.skipped} skip / ${summary.total} total) via ${runnerNode}`
-    : "No cloud test run recorded yet. Click Run End-to-End Tests to execute directly on Cloudflare + Google VMs.";
+    : "Ready. Run Visual UI Walkthrough or Cloud End-to-End Tests below.";
+
+  const capabilityRowsHtml = SITE_CAPABILITY_UI_TESTS.map((t, idx) => {
+    return `<tr class="cap-row" data-cap-id="${escapeHtml(t.id)}" data-page="${escapeHtml(t.page)}" data-selector="${escapeHtml(t.selector)}">
+      <td><span class="badge st-pending cap-badge" id="cap-badge-${idx}">READY</span></td>
+      <td><span class="cat-pill">${escapeHtml(t.category)}</span></td>
+      <td>
+        <div><strong>${escapeHtml(t.title)}</strong></div>
+        <div class="muted" style="font-size:11px;"><code>${escapeHtml(t.id)}</code> - ${escapeHtml(t.description)}</div>
+      </td>
+      <td><code>${escapeHtml(t.page)}</code><div class="muted" style="font-size:11px;">target: <code>${escapeHtml(t.selector)}</code></div></td>
+      <td class="cap-result muted" id="cap-res-${idx}">Click Inspect UI or Run Visual Walkthrough</td>
+      <td><button type="button" class="secondary inspect-ui-btn" data-idx="${idx}" style="padding:4px 9px;font-size:11px;">Inspect UI</button></td>
+    </tr>`;
+  }).join("");
 
   const rowsHtml = checks
     .map((c) => {
@@ -747,35 +868,41 @@ function renderCloudDashboardHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Cloud Test Dashboard | test.dialtone.earth</title>
+  <title>Test Workbench | test.dialtone.earth</title>
   <style>
-    :root { --bg:#0c0c0c; --panel:#131313; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; }
+    :root { --bg:#0c0c0c; --panel:#131313; --fg:#fff; --muted:#9a9a9a; --line:#2c2c2c; --ok:#2fd065; --err:#ef4136; --warn:#f1c84b; --pending:#5bc0eb; --hi:#ffbe2e; }
     * { box-sizing:border-box; }
     body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
     header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); background:#080808; }
     nav { display:flex; flex-wrap:wrap; gap:14px; }
-    main { max-width:1440px; margin:0 auto; padding:18px 20px 40px; display:flex; flex-direction:column; gap:14px; }
+    main { max-width:1680px; margin:0 auto; padding:16px 20px 40px; display:flex; flex-direction:column; gap:14px; }
     .card { background:var(--panel); border:1px solid var(--line); padding:14px 16px; }
     .bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
     .actions { display:flex; flex-wrap:wrap; gap:8px; }
-    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:7px 14px; font:inherit; cursor:pointer; }
+    button { background:#1c1c1c; color:#fff; border:1px solid #fff; padding:7px 13px; font:inherit; cursor:pointer; }
     button:hover:not(:disabled) { background:#fff; color:#000; }
     button:disabled { opacity:0.5; cursor:default; }
     button.secondary { border-color:#555; color:#ddd; }
+    button.active-toggle { background:var(--hi); color:#000; border-color:var(--hi); font-weight:700; }
     .link { color:#fff; text-decoration:underline; }
     .muted { color:var(--muted); }
-    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); }
+    .badge { display:inline-block; padding:2px 6px; font-size:11px; font-weight:700; border:1px solid var(--line); white-space:nowrap; }
+    .cat-pill { display:inline-block; padding:2px 7px; font-size:10px; border:1px solid #3a3a3a; background:#191919; color:#d4d4d4; white-space:nowrap; }
     .st-pass { color:var(--ok); border-color:var(--ok); }
     .st-fail { color:var(--err); border-color:var(--err); }
     .st-skip { color:var(--warn); border-color:var(--warn); }
     .st-pending, .st-running { color:var(--pending); border-color:var(--pending); }
+    .workbench { display:grid; grid-template-columns:1fr; gap:14px; align-items:start; }
+    .workbench.panel-open { grid-template-columns:minmax(540px, 1.05fr) minmax(440px, 0.95fr); }
+    @media (max-width: 1120px) { .workbench.panel-open { grid-template-columns:1fr; } }
     .tbl-wrap { overflow-x:auto; }
     table { width:100%; border-collapse:collapse; font-size:12px; }
     th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
-    th { color:var(--muted); background:#0f0f0f; }
-    tr.test-row { cursor:pointer; }
-    tr.test-row:hover { background:rgba(255,255,255,0.05); }
-    .prog-cell { position:relative; min-width:300px; }
+    th { color:var(--muted); background:#0f0f0f; font-size:11px; letter-spacing:0.04em; }
+    tr.test-row, tr.cap-row { cursor:pointer; }
+    tr.test-row:hover, tr.cap-row:hover { background:rgba(255,255,255,0.05); }
+    tr.cap-row.is-active { background:rgba(255,190,46,0.12); outline:1px solid rgba(255,190,46,0.55); }
+    .prog-cell { position:relative; min-width:260px; }
     .prog-track { position:absolute; inset:2px 4px; background:rgba(255,255,255,0.03); overflow:hidden; pointer-events:none; }
     .prog-fill { height:100%; background:rgba(255,255,255,0.10); transition:width 0.25s linear; }
     .st-row-fail .prog-fill, .is-overtime .prog-fill { background:rgba(239,65,54,0.32); }
@@ -785,13 +912,22 @@ function renderCloudDashboardHtml(
     #log-drawer { display:none; }
     #log-drawer.open { display:block; }
     pre { background:#090909; border:1px solid var(--line); padding:12px; overflow:auto; white-space:pre-wrap; max-height:360px; }
+    #ui-preview-panel { display:none; position:sticky; top:12px; }
+    .workbench.panel-open #ui-preview-panel { display:flex; flex-direction:column; gap:10px; }
+    .preview-stage { background:#060606; border:1px solid var(--line); padding:8px; display:flex; justify-content:center; }
+    #ui-preview-frame { width:100%; height:74vh; min-height:520px; border:1px solid #2b2b2b; background:#0c0c0c; transition:width 0.2s ease; }
+    #ui-preview-frame.mobile-view { width:390px; }
+    #spotlight-status { padding:8px 10px; background:#0d0d0d; border:1px solid var(--line); font-size:12px; }
   </style>
 </head>
 <body>
   <header>
-    <div><strong>TEST.DIALTONE.EARTH // CLOUD E2E</strong> <span class="muted">(${escapeHtml(modeLabel)}${ownerEmail ? " | " + escapeHtml(ownerEmail) : ""})</span></div>
+    <div><strong>TEST.DIALTONE.EARTH // CLOUD E2E &amp; UI WORKBENCH</strong> <span class="muted">(${escapeHtml(modeLabel)}${ownerEmail ? " | " + escapeHtml(ownerEmail) : ""})</span></div>
     <nav>
       <a class="link" href="/">Dashboard</a>
+      <a class="link" href="/dialtone/admin">Superuser Admin</a>
+      <a class="link" href="/metal/admin">Metal Admin</a>
+      <a class="link" href="/p">Plugins</a>
       <a class="link" href="/diagnostics">Diagnostics DAG</a>
       <a class="link" href="/logs">Logs</a>
       <a class="link" href="/code">Code</a>
@@ -803,13 +939,16 @@ function renderCloudDashboardHtml(
     <section class="card bar">
       <div>
         <div id="status-line"><strong>STATUS:</strong> ${escapeHtml(statusText)}</div>
-        <div class="muted">100% cloud-based execution (Cloudflare Edge + any >= 1 online Google VM; zero workstation dependency)</div>
+        <div class="muted">Table-based capability verification with an optional Live UI Preview panel that highlights each tested UI area in real time.</div>
       </div>
       <div class="actions">
-        <button id="run-e2e-btn" type="button">Run End-to-End Tests</button>
+        <button id="run-ui-walkthrough-btn" type="button">Run Visual UI Walkthrough</button>
+        <button id="toggle-ui-panel-btn" class="secondary" type="button">Show Live UI Panel</button>
+        <button id="run-e2e-btn" class="secondary" type="button">Run End-to-End Tests</button>
         <button id="run-edge-btn" class="secondary" type="button">Run Edge Checks</button>
       </div>
     </section>
+
     <section id="log-drawer" class="card">
       <div class="bar">
         <strong id="log-title">LOG</strong>
@@ -817,24 +956,211 @@ function renderCloudDashboardHtml(
       </div>
       <pre id="log-body">Select any check row to inspect its structured log.</pre>
     </section>
-    <section class="card tbl-wrap">
-      <table>
-        <thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>RESULT</th><th>LOG</th></tr></thead>
-        <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="5" class="muted">No checks recorded yet. Click Run End-to-End Tests above.</td></tr>'}</tbody>
-      </table>
-    </section>
+
+    <div id="workbench" class="workbench">
+      <div style="display:flex;flex-direction:column;gap:14px;min-width:0;">
+        <section class="card">
+          <div class="bar" style="margin-bottom:10px;">
+            <div>
+              <strong>SITE CAPABILITIES UI TEST TABLE</strong>
+              <span class="muted" id="cap-summary">(${SITE_CAPABILITY_UI_TESTS.length} capabilities)</span>
+            </div>
+            <span class="muted" style="font-size:11px;">Click any row or "Inspect UI" to open the UI panel and highlight that exact feature.</span>
+          </div>
+          <div class="tbl-wrap">
+          <table id="capability-tests-table">
+            <thead><tr><th>STATUS</th><th>CATEGORY</th><th>CAPABILITY TEST</th><th>PAGE &amp; TARGET</th><th>VALIDATION</th><th>UI</th></tr></thead>
+            <tbody id="cap-tbody">${capabilityRowsHtml}</tbody>
+          </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="bar" style="margin-bottom:10px;">
+            <strong>CLOUDFLARE EDGE &amp; MESH E2E CHECKS</strong>
+            <span class="muted" style="font-size:11px;">Click any row to open its structured R2 log.</span>
+          </div>
+          <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>STATUS</th><th>CHECK</th><th>ELAPSED</th><th>RESULT</th><th>LOG</th></tr></thead>
+            <tbody id="tests-tbody">${rowsHtml || '<tr><td colspan="5" class="muted">No edge checks recorded yet. Click Run Edge Checks above.</td></tr>'}</tbody>
+          </table>
+          </div>
+        </section>
+      </div>
+
+      <aside id="ui-preview-panel" class="card" aria-label="Live UI Preview Panel">
+        <div class="bar">
+          <div><strong>LIVE UI PREVIEW &amp; HIGHLIGHTER</strong> <code id="preview-url-label" class="muted">/dialtone/admin</code></div>
+          <div class="actions">
+            <button id="vp-desktop-btn" type="button" class="secondary" style="padding:4px 9px;font-size:11px;">Desktop</button>
+            <button id="vp-mobile-btn" type="button" class="secondary" style="padding:4px 9px;font-size:11px;">Mobile</button>
+            <a id="preview-open-link" class="link" href="/dialtone/admin" target="_blank" rel="noopener" style="align-self:center;font-size:11px;">Open Tab</a>
+            <button id="close-ui-panel-btn" type="button" class="secondary" style="padding:4px 9px;font-size:11px;">Hide</button>
+          </div>
+        </div>
+        <div id="spotlight-status" class="muted">Select a test row or click "Run Visual UI Walkthrough" to highlight each tested area live.</div>
+        <div class="preview-stage">
+          <iframe id="ui-preview-frame" title="Live dialtone.earth UI Preview"></iframe>
+        </div>
+      </aside>
+    </div>
   </main>
   <script>
   (() => {
+    const CAP_TESTS = ${JSON.stringify(SITE_CAPABILITY_UI_TESTS)};
+    const workbench = document.getElementById('workbench');
+    const togglePanelBtn = document.getElementById('toggle-ui-panel-btn');
+    const closePanelBtn = document.getElementById('close-ui-panel-btn');
+    const walkthroughBtn = document.getElementById('run-ui-walkthrough-btn');
+    const frame = document.getElementById('ui-preview-frame');
+    const urlLabel = document.getElementById('preview-url-label');
+    const openLink = document.getElementById('preview-open-link');
+    const spotlightStatus = document.getElementById('spotlight-status');
+    const capSummary = document.getElementById('cap-summary');
+    const vpDesktop = document.getElementById('vp-desktop-btn');
+    const vpMobile = document.getElementById('vp-mobile-btn');
+
     const runBtn = document.getElementById('run-e2e-btn');
     const edgeBtn = document.getElementById('run-edge-btn');
     const statusLine = document.getElementById('status-line');
-    const tbody = document.getElementById('tests-tbody');
     const drawer = document.getElementById('log-drawer');
     const logTitle = document.getElementById('log-title');
     const logBody = document.getElementById('log-body');
     const closeLog = document.getElementById('close-log-btn');
     if (closeLog) closeLog.addEventListener('click', () => drawer.classList.remove('open'));
+
+    let currentFramePath = '';
+    const setPanelOpen = (open) => {
+      workbench.classList.toggle('panel-open', open);
+      togglePanelBtn.textContent = open ? 'Hide Live UI Panel' : 'Show Live UI Panel';
+      togglePanelBtn.classList.toggle('active-toggle', open);
+      if (open && !currentFramePath) {
+        loadFramePath('/dialtone/admin');
+      }
+    };
+    togglePanelBtn.addEventListener('click', () => setPanelOpen(!workbench.classList.contains('panel-open')));
+    closePanelBtn.addEventListener('click', () => setPanelOpen(false));
+    vpDesktop.addEventListener('click', () => frame.classList.remove('mobile-view'));
+    vpMobile.addEventListener('click', () => frame.classList.add('mobile-view'));
+
+    const loadFramePath = (targetPath) => new Promise((resolve) => {
+      urlLabel.textContent = targetPath;
+      openLink.href = targetPath;
+      if (currentFramePath === targetPath && frame.contentDocument && frame.contentDocument.readyState === 'complete') {
+        resolve(true);
+        return;
+      }
+      const onLoad = () => {
+        frame.removeEventListener('load', onLoad);
+        currentFramePath = targetPath;
+        resolve(true);
+      };
+      frame.addEventListener('load', onLoad);
+      frame.src = targetPath;
+    });
+
+    const clearHighlightInDoc = (doc) => {
+      if (!doc) return;
+      doc.querySelectorAll('.dt-test-spotlight-el').forEach((el) => {
+        el.classList.remove('dt-test-spotlight-el');
+      });
+      const badge = doc.getElementById('dt-test-spotlight-badge');
+      if (badge) badge.remove();
+    };
+
+    const highlightTargetInFrame = (spec, passed, missing) => {
+      const doc = frame.contentDocument;
+      if (!doc || !doc.head || !doc.body) {
+        return { ok: false, reason: 'Iframe document unavailable' };
+      }
+      if (!doc.getElementById('dt-test-spotlight-style')) {
+        const st = doc.createElement('style');
+        st.id = 'dt-test-spotlight-style';
+        st.textContent =
+          '@keyframes dtPulse { 0%{box-shadow:0 0 0 3px #ffbe2e,0 0 22px rgba(255,190,46,.55)} 50%{box-shadow:0 0 0 5px #2fd065,0 0 30px rgba(47,208,101,.65)} 100%{box-shadow:0 0 0 3px #ffbe2e,0 0 22px rgba(255,190,46,.55)} }' +
+          '.dt-test-spotlight-el { position:relative !important; outline:3px solid #ffbe2e !important; outline-offset:4px !important; animation:dtPulse 1.6s infinite !important; border-radius:4px; }' +
+          '#dt-test-spotlight-badge { position:fixed; top:10px; right:10px; z-index:99999; background:#111; color:#fff; border:2px solid #ffbe2e; padding:8px 12px; font:12px/1.35 ui-monospace,monospace; max-width:360px; box-shadow:0 8px 24px rgba(0,0,0,.75); }';
+        doc.head.appendChild(st);
+      }
+      clearHighlightInDoc(doc);
+      const target = doc.querySelector(spec.selector);
+      if (target) {
+        target.classList.add('dt-test-spotlight-el');
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      const badge = doc.createElement('div');
+      badge.id = 'dt-test-spotlight-badge';
+      badge.style.borderColor = passed ? '#2fd065' : '#ef4136';
+      badge.innerHTML = '<div style="font-weight:700;color:' + (passed ? '#2fd065' : '#ef4136') + '">' +
+        (passed ? '[PASS] ' : '[FAIL] ') + spec.title.replace(/</g, '&lt;') + '</div>' +
+        '<div style="color:#ccc;margin-top:3px;">Area: <code>' + spec.selector.replace(/</g, '&lt;') + '</code>' +
+        (missing.length ? ' (missing: ' + missing.join(', ') + ')' : ' - verified live DOM controls') + '</div>';
+      doc.body.appendChild(badge);
+      return { ok: passed };
+    };
+
+    const runSingleCapabilityCheck = async (idx, openPanel = true) => {
+      const spec = CAP_TESTS[idx];
+      if (!spec) return false;
+      if (openPanel) setPanelOpen(true);
+      document.querySelectorAll('tr.cap-row').forEach((r) => r.classList.remove('is-active'));
+      const row = document.querySelector('tr.cap-row[data-cap-id="' + CSS.escape(spec.id) + '"]');
+      if (row) row.classList.add('is-active');
+      const badgeEl = document.getElementById('cap-badge-' + idx);
+      const resEl = document.getElementById('cap-res-' + idx);
+      if (badgeEl) { badgeEl.className = 'badge st-running cap-badge'; badgeEl.textContent = 'RUN'; }
+      spotlightStatus.textContent = 'Validating ' + spec.title + ' on ' + spec.page + ' (' + spec.selector + ')...';
+
+      await loadFramePath(spec.page);
+      await new Promise((r) => setTimeout(r, 120));
+      const doc = frame.contentDocument;
+      const missing = [];
+      for (const sel of spec.requiredSelectors) {
+        if (!doc || !doc.querySelector(sel)) missing.push(sel);
+      }
+      const passed = missing.length === 0;
+      highlightTargetInFrame(spec, passed, missing);
+      if (badgeEl) {
+        badgeEl.className = 'badge ' + (passed ? 'st-pass' : 'st-fail') + ' cap-badge';
+        badgeEl.textContent = passed ? 'PASS' : 'FAIL';
+      }
+      if (resEl) {
+        resEl.textContent = passed
+          ? 'Verified ' + spec.requiredSelectors.join(', ') + ' (highlighted)'
+          : 'Missing: ' + missing.join(', ');
+        resEl.style.color = passed ? '#2fd065' : '#ef4136';
+      }
+      spotlightStatus.innerHTML = '<strong style="color:' + (passed ? '#2fd065' : '#ef4136') + '">' +
+        (passed ? 'HIGHLIGHTED &amp; VERIFIED' : 'ASSERTION FAILED') + ':</strong> ' +
+        spec.title.replace(/</g, '&lt;') + ' &mdash; <code>' + spec.page + ' ' + spec.selector + '</code>';
+      return passed;
+    };
+
+    document.querySelectorAll('.inspect-ui-btn').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        runSingleCapabilityCheck(Number(btn.dataset.idx), true);
+      });
+    });
+    document.querySelectorAll('tr.cap-row').forEach((row, idx) => {
+      row.addEventListener('click', () => runSingleCapabilityCheck(idx, true));
+    });
+
+    walkthroughBtn.addEventListener('click', async () => {
+      walkthroughBtn.disabled = true;
+      setPanelOpen(true);
+      let pass = 0;
+      let fail = 0;
+      for (let i = 0; i < CAP_TESTS.length; i += 1) {
+        const ok = await runSingleCapabilityCheck(i, true);
+        if (ok) pass += 1; else fail += 1;
+        capSummary.textContent = '(' + pass + ' pass / ' + fail + ' fail of ' + CAP_TESTS.length + ')';
+        await new Promise((r) => setTimeout(r, 900));
+      }
+      statusLine.innerHTML = '<strong>STATUS:</strong> Visual UI Walkthrough complete (' + pass + '/' + CAP_TESTS.length + ' passed)';
+      walkthroughBtn.disabled = false;
+    });
 
     const openLog = async (testId, checkId) => {
       if (!testId) return;
@@ -884,7 +1210,7 @@ function renderCloudDashboardHtml(
       startProgressTick();
       try {
         const resp = await fetch(url, { method: 'POST' });
-        const data = await resp.json().catch(() => ({}));
+        await resp.json().catch(() => ({}));
         if (resp.status === 202) {
           setTimeout(() => location.reload(), 3000);
           return;
@@ -902,6 +1228,18 @@ function renderCloudDashboardHtml(
     if (edgeBtn) edgeBtn.addEventListener('click', () => triggerRun('/api/tests/run?target=edge', 'Cloudflare Edge E2E Checks'));
   })();
   </script>
+  <style>
+    body { padding-bottom: 92px; }
+    .dt-bottom-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 80; min-height: 72px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: #080808; border-top: 1px solid #2c2c2c; display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+    .dt-bbar-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 52px; min-width: 96px; padding: 0 16px; border-radius: 14px; border: 1px solid #2c2c2c; background: #141922; color: #fff; text-decoration: none; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .dt-bbar-btn:hover, .dt-bbar-btn.is-active { border-color: #2fd065; background: rgba(47, 208, 101, 0.16); }
+    .dt-bbar-dot { width: 9px; height: 9px; border-radius: 999px; background: #2fd065; display: inline-block; }
+  </style>
+  <footer class="dt-bottom-bar" aria-label="Workspace bottom bar">
+    <a class="dt-bbar-btn is-active" href="https://test.dialtone.earth/"><span class="dt-bbar-dot"></span><span>#test</span></a>
+    <a class="dt-bbar-btn" href="https://dialtone.earth/dialtone/admin"><span>Admin</span></a>
+    <a class="dt-bbar-btn" href="https://dialtone.earth/"><span>Menu</span></a>
+  </footer>
 </body>
 </html>`;
 }
@@ -943,6 +1281,19 @@ export async function handleStagingEdgeFallback(
 
   if (request.method !== "GET" && request.method !== "HEAD") {
     return null;
+  }
+
+  if (path === "/api/tests/capabilities") {
+    return jsonResp(
+      {
+        ok: true,
+        host: url.hostname.toLowerCase(),
+        count: SITE_CAPABILITY_UI_TESTS.length,
+        capabilities: SITE_CAPABILITY_UI_TESTS,
+      },
+      200,
+      securityHeaders,
+    );
   }
 
   if (path === "/api/tests") {
@@ -1331,6 +1682,57 @@ export async function runCloudEndToEndSuite(
   );
 
   await runHttpCheck(
+    "http.dialtone.releases_latest",
+    "dialtone.earth /releases/dialtone/latest 302",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/releases/dialtone/latest",
+    (resp) => {
+      if (resp.status !== 302) return `expected 302, got HTTP ${resp.status}`;
+      const loc = resp.headers.get("location") || "";
+      if (!/\/releases\/dialtone\/tag\/v[0-9]+\.[0-9]+\.[0-9]+/.test(loc)) {
+        return `unexpected redirect target: ${loc}`;
+      }
+      return null;
+    },
+    "manual",
+  );
+
+  await runHttpCheck(
+    "http.dialtone.vault_gate",
+    "dialtone.earth /api/vault/services 401 gate",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/api/vault/services",
+    (resp) => (resp.status === 401 ? null : `expected 401, got HTTP ${resp.status}`),
+  );
+
+  await runHttpCheck(
+    "http.dialtone.grants_gate",
+    "dialtone.earth /api/grants/active 401 gate",
+    ["http.dialtone.home"],
+    "https://dialtone.earth/api/grants/active",
+    (resp) => (resp.status === 401 ? null : `expected 401, got HTTP ${resp.status}`),
+  );
+
+  await runHttpCheck(
+    "http.test.grants_pubkey",
+    "test.dialtone.earth /api/grants/pubkey",
+    [],
+    "https://test.dialtone.earth/api/grants/pubkey",
+    (resp, body) => {
+      if (resp.status !== 200) return `HTTP ${resp.status}`;
+      try {
+        const parsed = JSON.parse(body) as { pubkey?: string };
+        if (!parsed.pubkey || !parsed.pubkey.startsWith("ed25519:")) {
+          return "missing ed25519 pubkey";
+        }
+        return null;
+      } catch {
+        return "invalid JSON";
+      }
+    },
+  );
+
+  await runHttpCheck(
     "http.metal.home",
     "metal.dialtone.earth homepage",
     [],
@@ -1546,6 +1948,146 @@ export async function runCloudEndToEndSuite(
         status: "info",
         summary: `0/${origins.length} enrolled origin(s) reachable from edge (pure Cloudflare Edge fallback active)`,
         details: { healthy_origins: 0, total_origins: origins.length, mode: "cloudflare-edge-fallback" },
+      };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.metal_origin.capabilities",
+    "METAL_ORIGIN /api/origin/capabilities allowlist & replica SHA parity",
+    async () => {
+      if (!env.METAL_ORIGIN || !(env.MESH_ORIGIN_TOKEN || "").trim()) {
+        return {
+          status: "info",
+          summary: "METAL_ORIGIN or MESH_ORIGIN_TOKEN unbound in this test/env",
+        };
+      }
+      const originBase = (env.METAL_ORIGIN_URL || "http://127.0.0.1:8795").replace(/\/+$/, "");
+      const headers = {
+        Authorization: `Bearer ${env.MESH_ORIGIN_TOKEN!.trim()}`,
+        Accept: "application/json",
+      };
+      const seenBuilds = new Set<string>();
+      const seenNodes = new Set<string>();
+      const failures: string[] = [];
+
+      for (let i = 0; i < 3; i++) {
+        try {
+          const resp = await env.METAL_ORIGIN.fetch(`${originBase}/api/origin/capabilities`, {
+            method: "GET",
+            headers,
+          });
+          const replicaNode = resp.headers.get("X-Dialtone-Origin-Node") || `sample-${i + 1}`;
+          if (!resp.ok) {
+            const body = (await resp.text().catch(() => "")).slice(0, 120);
+            failures.push(`${replicaNode}: HTTP ${resp.status} ${body}`);
+            continue;
+          }
+          const data = (await resp.json()) as {
+            ok?: boolean;
+            node?: string;
+            build_sha256?: string;
+            routes?: string[];
+            invite_max_ttl_sec?: number;
+            mesh_ok?: boolean;
+          };
+          const nodeName = (data.node || replicaNode).trim();
+          seenNodes.add(nodeName);
+          if (data.build_sha256) seenBuilds.add(data.build_sha256);
+          const routes = Array.isArray(data.routes) ? data.routes : [];
+          if (!routes.includes("/api/origin/invite")) {
+            failures.push(`${nodeName}: missing /api/origin/invite in allowlist`);
+          }
+          if (typeof data.invite_max_ttl_sec === "number" && data.invite_max_ttl_sec > 600) {
+            failures.push(`${nodeName}: invite_max_ttl_sec=${data.invite_max_ttl_sec} exceeds 600s cap`);
+          }
+          if (data.mesh_ok === false) {
+            failures.push(`${nodeName}: local dialtone mesh probe unhealthy`);
+          }
+        } catch (err) {
+          failures.push(`sample-${i + 1}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (seenBuilds.size > 1) {
+        failures.push(`replica build_sha256 drift detected across [${Array.from(seenNodes).join(", ")}] (${seenBuilds.size} distinct hashes)`);
+      }
+
+      if (failures.length > 0) {
+        if (env.DIALTONE_AUTH_TOKENS) {
+          await appendChannelLogEntries(
+            env.DIALTONE_AUTH_TOKENS,
+            "metal",
+            [
+              {
+                level: "error",
+                kind: "error",
+                host: "worker-cron",
+                plugin: "diagnostics",
+                user: "cron@dialtone.earth",
+                code: "ORIGIN_CAPABILITY_DRIFT",
+                message: `METAL_ORIGIN parity check failed: ${failures[0]}`,
+                detail: failures.join(" | ").slice(0, 240),
+              },
+            ],
+            { nowIso: new Date(nowMs()).toISOString() },
+          ).catch(() => {});
+        }
+        return {
+          status: "fail",
+          summary: `METAL_ORIGIN drift/failure: ${failures[0]}`,
+          error: failures.join("; "),
+          details: {
+            nodes: Array.from(seenNodes).sort(),
+            builds: Array.from(seenBuilds),
+            failures,
+          },
+        };
+      }
+
+      const buildShort = Array.from(seenBuilds)[0]?.slice(0, 12) || "unknown";
+      return {
+        status: "pass",
+        summary: `METAL_ORIGIN parity OK (${Array.from(seenNodes).sort().join(", ") || "origin"}, build=${buildShort}, /api/origin/invite <= 600s)`,
+        details: {
+          nodes: Array.from(seenNodes).sort(),
+          build_sha256: Array.from(seenBuilds)[0] || null,
+          invite_max_ttl_sec: 600,
+        },
+      };
+    },
+  );
+
+  await runEdgeCheck(
+    "edge.grants.channel_lease_sweeper",
+    "Temporary #metal channel lease expiry sweeper",
+    async () => {
+      if (!env.DIALTONE_AUTH_TOKENS) {
+        return {
+          status: "info",
+          summary: "DIALTONE_AUTH_TOKENS KV unbound; skipped lease sweep",
+        };
+      }
+      const sweep = await sweepExpiredChannelLeases(
+        env.DIALTONE_AUTH_TOKENS as unknown as Parameters<typeof sweepExpiredChannelLeases>[0],
+        { nowMs: nowMs() },
+      );
+      if (!sweep.kv_list_supported) {
+        return {
+          status: "info",
+          summary: "KV list() unavailable in this runtime; lease sweep skipped",
+        };
+      }
+      return {
+        status: "pass",
+        summary: `Swept ${sweep.checked} channel lease(s): ${sweep.active} active, ${sweep.expired} expired (${sweep.newly_flagged} newly flagged)`,
+        details: {
+          checked: sweep.checked,
+          active: sweep.active,
+          expired: sweep.expired,
+          newly_flagged: sweep.newly_flagged,
+          expired_nodes: sweep.expired_leases.map((l) => l.node_name),
+        },
       };
     },
   );

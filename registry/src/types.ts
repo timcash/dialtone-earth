@@ -47,6 +47,22 @@ export type NetworkNode = {
   peer_rtt_ms?: Record<string, number>;
   /** Observed transport path from local origin ("self" | "lan" | "direct" | "relay") */
   path_mode?: "self" | "lan" | "direct" | "relay" | null;
+  route_metrics?: {
+    route: string;
+    relay_url?: string;
+    relay_region?: string;
+    last_rtt_ms: number;
+    p50_rtt_ms: number;
+    p95_rtt_ms: number;
+    sample_count: number;
+  } | null;
+  presence?: {
+    first_seen_unix: number;
+    last_heartbeat_unix: number;
+    heartbeat_count: number;
+    missed_heartbeats: number;
+    status: string;
+  } | null;
   rtt_ms_from_grok_bot_metal?: number | null;
   stats: NodeStats;
   resources?: NodeResources;

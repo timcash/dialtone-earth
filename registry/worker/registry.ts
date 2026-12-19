@@ -1,6 +1,25 @@
+import {
+  actorCanReadRepo,
+  actorCanWriteRepo,
+  actorCanWriteRepoFile,
+  actorHasScope,
+  resolveAgentLoopRole,
+  resolveUnifiedActor,
+  type UnifiedActor,
+} from "./agent-auth.ts";
 import type { KvNamespaceBinding, MagicLinkEnv } from "./auth.ts";
-import { authorizeOwnerRequest, isPublicLiveHost } from "./live.ts";
-import { verifyCliBearerToken } from "./rbac.ts";
+import { appendChannelLogEntries } from "./channel-logs.ts";
+import { isPublicLiveHost } from "./live.ts";
+import { validateCommitAgainstGoalFsm } from "./loop-fsm.ts";
+import { applyCommitToGoalFsm, findGoalForCommitGate } from "./loops.ts";
+import {
+  canReadRepo,
+  getRepoRole,
+  hasAnyRepoAccess,
+  isSiteSuperuser,
+  loadRbacState,
+} from "./rbac.ts";
+import { parseTarGzArchive } from "./tar-archive.ts";
 
 export interface R2ObjectBodyLike {
   text?: () => Promise<string>;
@@ -109,9 +128,9 @@ const SHA_RE = /^[0-9a-f]{7,64}$/i;
 const PLUGIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const CHANNEL_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
-const CODE_INDEX_KEY = "registry:code:index";
-const PLUGINS_INDEX_KEY = "registry:plugins:index";
-const codeRepoKey = (repo: string) => `registry:code:repo:${repo}`;
+export const CODE_INDEX_KEY = "registry:code:index";
+export const PLUGINS_INDEX_KEY = "registry:plugins:index";
+export const codeRepoKey = (repo: string) => `registry:code:repo:${repo}`;
 const releasesIndexKey = (repo: string) => `registry:releases:index:${repo}`;
 const releaseRecordKey = (repo: string, tag: string) =>
   `registry:releases:item:${repo}:${tag}`;
@@ -120,6 +139,88 @@ const releaseChannelsIndexKey = (repo: string) =>
 const releaseChannelKey = (repo: string, channel: string) =>
   `registry:releases:channel:${repo}:${channel}`;
 const pluginRecordKey = (name: string) => `registry:plugins:item:${name}`;
+
+export async function listHostedCodeRepos(
+  kv: KvNamespaceBinding | undefined,
+): Promise<StoredRepoRecord[]> {
+  if (!kv) return [];
+  const nameSet = new Set<string>((await readJsonKv<string[]>(kv, CODE_INDEX_KEY)) ?? []);
+  if (typeof kv.list === "function") {
+    const listed = await kv.list({ prefix: "registry:code:repo:" });
+    for (const k of listed.keys || []) {
+      const repoName = k.name.slice("registry:code:repo:".length);
+      if (repoName) nameSet.add(repoName);
+    }
+  }
+  const records = await Promise.all(
+    Array.from(nameSet).map((name) => readJsonKv<StoredRepoRecord>(kv, codeRepoKey(name))),
+  );
+  return records
+    .filter((r): r is StoredRepoRecord => Boolean(r))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function listHostedPluginNames(
+  kv: KvNamespaceBinding | undefined,
+): Promise<string[]> {
+  if (!kv) return [];
+  const nameSet = new Set<string>((await readJsonKv<string[]>(kv, PLUGINS_INDEX_KEY)) ?? []);
+  if (typeof kv.list === "function") {
+    const listed = await kv.list({ prefix: "registry:plugins:item:" });
+    for (const k of listed.keys || []) {
+      const pluginName = k.name.slice("registry:plugins:item:".length);
+      if (pluginName) nameSet.add(pluginName);
+    }
+  }
+  return Array.from(nameSet).sort();
+}
+
+export async function readHostedPluginRecord(
+  kv: KvNamespaceBinding | undefined,
+  name: string,
+): Promise<PublicPluginRecord | null> {
+  if (!kv || !name) return null;
+  return readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
+}
+
+export async function upsertHostedPluginRecord(
+  kv: KvNamespaceBinding,
+  record: PublicPluginRecord,
+): Promise<void> {
+  await kv.put(pluginRecordKey(record.name), JSON.stringify(record));
+  await addToIndex(kv, PLUGINS_INDEX_KEY, record.name);
+}
+
+export async function deleteHostedPluginRecord(
+  kv: KvNamespaceBinding,
+  name: string,
+): Promise<boolean> {
+  const existing = await readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
+  await kv.delete(pluginRecordKey(name));
+  const current = (await readJsonKv<string[]>(kv, PLUGINS_INDEX_KEY)) ?? [];
+  const next = current.filter((x) => x !== name);
+  await kv.put(PLUGINS_INDEX_KEY, JSON.stringify(next));
+  return Boolean(existing);
+}
+
+export async function readLatestReleaseForRepo(
+  kv: KvNamespaceBinding | undefined,
+  repo: string,
+): Promise<StoredReleaseRecord | null> {
+  if (!kv || !repo) return null;
+  const latestCh = await readJsonKv<ReleaseChannelRecord>(kv, releaseChannelKey(repo, "latest"));
+  if (latestCh?.tag) {
+    const rec = await readJsonKv<StoredReleaseRecord>(kv, releaseRecordKey(repo, latestCh.tag));
+    if (rec) return rec;
+  }
+  const tags = (await readJsonKv<string[]>(kv, releasesIndexKey(repo))) ?? [];
+  if (tags.length === 0) return null;
+  const recs = (
+    await Promise.all(tags.map((t) => readJsonKv<StoredReleaseRecord>(kv, releaseRecordKey(repo, t))))
+  ).filter((r): r is StoredReleaseRecord => Boolean(r));
+  recs.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return recs[0] ?? null;
+}
 
 export interface ReleaseChannelRecord {
   repo: string;
@@ -246,24 +347,22 @@ function formatCodeBytes(bytes: number): string {
 export async function renderOwnerCodePortal(
   env: RegistryEnv,
   host: string,
-  ownerEmail: string,
+  actorEmail: string,
   securityHeaders: Record<string, string>,
 ): Promise<Response> {
   const kv = env.DIALTONE_AUTH_TOKENS;
-  const names = kv ? ((await readJsonKv<string[]>(kv, CODE_INDEX_KEY)) ?? []) : [];
-  const records = kv
-    ? (
-        await Promise.all(
-          names.map((name) => readJsonKv<StoredRepoRecord>(kv, codeRepoKey(name))),
-        )
-      ).filter((r): r is StoredRepoRecord => Boolean(r))
-    : [];
+  const rbac = await loadRbacState(env);
+  const isSuper = isSiteSuperuser(env, rbac, actorEmail);
+  const allRecords = await listHostedCodeRepos(kv);
+  const records = allRecords.filter((r) => canReadRepo(env, rbac, actorEmail, r.name));
 
   const repoCards =
     records.length === 0
-      ? `<section class="panel"><p class="muted">No private repositories pushed to Cloudflare R2 yet. Push with <code>dialtone-earth code push --repo dialtone-earth</code>.</p></section>`
+      ? `<section class="panel"><p class="muted">No hosted repositories visible for <code>${escapeCodeHtml(actorEmail)}</code> yet.${isSuper ? ' Push with <code>dialtone-earth code push --repo dialtone</code> or grant access in <a class="chip" href="/dialtone/admin">/dialtone/admin</a>.' : " Ask the site superuser to grant repository access in /dialtone/admin."}</p></section>`
       : records
           .map((repo) => {
+            const myRole = getRepoRole(env, rbac, actorEmail, repo.name) || "read";
+            const canPush = myRole === "write" || myRole === "admin";
             const branches = Object.values(repo.branches || {});
             const archives = Object.values(repo.archives || {});
             const history = (repo.history || []).slice(0, 8);
@@ -293,19 +392,23 @@ export async function renderOwnerCodePortal(
                     <code>${escapeCodeHtml((h.sha || "").slice(0, 10))}</code>
                     <span class="tag">${escapeCodeHtml(h.branch)}</span>
                     <span>${escapeCodeHtml(h.subject || "")}</span>
-                    <span class="muted">${escapeCodeHtml(h.pushed_at || "")}</span>
+                    <span class="muted">${escapeCodeHtml(h.author || "")} · ${escapeCodeHtml(h.pushed_at || "")}</span>
                   </li>`,
               )
               .join("");
+            const pushLine = canPush
+              ? `\ndialtone-earth code push --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}`
+              : "";
 
             return `
               <section class="panel">
                 <div class="panel-head">
                   <div>
-                    <span class="kicker">PRIVATE R2 REPO</span>
+                    <span class="kicker">DIALTONE.EARTH HOSTED REPO</span>
                     <h2>${escapeCodeHtml(repo.name)}</h2>
                   </div>
                   <div class="meta-right">
+                    <span class="pill-ok">ACCESS ${escapeCodeHtml(myRole.toUpperCase())}</span>
                     <span class="pill-ok">HEAD ${escapeCodeHtml((repo.head_sha || "").slice(0, 10))}</span>
                     <span class="muted">branch: ${escapeCodeHtml(repo.default_branch || "main")}</span>
                   </div>
@@ -316,9 +419,10 @@ export async function renderOwnerCodePortal(
                   ${archiveLinks}
                   <a class="chip" href="/api/code/${encodeURIComponent(repo.name)}" target="_blank" rel="noreferrer">json ↗</a>
                 </div>
-                <pre class="cmd"><code># Clone or pull directly from Cloudflare R2 (owner Bearer token required)
-dialtone-earth code pull --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}
-dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
+                <pre class="cmd"><code># Sign in once via 1-tap email (zero GitHub required)
+dialtone-earth auth login ${escapeCodeHtml(actorEmail)}
+dialtone-earth code clone --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}
+dialtone-earth code pull --repo ${escapeCodeHtml(repo.name)} --url https://${escapeCodeHtml(host)}${pushLine}</code></pre>
                 ${
                   branchRows
                     ? `<table>
@@ -364,7 +468,7 @@ dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
       .panel-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
       .panel-head h2 { margin: 2px 0 0; font-size: 18px; }
       .kicker { font-size: 10px; letter-spacing: 0.08em; color: var(--muted); }
-      .meta-right { display: flex; align-items: center; gap: 10px; font-size: 11px; }
+      .meta-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11px; }
       .subject { margin: 10px 0 12px; color: #d6d6d6; font-size: 13px; }
       .muted { color: var(--muted); font-size: 11px; }
       .actions-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
@@ -382,12 +486,12 @@ dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
     <header class="topbar">
       <div class="brand">
         <span>DIALTONE // CODE</span>
-        <span class="pill-ok">R2 PRIVATE · ${escapeCodeHtml(ownerEmail)}</span>
+        <span class="pill-ok">${records.length} REPO${records.length === 1 ? "" : "S"} · ${escapeCodeHtml(actorEmail)}</span>
       </div>
       <nav class="nav">
-        <a class="chip" href="/">test dashboard</a>
-        <a class="chip is-hi" href="/code">code</a>
-        <a class="chip" href="/logs">logs</a>
+        <a class="chip" href="/">home</a>
+        ${isSuper ? '<a class="chip" href="/dialtone/admin">superuser admin</a>' : ""}
+        <a class="chip is-hi" href="/dialtone/code">code</a>
         <a class="chip" href="/api/code" target="_blank" rel="noreferrer">api/code ↗</a>
         <a class="chip" href="/auth/logout">sign out</a>
       </nav>
@@ -403,6 +507,15 @@ dialtone-earth code push --repo ${escapeCodeHtml(repo.name)}</code></pre>
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Robots-Tag", "noindex, nofollow");
   return new Response(html, { status: 200, headers });
+}
+
+async function resolveRegistryActor(
+  request: Request,
+  env: RegistryEnv,
+  host: string,
+  nowSec: number,
+): Promise<UnifiedActor> {
+  return resolveUnifiedActor(request, env, host, nowSec);
 }
 
 export async function handleRegistryRoute(
@@ -437,54 +550,92 @@ export async function handleRegistryRoute(
   const nowIso = new Date(nowSec * 1000).toISOString();
   const host = url.hostname.toLowerCase();
 
-  const requireOwnerAuth = async (needKv = true): Promise<Response | null> => {
-    const auth = await authorizeOwnerRequest(request, env, host, nowSec);
-    if (!auth.ok) {
-      const cli = await verifyCliBearerToken(request, env);
-      if (cli.valid && (cli.isSuperuser || cli.role === "editor")) {
-        // Authorized via scoped PKCE CLI token (zero GitHub / zero shared static token required).
-      } else if (cli.valid) {
-        return jsonResp(
-          { error: "Forbidden: /dialtone/admin editor or admin role required" },
+  let cachedActor: UnifiedActor | null = null;
+  const getActor = async (): Promise<UnifiedActor> => {
+    if (!cachedActor) {
+      cachedActor = await resolveRegistryActor(request, env, host, nowSec);
+    }
+    return cachedActor;
+  };
+
+  let cachedRbac: Awaited<ReturnType<typeof loadRbacState>> | null = null;
+  const getRbac = async () => {
+    if (!cachedRbac) {
+      cachedRbac = await loadRbacState(env);
+    }
+    return cachedRbac;
+  };
+
+  const requireRepoAuth = async (
+    repo: string,
+    access: "read" | "write",
+    needKv = true,
+  ): Promise<{ denied: Response | null; actorEmail: string; actor: UnifiedActor }> => {
+    const actor = await getActor();
+    if (!actor.authenticated) {
+      return {
+        denied: jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders),
+        actorEmail: "",
+        actor,
+      };
+    }
+    const rbac = await getRbac();
+    const allowed =
+      access === "write"
+        ? actorCanWriteRepo(env, rbac, actor, repo) || actorHasScope(actor, `plugin:publish@${repo}`)
+        : actorCanReadRepo(env, rbac, actor, repo);
+    if (!allowed) {
+      return {
+        denied: jsonResp(
+          {
+            error: `Forbidden: ${access} permission on '${repo}' required (scope: code:${access}@${repo})`,
+          },
           403,
           securityHeaders,
-        );
-      } else {
-        return jsonResp(
-          { error: auth.error || "Owner authentication required" },
-          auth.status,
-          securityHeaders,
-        );
-      }
+        ),
+        actorEmail: actor.principal,
+        actor,
+      };
     }
     if (needKv && !kv) {
-      return jsonResp(
-        { error: "DIALTONE_AUTH_TOKENS KV binding is not configured" },
-        503,
-        securityHeaders,
-      );
+      return {
+        denied: jsonResp(
+          { error: "DIALTONE_AUTH_TOKENS KV binding is not configured" },
+          503,
+          securityHeaders,
+        ),
+        actorEmail: actor.principal,
+        actor,
+      };
     }
-    return null;
+    return { denied: null, actorEmail: actor.principal, actor };
   };
 
   // ===========================================================================
-  // 1. PRIVATE OWNER-ONLY CODE / GIT REPOSITORY STORAGE (/api/code/*)
-  //    Only the owner (timcash@gmail.com session or owner Bearer token) may
-  //    list, inspect, clone, pull, archive, or push git repositories.
+  // 1. HOSTED CODE / GIT REPOSITORY STORAGE (/api/code/*)
+  //    Supports human RBAC sessions + scoped LLM agent tokens (dtagent_...).
   // ===========================================================================
-  if (isCode) {
-    const denied = await requireOwnerAuth(false);
-    if (denied) return denied;
-  }
-
   if (path === "/api/code" && request.method === "GET") {
+    const actor = await getActor();
+    if (!actor.authenticated) {
+      return jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders);
+    }
+    const rbac = await getRbac();
+    const hasHumanAccess = actor.kind === "human" && hasAnyRepoAccess(env, rbac, actor.email);
+    const hasAgentCodeScope =
+      actor.kind === "agent" &&
+      actor.effective_scopes.some((s) => s === "*" || s.startsWith("code:") || s.startsWith("plugin:publish"));
+    if (!hasHumanAccess && !hasAgentCodeScope) {
+      return jsonResp(
+        { error: "Forbidden: no repository access granted" },
+        403,
+        securityHeaders,
+      );
+    }
     if (!kv) return jsonResp({ repos: [] }, 200, securityHeaders);
-    const names = (await readJsonKv<string[]>(kv, CODE_INDEX_KEY)) ?? [];
-    const records = await Promise.all(
-      names.map((name) => readJsonKv<StoredRepoRecord>(kv, codeRepoKey(name))),
-    );
+    const records = await listHostedCodeRepos(kv);
     const repos = records
-      .filter((r): r is StoredRepoRecord => Boolean(r))
+      .filter((r) => actorCanReadRepo(env, rbac, actor, r.name))
       .map((r) => ({
         name: r.name,
         default_branch: r.default_branch,
@@ -492,9 +643,17 @@ export async function handleRegistryRoute(
         head_subject: r.head_subject,
         updated_at: r.updated_at,
         tags: r.tags,
+        my_role:
+          actor.kind === "human"
+            ? getRepoRole(env, rbac, actor.email, r.name)
+            : actorCanWriteRepo(env, rbac, actor, r.name)
+              ? "write"
+              : "read",
         bundle_url: `${url.origin}/api/code/${r.name}/bundle`,
+        tree_url: `${url.origin}/api/code/${r.name}/tree`,
+        commit_url: `${url.origin}/api/code/${r.name}/commit`,
       }));
-    return jsonResp({ repos }, 200, securityHeaders);
+    return jsonResp({ repos, principal: actor.principal }, 200, securityHeaders);
   }
 
   // GET /api/code/<repo>
@@ -504,12 +663,16 @@ export async function handleRegistryRoute(
     if (!REPO_RE.test(repo)) {
       return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
+    const { denied, actorEmail } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
     if (!kv) return jsonResp({ error: "Repo not found" }, 404, securityHeaders);
     const rec = await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo));
     if (!rec) return jsonResp({ error: "Repo not found" }, 404, securityHeaders);
+    const rbac = await getRbac();
     return jsonResp(
       {
         ...rec,
+        my_role: getRepoRole(env, rbac, actorEmail, repo),
         bundle_url: `${url.origin}/api/code/${repo}/bundle`,
       },
       200,
@@ -520,18 +683,28 @@ export async function handleRegistryRoute(
   // PUT /api/code/<repo>/push
   const codePushMatch = /^\/api\/code\/([^/]+)\/push$/.exec(path);
   if (codePushMatch && request.method === "PUT") {
-    const denied = await requireOwnerAuth(true);
+    const repo = codePushMatch[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const { denied, actorEmail, actor } = await requireRepoAuth(repo, "write", true);
     if (denied) return denied;
+    const loopRole = resolveAgentLoopRole(actor);
+    if (loopRole === "plan" || loopRole === "test" || loopRole === "work") {
+      return jsonResp(
+        {
+          error: `Forbidden: role '${loopRole}' cannot push opaque git bundles; use POST /api/code/${repo}/commit (or MCP code_commit) so per-file ${loopRole === "test" ? "test-only" : loopRole === "work" ? "production-code-only" : "read-only"} boundaries are enforced.`,
+        },
+        403,
+        securityHeaders,
+      );
+    }
     if (!r2) {
       return jsonResp(
         { error: "DIALTONE_REGISTRY R2 binding is not configured" },
         503,
         securityHeaders,
       );
-    }
-    const repo = codePushMatch[1];
-    if (!REPO_RE.test(repo)) {
-      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
     const branch = cleanText(
       request.headers.get("X-Dialtone-Branch") || "main",
@@ -553,7 +726,7 @@ export async function handleRegistryRoute(
       200,
     );
     const author = cleanText(
-      request.headers.get("X-Dialtone-Author") || "dialtone-cli",
+      request.headers.get("X-Dialtone-Author") || actorEmail || "dialtone-cli",
       80,
     );
     const tag = cleanText(request.headers.get("X-Dialtone-Tag") || "", 64);
@@ -570,7 +743,14 @@ export async function handleRegistryRoute(
     const bundleKey = `code/${repo}/bundles/${sha}.bundle`;
     await r2.put(bundleKey, buf, {
       httpMetadata: { contentType: "application/octet-stream" },
-      customMetadata: { repo, branch, sha, sha256: bundleSha256, ...(shallow ? { shallow } : {}) },
+      customMetadata: {
+        repo,
+        branch,
+        sha,
+        sha256: bundleSha256,
+        pushed_by: actorEmail,
+        ...(shallow ? { shallow } : {}),
+      },
     });
 
     const existing = (await readJsonKv<StoredRepoRecord>(kv!, codeRepoKey(repo))) ?? {
@@ -610,7 +790,22 @@ export async function handleRegistryRoute(
     ].slice(0, 30);
 
     await kv!.put(codeRepoKey(repo), JSON.stringify(existing));
+    // Clear any stale HTTP/MCP commit overlay for this branch so tree/file stay 100% synced with the pushed archive & HEAD.
+    if (kv?.delete) {
+      await kv.delete(`code:tree:v1:${repo}:${branch}`).catch(() => {});
+    }
     await addToIndex(kv!, CODE_INDEX_KEY, repo);
+    await appendChannelLogEntries(kv, "metal", [
+      {
+        level: "info",
+        kind: "event",
+        host: "worker-registry",
+        plugin: repo,
+        user: actorEmail || "system",
+        code: "CODE_PUSHED",
+        message: `Pushed ${repo}@${branch} (${sha.slice(0, 8)})${tag ? ` tag=${tag}` : ""}: ${subject}`,
+      },
+    ]);
 
     return jsonResp(
       {
@@ -618,6 +813,7 @@ export async function handleRegistryRoute(
         repo,
         branch,
         sha,
+        pushed_by: actorEmail,
         bundle_bytes: buf.byteLength,
         bundle_sha256: bundleSha256,
         bundle_url: `${url.origin}/api/code/${repo}/bundle?branch=${encodeURIComponent(branch)}`,
@@ -634,6 +830,8 @@ export async function handleRegistryRoute(
     if (!REPO_RE.test(repo)) {
       return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
     }
+    const { denied } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
     if (!kv || !r2) {
       return jsonResp({ error: "Registry storage unavailable" }, 503, securityHeaders);
     }
@@ -670,6 +868,486 @@ export async function handleRegistryRoute(
     );
   }
 
+  // HTTP-only Code Tree / File / Commit API for non-git / non-Iroh LLMs:
+  //   GET  /api/code/<repo>/tree?branch=main
+  //   GET  /api/code/<repo>/file/<relpath>?branch=main
+  //   POST /api/code/<repo>/commit  { branch?, message, files: [{ path, content?, delete? }] }
+  const sanitizeCodeFilePath = (rawPath: string): string | null => {
+    const decoded = decodeURIComponent(rawPath).replace(/\\/g, "/").trim();
+    if (!decoded || decoded.startsWith("/") || decoded.endsWith("/") || decoded.length > 240) return null;
+    if (decoded.includes("\0")) return null;
+    const parts = decoded.split("/");
+    for (const seg of parts) {
+      if (!seg || seg === "." || seg === ".." || !/^[A-Za-z0-9._@+-]+$/.test(seg)) return null;
+    }
+    return parts.join("/");
+  };
+
+  interface HttpCodeTreeEntry {
+    path: string;
+    sha256: string;
+    bytes: number;
+    updated_at: string;
+    updated_by: string;
+  }
+  interface HttpCodeTreeIndex {
+    repo: string;
+    branch: string;
+    head_sha: string;
+    updated_at: string;
+    files: Record<string, HttpCodeTreeEntry>;
+    deleted_paths?: string[];
+  }
+
+  const codeTreeKey = (repo: string, branch: string) => `code:tree:v1:${repo}:${branch}`;
+
+  const canonicalBranchSha = (rec: StoredRepoRecord | null, branch: string): string => {
+    return (rec?.branches?.[branch]?.sha || rec?.head_sha || "").trim();
+  };
+
+  const loadArchiveFilesMap = async (
+    repo: string,
+    branch: string,
+    rec: StoredRepoRecord | null,
+  ): Promise<Map<string, Uint8Array> | null> => {
+    if (!r2) return null;
+    const archiveFilename = `${branch}.tar.gz`;
+    const archiveKey =
+      rec?.archives?.[archiveFilename]?.key || `code/${repo}/archives/${archiveFilename}`;
+    const obj = await r2.get(archiveKey);
+    if (!obj) return null;
+    try {
+      const gzBuf = await obj.arrayBuffer();
+      if (!gzBuf || gzBuf.byteLength === 0) return null;
+      return await parseTarGzArchive(gzBuf, repo);
+    } catch {
+      return null;
+    }
+  };
+
+  const codeTreeMatch = /^\/api\/code\/([^/]+)\/tree$/.exec(path);
+  if (codeTreeMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = codeTreeMatch[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const { denied, actorEmail } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
+    const rec = kv ? await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo)) : null;
+    const branch = (url.searchParams.get("branch") || rec?.default_branch || "main").trim();
+    if (!BRANCH_RE.test(branch)) {
+      return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
+    }
+
+    const headSha = canonicalBranchSha(rec, branch);
+    const branchMeta = rec?.branches?.[branch];
+    const archiveUpdatedAt = branchMeta?.pushed_at || rec?.updated_at || "";
+    const archiveUpdatedBy = branchMeta?.author || "git-push";
+
+    const merged = new Map<string, HttpCodeTreeEntry>();
+    let hasArchive = false;
+    let hasOverlay = false;
+
+    // 1. Canonical full tracked file tree from <branch>.tar.gz in R2
+    const archiveMap = await loadArchiveFilesMap(repo, branch, rec);
+    if (archiveMap && archiveMap.size > 0) {
+      hasArchive = true;
+      const entries = Array.from(archiveMap.entries());
+      const hashes = await Promise.all(
+        entries.map(([, data]) => {
+          const copy = new Uint8Array(data.byteLength);
+          copy.set(data);
+          return sha256Hex(copy.buffer);
+        }),
+      );
+      for (let i = 0; i < entries.length; i++) {
+        const [relPath, data] = entries[i];
+        merged.set(relPath, {
+          path: relPath,
+          sha256: hashes[i],
+          bytes: data.byteLength,
+          updated_at: archiveUpdatedAt,
+          updated_by: archiveUpdatedBy,
+        });
+      }
+    }
+
+    // 2. Apply HTTP/MCP commit overlay ONLY when its head_sha matches canonical branch HEAD (or no archive exists yet)
+    const rawTree = kv ? await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch)) : null;
+    const overlayMatchesHead = Boolean(
+      rawTree && (!headSha || rawTree.head_sha === headSha),
+    );
+    if (rawTree && (overlayMatchesHead || !hasArchive)) {
+      const activeTree = overlayMatchesHead ? rawTree : (!headSha ? rawTree : null);
+      if (activeTree) {
+        hasOverlay = Object.keys(activeTree.files || {}).length > 0;
+        for (const delPath of activeTree.deleted_paths || []) {
+          merged.delete(delPath);
+        }
+        for (const entry of Object.values(activeTree.files || {})) {
+          merged.set(entry.path, entry);
+        }
+      }
+    }
+
+    const files = Array.from(merged.values()).sort((a, b) =>
+      a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+    );
+    const source = hasArchive && hasOverlay ? "archive+overlay" : hasArchive ? "archive" : hasOverlay ? "overlay" : "empty";
+    return jsonResp(
+      {
+        ok: true,
+        repo,
+        branch,
+        principal: actorEmail,
+        head_sha: headSha || rawTree?.head_sha || "",
+        head_subject: branchMeta?.subject || rec?.head_subject || "",
+        updated_at: (overlayMatchesHead ? rawTree?.updated_at : null) || archiveUpdatedAt || null,
+        source,
+        count: files.length,
+        files,
+        bundle_url: `${url.origin}/api/code/${repo}/bundle?branch=${encodeURIComponent(branch)}`,
+        commit_url: `${url.origin}/api/code/${repo}/commit`,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  const codeFileMatch = /^\/api\/code\/([^/]+)\/file\/(.+)$/.exec(path);
+  if (codeFileMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = codeFileMatch[1];
+    const relPath = sanitizeCodeFilePath(codeFileMatch[2]);
+    if (!REPO_RE.test(repo) || !relPath) {
+      return jsonResp({ error: "Invalid repo or file path" }, 400, securityHeaders);
+    }
+    const { denied } = await requireRepoAuth(repo, "read", false);
+    if (denied) return denied;
+    if (!kv || !r2) {
+      return jsonResp({ error: "Registry storage unavailable" }, 503, securityHeaders);
+    }
+    const rec = await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo));
+    const branch = (url.searchParams.get("branch") || rec?.default_branch || "main").trim();
+    if (!BRANCH_RE.test(branch)) {
+      return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
+    }
+
+    const headSha = canonicalBranchSha(rec, branch);
+    const branchMeta = rec?.branches?.[branch];
+    const rawTree = await readJsonKv<HttpCodeTreeIndex>(kv, codeTreeKey(repo, branch));
+    const overlayMatchesHead = Boolean(rawTree && (!headSha || rawTree.head_sha === headSha));
+
+    let buf: ArrayBuffer | null = null;
+    let fileSha256 = "";
+    let updatedAt: string | null = null;
+    let updatedBy: string | null = null;
+    let source: "overlay" | "archive" = "archive";
+
+    // 1. Check matching-HEAD MCP commit overlay first (including explicit deletions)
+    if (overlayMatchesHead && rawTree) {
+      if ((rawTree.deleted_paths || []).includes(relPath)) {
+        return jsonResp({ error: `File '${relPath}' not found on ${repo}@${branch}` }, 404, securityHeaders);
+      }
+      const meta = rawTree.files?.[relPath];
+      if (meta) {
+        const r2Key = `code/${repo}/files/${branch}/${relPath}`;
+        const obj = await r2.get(r2Key);
+        if (obj) {
+          buf = await obj.arrayBuffer();
+          fileSha256 = meta.sha256 || (await sha256Hex(buf));
+          updatedAt = meta.updated_at || null;
+          updatedBy = meta.updated_by || null;
+          source = "overlay";
+        }
+      }
+    }
+
+    // 2. Fall back directly to canonical <branch>.tar.gz in R2 (single source of truth for pushed git repos)
+    if (!buf) {
+      const archiveMap = await loadArchiveFilesMap(repo, branch, rec);
+      const data = archiveMap?.get(relPath);
+      if (data) {
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        buf = copy.buffer;
+        fileSha256 = await sha256Hex(copy.buffer);
+        updatedAt = branchMeta?.pushed_at || rec?.updated_at || null;
+        updatedBy = branchMeta?.author || "git-push";
+        source = "archive";
+      }
+    }
+
+    if (!buf) {
+      return jsonResp({ error: `File '${relPath}' not found on ${repo}@${branch}` }, 404, securityHeaders);
+    }
+
+    const content = new TextDecoder().decode(buf);
+    if (url.searchParams.get("raw") === "1") {
+      return new Response(content, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...securityHeaders,
+        },
+      });
+    }
+    return jsonResp(
+      {
+        ok: true,
+        repo,
+        branch,
+        head_sha: headSha || rawTree?.head_sha || "",
+        source,
+        path: relPath,
+        bytes: buf.byteLength,
+        sha256: fileSha256,
+        updated_at: updatedAt,
+        updated_by: updatedBy,
+        content,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
+  const codeCommitMatch = /^\/api\/code\/([^/]+)\/commit$/.exec(path);
+  if (codeCommitMatch && request.method === "POST") {
+    const repo = codeCommitMatch[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const { denied, actorEmail, actor } = await requireRepoAuth(repo, "write", true);
+    if (denied) return denied;
+    if (!r2) {
+      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      branch?: string;
+      message?: string;
+      goal_id?: string;
+      channel?: string;
+      files?: Array<{ path?: string; content?: string; delete?: boolean }>;
+    };
+    const branch = String(body.branch || "main").trim();
+    if (!BRANCH_RE.test(branch)) {
+      return jsonResp({ error: "Invalid branch name" }, 400, securityHeaders);
+    }
+    const message = String(body.message || "HTTP agent commit").trim().slice(0, 200);
+    const changes = Array.isArray(body.files) ? body.files : [];
+    if (changes.length === 0 || changes.length > 50) {
+      return jsonResp({ error: "files must contain 1..50 file changes" }, 400, securityHeaders);
+    }
+
+    // Atomically enforce per-file role boundaries (plan / test / work) BEFORE mutating R2.
+    const rbac = await getRbac();
+    const relPaths: string[] = [];
+    for (const ch of changes) {
+      const relPath = sanitizeCodeFilePath(String(ch?.path || ""));
+      if (!relPath) {
+        return jsonResp({ error: `Invalid file path '${String(ch?.path || "")}'` }, 400, securityHeaders);
+      }
+      relPaths.push(relPath);
+      const filePerm = actorCanWriteRepoFile(env, rbac, actor, repo, relPath);
+      if (!filePerm.allowed) {
+        return jsonResp({ error: filePerm.reason || `Forbidden to modify '${relPath}'` }, 403, securityHeaders);
+      }
+    }
+
+    // Enforce Loop State Machine gate (verifier lock, stage, claim lease) BEFORE mutating R2
+    // whenever `goal_id` is passed OR an active FSM-managed goal targets `repo` on the agent's channel.
+    const loopRole = resolveAgentLoopRole(actor);
+    const explicitGoalId = String(body.goal_id || "").trim().toLowerCase();
+    const commitChannel = String(body.channel || actor.channel || "metal").trim().toLowerCase() || "metal";
+    let boundGoalId: string | null = null;
+    if (kv && (explicitGoalId || loopRole)) {
+      const gateLookup = await findGoalForCommitGate({
+        kv,
+        channel: commitChannel,
+        repo,
+        goalId: explicitGoalId || undefined,
+      });
+      if (explicitGoalId && gateLookup.missingExplicitGoal) {
+        return jsonResp(
+          {
+            ok: false,
+            error: `Goal '${explicitGoalId}' not found on channel '#${commitChannel}'. Initialize it with loop_transition(action='init_goal') first.`,
+          },
+          404,
+          securityHeaders,
+        );
+      }
+      if (gateLookup.goal) {
+        boundGoalId = gateLookup.goal.id;
+        if (loopRole) {
+          const fsmCheck = validateCommitAgainstGoalFsm({
+            goal: gateLookup.goal,
+            actor,
+            role: loopRole,
+            repo,
+            paths: relPaths,
+            nowSec,
+          });
+          if (!fsmCheck.allowed) {
+            return jsonResp(
+              {
+                ok: false,
+                error: fsmCheck.error,
+                goal_id: gateLookup.goal.id,
+                guidance: fsmCheck.guidance,
+              },
+              fsmCheck.status,
+              securityHeaders,
+            );
+          }
+        }
+      }
+    }
+
+    const existingRepo = await readJsonKv<StoredRepoRecord>(kv!, codeRepoKey(repo));
+    const currentHeadSha = canonicalBranchSha(existingRepo, branch);
+    const prevTree = await readJsonKv<HttpCodeTreeIndex>(kv!, codeTreeKey(repo, branch));
+    // Start a fresh overlay if the previous overlay belonged to an older branch HEAD.
+    const tree: HttpCodeTreeIndex =
+      prevTree && (!currentHeadSha || prevTree.head_sha === currentHeadSha)
+        ? { ...prevTree, files: { ...(prevTree.files || {}) }, deleted_paths: [...(prevTree.deleted_paths || [])] }
+        : {
+            repo,
+            branch,
+            head_sha: currentHeadSha,
+            updated_at: nowIso,
+            files: {},
+            deleted_paths: [],
+          };
+    const deletedSet = new Set<string>(tree.deleted_paths || []);
+
+    const changedPaths: string[] = [];
+    const fileShaInputs: string[] = [];
+    const hashInputs: string[] = [repo, branch, message, actorEmail, nowIso];
+
+    for (const ch of changes) {
+      const relPath = sanitizeCodeFilePath(String(ch?.path || ""));
+      if (!relPath) {
+        return jsonResp({ error: `Invalid file path '${String(ch?.path || "")}'` }, 400, securityHeaders);
+      }
+      const r2Key = `code/${repo}/files/${branch}/${relPath}`;
+      if (ch.delete) {
+        if (r2.delete) await r2.delete(r2Key).catch(() => {});
+        delete tree.files[relPath];
+        deletedSet.add(relPath);
+        changedPaths.push(`D ${relPath}`);
+        fileShaInputs.push(`D:${relPath}`);
+        hashInputs.push(`D:${relPath}`);
+      } else {
+        const text = typeof ch.content === "string" ? ch.content : "";
+        const bytes = new TextEncoder().encode(text);
+        if (bytes.byteLength > 2 * 1024 * 1024) {
+          return jsonResp({ error: `File '${relPath}' exceeds 2MB HTTP commit limit` }, 413, securityHeaders);
+        }
+        const fileSha = await sha256Hex(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        await r2.put(r2Key, bytes, {
+          httpMetadata: { contentType: "text/plain; charset=utf-8", cacheControl: "no-store" },
+          customMetadata: { repo, branch, path: relPath, sha256: fileSha, author: actorEmail },
+        });
+        deletedSet.delete(relPath);
+        tree.files[relPath] = {
+          path: relPath,
+          sha256: fileSha,
+          bytes: bytes.byteLength,
+          updated_at: nowIso,
+          updated_by: actorEmail,
+        };
+        changedPaths.push(`M ${relPath}`);
+        fileShaInputs.push(`M:${relPath}:${fileSha}`);
+        hashInputs.push(`M:${relPath}:${fileSha}`);
+      }
+    }
+
+    const commitSha = (await sha256Hex(new TextEncoder().encode(hashInputs.join("\n")).buffer)).slice(0, 12);
+    const filesSha256 = await sha256Hex(new TextEncoder().encode(fileShaInputs.sort().join("\n")).buffer);
+    tree.head_sha = commitSha;
+    tree.updated_at = nowIso;
+    tree.deleted_paths = Array.from(deletedSet).sort();
+    await kv!.put(codeTreeKey(repo, branch), JSON.stringify(tree));
+
+    const existing = existingRepo ?? {
+      name: repo,
+      default_branch: branch,
+      head_sha: commitSha,
+      head_subject: message,
+      updated_at: nowIso,
+      branches: {},
+      archives: {},
+      tags: [],
+      history: [],
+    };
+    const prevBranch = existing.branches[branch];
+    const commit: RepoCommitSummary = {
+      sha: commitSha,
+      branch,
+      subject: message,
+      author: actorEmail,
+      pushed_at: nowIso,
+      bundle_key: prevBranch?.bundle_key || `code/${repo}/files/${branch}`,
+      bundle_sha256: commitSha,
+      bundle_bytes: Object.values(tree.files).reduce((sum, f) => sum + f.bytes, 0),
+    };
+    existing.branches[branch] = commit;
+    if (branch === existing.default_branch || branch === "main") {
+      existing.default_branch = branch;
+      existing.head_sha = commitSha;
+      existing.head_subject = message;
+    }
+    existing.updated_at = nowIso;
+    existing.history = [
+      commit,
+      ...existing.history.filter((c) => c.sha !== commitSha || c.branch !== branch),
+    ].slice(0, 30);
+    await kv!.put(codeRepoKey(repo), JSON.stringify(existing));
+    await addToIndex(kv!, CODE_INDEX_KEY, repo);
+
+    let fsmSummary: { state: string; guidance: unknown } | null = null;
+    const effectiveRole = actor.kind === "human" ? "human" : loopRole || "execute";
+    if (boundGoalId) {
+      fsmSummary = await applyCommitToGoalFsm({
+        kv,
+        channel: commitChannel,
+        goalId: boundGoalId,
+        actor,
+        role: effectiveRole,
+        commitSha,
+        changedPaths,
+        filesSha256,
+        nowSec,
+        nowIso,
+      });
+    }
+
+    return jsonResp(
+      {
+        ok: true,
+        repo,
+        branch,
+        sha: commitSha,
+        message,
+        author: actorEmail,
+        changed_files: changedPaths,
+        file_count: Object.keys(tree.files).length,
+        tree_url: `${url.origin}/api/code/${repo}/tree?branch=${encodeURIComponent(branch)}`,
+        ...(boundGoalId
+          ? {
+              goal_id: boundGoalId,
+              loop_state: fsmSummary?.state,
+              ...(effectiveRole === "test" ? { suggested_verifier_sha256: filesSha256 } : {}),
+              guidance: fsmSummary?.guidance,
+            }
+          : {}),
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
   // PUT / GET /api/code/<repo>/archive/<filename>
   const codeArchiveMatch = /^\/api\/code\/([^/]+)\/archive\/([^/]+)$/.exec(path);
   if (codeArchiveMatch) {
@@ -679,7 +1357,7 @@ export async function handleRegistryRoute(
       return jsonResp({ error: "Invalid repo or archive filename" }, 400, securityHeaders);
     }
     if (request.method === "PUT") {
-      const denied = await requireOwnerAuth(true);
+      const { denied } = await requireRepoAuth(repo, "write", true);
       if (denied) return denied;
       if (!r2) {
         return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
@@ -733,6 +1411,8 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "GET") {
+      const { denied } = await requireRepoAuth(repo, "read", false);
+      if (denied) return denied;
       if (!r2) return jsonResp({ error: "R2 binding unavailable" }, 503, securityHeaders);
       const key = `code/${repo}/archives/${filename}`;
       const obj = await r2.get(key);
@@ -748,6 +1428,13 @@ export async function handleRegistryRoute(
         securityHeaders,
       );
     }
+  }
+  if (isCode) {
+    const actor = await getActor();
+    if (!actor.authenticated) {
+      return jsonResp({ error: actor.error || "Sign-in required" }, actor.status, securityHeaders);
+    }
+    return jsonResp({ error: "Not found" }, 404, securityHeaders);
   }
 
   // ===========================================================================
@@ -892,7 +1579,7 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "POST" || request.method === "PUT") {
-      const denied = await requireOwnerAuth(true);
+      const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
       if (denied) return denied;
       let body: Record<string, unknown> = {};
       try {
@@ -936,7 +1623,7 @@ export async function handleRegistryRoute(
         tag: targetTag,
         sha: rel.sha || "",
         updated_at: nowIso,
-        promoted_by: cleanText(body.promoted_by || (fromChannel ? `promote:${fromChannel}` : "owner"), 80),
+        promoted_by: cleanText(body.promoted_by || (fromChannel ? `promote:${fromChannel}` : actorEmail || "owner"), 80),
       };
       await kv!.put(releaseChannelKey(repo, channel), JSON.stringify(rec));
       await addToIndex(kv!, releaseChannelsIndexKey(repo), channel);
@@ -996,7 +1683,7 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "POST" || request.method === "PUT") {
-      const denied = await requireOwnerAuth(true);
+      const { denied, actorEmail } = await requireRepoAuth(repo, "write", true);
       if (denied) return denied;
       let body: Record<string, unknown> = {};
       try {
@@ -1010,7 +1697,7 @@ export async function handleRegistryRoute(
       );
       const sha = cleanText(body.sha || existing?.sha || "", 64).toLowerCase();
       const notes = cleanText(body.notes ?? existing?.notes ?? "", 2000);
-      const publishedBy = cleanText(body.published_by || "dialtone-cli", 80);
+      const publishedBy = cleanText(body.published_by || actorEmail || "dialtone-cli", 80);
       const record: StoredReleaseRecord = {
         repo,
         tag,
@@ -1046,16 +1733,16 @@ export async function handleRegistryRoute(
   const relAssetUploadMatch =
     /^\/api\/releases\/([^/]+)\/([^/]+)\/assets\/([^/]+)$/.exec(path);
   if (relAssetUploadMatch && request.method === "PUT") {
-    const denied = await requireOwnerAuth(true);
-    if (denied) return denied;
-    if (!r2) {
-      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
-    }
     const repo = relAssetUploadMatch[1];
     const tag = relAssetUploadMatch[2];
     const asset = relAssetUploadMatch[3];
     if (!REPO_RE.test(repo) || !TAG_RE.test(tag) || !ASSET_RE.test(asset)) {
       return jsonResp({ error: "Invalid repo, tag, or asset name" }, 400, securityHeaders);
+    }
+    const { denied } = await requireRepoAuth(repo, "write", true);
+    if (denied) return denied;
+    if (!r2) {
+      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
     }
     const buf = await request.arrayBuffer();
     if (buf.byteLength === 0) {
@@ -1110,10 +1797,105 @@ export async function handleRegistryRoute(
   }
 
   // Public dialtone auto-updater & installer download endpoints:
+  //   GET /releases/<repo>/latest                                   (302 -> /releases/<repo>/tag/<tag>)
+  //   GET /releases/<repo>/channel/<channel>/latest                 (302 -> /releases/<repo>/channel/<channel>/tag/<tag>)
   //   GET /releases/<repo>/latest/download/<asset>
   //   GET /releases/<repo>/channel/<channel>/latest/download/<asset>
   //   GET /releases/<repo>/channel/<channel>/download/<tag>/<asset>
   //   GET /releases/<repo>/download/<tag>/<asset>  (and <asset>.sha256)
+  const relChannelLatestRedirect =
+    /^\/releases\/([^/]+)\/channel\/([^/]+)\/latest\/?$/.exec(path);
+  if (relChannelLatestRedirect && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relChannelLatestRedirect[1];
+    const channel = relChannelLatestRedirect[2].toLowerCase();
+    if (!REPO_RE.test(repo) || !CHANNEL_RE.test(channel)) {
+      return jsonResp({ error: "Invalid repo or channel" }, 400, securityHeaders);
+    }
+    const tag = await resolveLatestTagForRepo(repo, channel);
+    if (!tag) {
+      return jsonResp({ error: `No release published on channel ${channel}` }, 404, securityHeaders);
+    }
+    const headers = new Headers(securityHeaders);
+    headers.set("Location", `${url.origin}/releases/${repo}/channel/${channel}/tag/${tag}`);
+    headers.set("Cache-Control", "no-store");
+    return new Response(null, { status: 302, headers });
+  }
+
+  const relInstallerMatch = /^\/releases\/([^/]+)\/(install\.(?:sh|ps1))$/.exec(path);
+  if (relInstallerMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relInstallerMatch[1];
+    const scriptName = relInstallerMatch[2];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo" }, 400, securityHeaders);
+    }
+    if (!r2) {
+      return jsonResp({ error: "Release storage unavailable" }, 503, securityHeaders);
+    }
+    const tag = await resolveLatestTagForRepo(repo);
+    let obj = tag ? await r2.get(`releases/${repo}/${tag}/${scriptName}`) : null;
+    if (!obj) {
+      obj = await r2.get(`releases/${repo}/${scriptName}`);
+    }
+    if (!obj) {
+      return jsonResp({ error: `Installer ${scriptName} not published for ${repo}` }, 404, securityHeaders);
+    }
+    return binaryResp(
+      obj,
+      "text/plain; charset=utf-8",
+      scriptName,
+      obj.customMetadata?.sha256 || "",
+      securityHeaders,
+      tag ? { "X-Dialtone-Release-Tag": tag } : {},
+    );
+  }
+
+  const relLatestRedirect = /^\/releases\/([^/]+)\/latest\/?$/.exec(path);
+  if (relLatestRedirect && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relLatestRedirect[1];
+    if (!REPO_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo" }, 400, securityHeaders);
+    }
+    const tag = await resolveLatestTagForRepo(repo);
+    if (!tag) {
+      return jsonResp({ error: "No release published" }, 404, securityHeaders);
+    }
+    const headers = new Headers(securityHeaders);
+    headers.set("Location", `${url.origin}/releases/${repo}/tag/${tag}`);
+    headers.set("Cache-Control", "no-store");
+    return new Response(null, { status: 302, headers });
+  }
+
+  const relTagInfoMatch =
+    /^\/releases\/([^/]+)(?:\/channel\/([^/]+))?\/tag\/([^/]+)\/?$/.exec(path);
+  if (relTagInfoMatch && (request.method === "GET" || request.method === "HEAD")) {
+    const repo = relTagInfoMatch[1];
+    const channel = relTagInfoMatch[2] ? relTagInfoMatch[2].toLowerCase() : undefined;
+    const tag = relTagInfoMatch[3];
+    if (!REPO_RE.test(repo) || !TAG_RE.test(tag) || (channel && !CHANNEL_RE.test(channel))) {
+      return jsonResp({ error: "Invalid repo, channel, or tag" }, 400, securityHeaders);
+    }
+    const rec = kv ? await readJsonKv<StoredReleaseRecord>(kv, releaseRecordKey(repo, tag)) : null;
+    if (!rec) {
+      return jsonResp({ error: "Release not found" }, 404, securityHeaders);
+    }
+    if (request.method === "HEAD") {
+      return new Response(null, { status: 200, headers: { ...securityHeaders, "Content-Type": "application/json; charset=utf-8" } });
+    }
+    return jsonResp(
+      {
+        ...rec,
+        ok: true,
+        repo,
+        tag,
+        ...(channel ? { channel } : {}),
+        download_base: `${url.origin}/releases/${repo}/download/${tag}`,
+        manifest_url: `${url.origin}/releases/${repo}/download/${tag}/dialtone-release.json`,
+      },
+      200,
+      securityHeaders,
+    );
+  }
+
   const relChannelLatestMatch =
     /^\/releases\/([^/]+)\/channel\/([^/]+)\/latest\/download\/([^/]+)$/.exec(path);
   if (relChannelLatestMatch && request.method === "GET") {
@@ -1216,7 +1998,7 @@ export async function handleRegistryRoute(
       );
     }
     if (request.method === "PUT" || request.method === "POST") {
-      const denied = await requireOwnerAuth(true);
+      const { denied } = await requireRepoAuth(name, "write", true);
       if (denied) return denied;
       let body: Record<string, unknown>;
       try {
@@ -1225,6 +2007,11 @@ export async function handleRegistryRoute(
         return jsonResp({ error: "Invalid JSON body" }, 400, securityHeaders);
       }
       const existing = await readJsonKv<PublicPluginRecord>(kv!, pluginRecordKey(name));
+      const declaredRepo = cleanText(body.repo || existing?.repo || name, 80);
+      if (declaredRepo && declaredRepo !== name) {
+        const repoCheck = await requireRepoAuth(declaredRepo, "write", true);
+        if (repoCheck.denied) return repoCheck.denied;
+      }
       const protocols = Array.isArray(body.protocols)
         ? body.protocols
             .map((p) => cleanText(p, 80))
@@ -1237,7 +2024,7 @@ export async function handleRegistryRoute(
         description: cleanText(body.description ?? existing?.description ?? "", 280),
         kind: cleanText(body.kind || existing?.kind || "blob-binary", 40),
         protocols,
-        repo: cleanText(body.repo || existing?.repo || name, 80),
+        repo: declaredRepo,
         iroh_ticket: cleanText(body.iroh_ticket ?? existing?.iroh_ticket ?? "", 1024),
         blake3_hash: cleanText(body.blake3_hash ?? existing?.blake3_hash ?? "", 128),
         blob_digest: cleanText(body.blob_digest ?? existing?.blob_digest ?? "", 128),
@@ -1266,15 +2053,15 @@ export async function handleRegistryRoute(
   const pluginAssetUploadMatch =
     /^\/api\/plugins\/([^/]+)\/assets\/([^/]+)$/.exec(path);
   if (pluginAssetUploadMatch && request.method === "PUT") {
-    const denied = await requireOwnerAuth(true);
-    if (denied) return denied;
-    if (!r2) {
-      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
-    }
     const name = pluginAssetUploadMatch[1].toLowerCase();
     const asset = pluginAssetUploadMatch[2];
     if (!PLUGIN_RE.test(name) || !ASSET_RE.test(asset)) {
       return jsonResp({ error: "Invalid plugin or asset name" }, 400, securityHeaders);
+    }
+    const { denied } = await requireRepoAuth(name, "write", true);
+    if (denied) return denied;
+    if (!r2) {
+      return jsonResp({ error: "R2 binding not configured" }, 503, securityHeaders);
     }
     const buf = await request.arrayBuffer();
     if (buf.byteLength === 0) {
@@ -1342,13 +2129,20 @@ export async function handleRegistryRoute(
     }
     if (rawAsset.endsWith(".sha256")) {
       const asset = rawAsset.slice(0, -".sha256".length);
-      if (!ASSET_RE.test(asset) || !kv) {
+      if (!ASSET_RE.test(asset)) {
         return textResp("Not found\n", 404, securityHeaders);
       }
-      const rec = await readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
-      const entry = rec?.assets?.[asset];
-      if (!entry?.sha256) return textResp("Not found\n", 404, securityHeaders);
-      return textResp(`${entry.sha256}  ${asset}\n`, 200, securityHeaders);
+      let sha = "";
+      if (kv) {
+        const rec = await readJsonKv<PublicPluginRecord>(kv, pluginRecordKey(name));
+        sha = rec?.assets?.[asset]?.sha256 || "";
+      }
+      if (!sha && r2) {
+        const obj = await r2.get(`plugins/${name}/${asset}`);
+        sha = obj?.customMetadata?.sha256 || "";
+      }
+      if (!sha) return textResp("Not found\n", 404, securityHeaders);
+      return textResp(`${sha}  ${asset}\n`, 200, securityHeaders);
     }
     if (!ASSET_RE.test(rawAsset) || !r2) {
       return jsonResp({ error: "Plugin asset not found" }, 404, securityHeaders);

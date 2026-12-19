@@ -111,6 +111,7 @@ export function createDefaultQuerySet(
   return [
     make("q-networks", "mesh:networks", "networks", "cloudflare", primary, "base"),
     make("q-hosts", `${primary}:hosts`, "hosts", "channel", primary, "med"),
+    make("q-agents", `${primary}:agents`, "agents", "channel", primary, "med"),
     make("q-plugins", `${primary}:plugins`, "plugins", "channel", primary, "slow"),
     make("q-users", "cf:users", "users", "cloudflare", primary, "slow"),
     make("q-recovery", `${secondary}:recovery`, "recovery", "channel", secondary, "slow"),

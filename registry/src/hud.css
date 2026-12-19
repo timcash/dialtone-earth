@@ -54,12 +54,12 @@ a {
 
 /* Full-app tiling window manager */
 .app-wm-shell {
+  --bottom-bar-h: 72px;
   display: flex;
   flex-direction: column;
 }
 
-.hud-shell.is-config-open .app-window-grid,
-.hud-shell.is-config-open .app-bottom-bar {
+.hud-shell.is-config-open .app-window-grid {
   opacity: 0.22;
   pointer-events: none;
 }
@@ -526,12 +526,15 @@ a {
   background: var(--err);
 }
 
-/* Visual Config Page */
+/* Visual Config Page — always stops above the dedicated bottom UI bar */
 .config-page {
   position: fixed;
-  inset: 0;
-  z-index: 10;
-  background: rgba(14, 14, 14, 0.88);
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--bottom-bar-h, 72px);
+  z-index: 20;
+  background: rgba(14, 14, 14, 0.94);
   overflow: auto;
 }
 
@@ -993,3 +996,264 @@ a {
   margin: 8px 0;
   color: var(--muted);
 }
+
+/* ===== Dedicated Non-Overlapping Bottom UI Bar (Channel · User · Menu on Bottom-Right) ===== */
+.app-bottom-bar {
+  flex-shrink: 0;
+  min-height: var(--bottom-bar-h, 72px);
+  z-index: 50;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.bottom-chrome-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.bottom-chrome-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 52px;
+  min-width: 96px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(20, 25, 34, 0.96);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+:root[data-theme="light"] .bottom-chrome-btn {
+  background: rgba(236, 240, 246, 0.98);
+}
+
+.bottom-chrome-btn:hover,
+.bottom-chrome-btn.is-active {
+  border-color: var(--ok);
+  background: rgba(54, 214, 107, 0.14);
+}
+
+.bottom-channel-btn {
+  min-width: 104px;
+}
+
+.channel-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.user-profile-fab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  min-width: 104px;
+  padding: 0 14px 0 9px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(20, 25, 34, 0.96);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+:root[data-theme="light"] .user-profile-fab {
+  background: rgba(236, 240, 246, 0.98);
+}
+
+.user-profile-fab:hover,
+.user-profile-fab.is-active {
+  border-color: var(--ok, #36d66b);
+  background: rgba(54, 214, 107, 0.14);
+}
+
+.profile-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: rgba(54, 214, 107, 0.18);
+  border: 1px solid rgba(54, 214, 107, 0.55);
+  color: var(--ok, #36d66b);
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.profile-label {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-role-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.profile-role-dot.is-super {
+  background: var(--ok, #36d66b);
+}
+
+.profile-role-dot.is-user {
+  background: #56d4ff;
+}
+
+.profile-pending-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #f5b942;
+  color: #0b0d10;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.corner-menu-btn {
+  min-height: 52px !important;
+  min-width: 102px !important;
+  padding: 0 20px !important;
+  font-size: 15px !important;
+  font-weight: 700 !important;
+  border-radius: 14px !important;
+}
+
+@media (max-width: 680px) {
+  .bottom-cc {
+    display: none;
+  }
+  .bottom-chrome-btn,
+  .user-profile-fab,
+  .corner-menu-btn {
+    min-width: 78px !important;
+    padding: 0 12px !important;
+    font-size: 13px !important;
+  }
+}
+
+.big-btn {
+  min-height: 48px !important;
+  padding: 0 18px !important;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  border-radius: 12px !important;
+}
+
+.big-nav-btn {
+  min-height: 48px !important;
+  min-width: 48px !important;
+  font-size: 16px !important;
+}
+
+.big-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.big-tile-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  min-height: 60px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border, #2d3440);
+  background: rgba(20, 25, 34, 0.88);
+  color: var(--text, #eef2f7);
+  text-decoration: none;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.big-tile-btn:hover {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.big-tile-btn.is-active {
+  border-color: var(--ok, #36d66b);
+  background: rgba(54, 214, 107, 0.14);
+}
+
+.big-tile-btn.is-accent {
+  border-color: #56d4ff;
+  background: rgba(86, 212, 255, 0.12);
+}
+
+.big-tile-btn.is-warn {
+  border-color: #f5b942;
+  background: rgba(245, 185, 66, 0.16);
+}
+
+.big-tile-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text, #eef2f7);
+}
+
+.big-tile-sub {
+  font-size: 12px;
+  color: var(--muted, #9aa4b2);
+}
+
+.profile-identity-card {
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--border, #2d3440);
+  background: rgba(20, 25, 34, 0.88);
+}
+
+.profile-identity-email {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text, #eef2f7);
+}
+
+.profile-identity-meta {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--muted, #9aa4b2);
+}
+
+.config-page .tbl-chip {
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.earth-table td,
+.earth-table th {
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
