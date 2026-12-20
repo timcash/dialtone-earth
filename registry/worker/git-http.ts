@@ -390,9 +390,9 @@ export async function loadRepoRefState(
     }
   }
 
-  // Seed canonical refs from existing code:repo:v1:<repo> registry metadata when absent
+  // Seed canonical refs from existing registry:code:repo:<repo> metadata when absent
   // so standard `git ls-remote` / Smart HTTP info/refs immediately advertises real branch SHAs.
-  const legacyRaw = await kv.get(`code:repo:v1:${repo}`);
+  const legacyRaw = await kv.get(`registry:code:repo:${repo}`);
   if (legacyRaw) {
     try {
       const legacy = JSON.parse(legacyRaw) as {
