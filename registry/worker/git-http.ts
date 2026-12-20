@@ -373,18 +373,55 @@ export async function loadRepoRefState(
   nowIso: string,
 ): Promise<RepoRefState> {
   const kv = env.DIALTONE_AUTH_TOKENS;
-  if (!kv) return defaultRepoRefState(repo, nowIso);
+  const state = defaultRepoRefState(repo, nowIso);
+  if (!kv) return state;
+
   const raw = await kv.get(refStateKvKey(repo));
-  if (!raw) return defaultRepoRefState(repo, nowIso);
-  try {
-    const parsed = JSON.parse(raw) as RepoRefState;
-    if (!parsed.refs) parsed.refs = {};
-    if (!parsed.attestations) parsed.attestations = {};
-    if (!parsed.mirror) parsed.mirror = defaultRepoRefState(repo, nowIso).mirror;
-    return parsed;
-  } catch {
-    return defaultRepoRefState(repo, nowIso);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as RepoRefState;
+      state.default_branch = parsed.default_branch || "main";
+      state.refs = parsed.refs || {};
+      state.attestations = parsed.attestations || {};
+      state.mirror = parsed.mirror || state.mirror;
+      state.updated_at = parsed.updated_at || nowIso;
+    } catch {
+      // Keep default state on parse error.
+    }
   }
+
+  // Seed canonical refs from existing code:repo:v1:<repo> registry metadata when absent
+  // so standard `git ls-remote` / Smart HTTP info/refs immediately advertises real branch SHAs.
+  const legacyRaw = await kv.get(`code:repo:v1:${repo}`);
+  if (legacyRaw) {
+    try {
+      const legacy = JSON.parse(legacyRaw) as {
+        default_branch?: string;
+        head_sha?: string;
+        branches?: Record<string, { sha?: string }>;
+      };
+      if (legacy.default_branch) {
+        state.default_branch = legacy.default_branch;
+      }
+      if (legacy.branches && typeof legacy.branches === "object") {
+        for (const [bName, meta] of Object.entries(legacy.branches)) {
+          const sha = String(meta?.sha || "").trim().toLowerCase();
+          const refKey = `refs/heads/${bName}`;
+          if (SHA_RE.test(sha) && !state.refs[refKey]) {
+            state.refs[refKey] = sha;
+          }
+        }
+      }
+      const headSha = String(legacy.head_sha || "").trim().toLowerCase();
+      const defRef = `refs/heads/${state.default_branch || "main"}`;
+      if (SHA_RE.test(headSha) && !state.refs[defRef]) {
+        state.refs[defRef] = headSha;
+      }
+    } catch {
+      // Ignore malformed legacy metadata.
+    }
+  }
+  return state;
 }
 
 export async function saveRepoRefState(env: RegistryEnv, state: RepoRefState): Promise<void> {
