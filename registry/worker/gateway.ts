@@ -480,6 +480,7 @@ export async function handleGatewayRequest(
   if (
     url.pathname === "/api/code" ||
     url.pathname.startsWith("/api/code/") ||
+    url.pathname.startsWith("/git/") ||
     url.pathname === "/api/releases" ||
     url.pathname.startsWith("/api/releases/") ||
     url.pathname.startsWith("/releases/") ||

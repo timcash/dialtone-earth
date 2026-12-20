@@ -20,6 +20,7 @@ import {
   loadRbacState,
 } from "./rbac.ts";
 import { parseTarGzArchive } from "./tar-archive.ts";
+import { handleGitSmartHttpAndCodeExtensions } from "./git-http.ts";
 
 export interface R2ObjectBodyLike {
   text?: () => Promise<string>;
@@ -52,6 +53,7 @@ export interface RegistryEnv extends MagicLinkEnv {
   DIALTONE_REGISTRY?: R2BucketBinding;
   LIVE_CONTROL_TOKEN?: string;
   OWNER_EMAIL?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
 }
 
 export interface RepoCommitSummary {
@@ -527,17 +529,18 @@ export async function handleRegistryRoute(
   const url = new URL(request.url);
   const path = url.pathname;
   const isCode = path === "/api/code" || path.startsWith("/api/code/");
+  const isGit = path.startsWith("/git/");
   const isApiReleases =
     path === "/api/releases" || path.startsWith("/api/releases/");
   const isPublicReleases = path.startsWith("/releases/");
   const isPublicPlugins =
     path === "/api/plugins" || path.startsWith("/api/plugins/");
 
-  if (!isCode && !isApiReleases && !isPublicReleases && !isPublicPlugins) {
+  if (!isCode && !isGit && !isApiReleases && !isPublicReleases && !isPublicPlugins) {
     return null;
   }
 
-  if (!isPublicLiveHost(url.hostname) && !(isCode && url.hostname.toLowerCase() === "test.dialtone.earth")) {
+  if (!isPublicLiveHost(url.hostname) && !((isCode || isGit) && url.hostname.toLowerCase() === "test.dialtone.earth")) {
     return jsonResp(
       { error: "Dialtone registry is served from dialtone.earth" },
       404,
@@ -610,6 +613,56 @@ export async function handleRegistryRoute(
     }
     return { denied: null, actorEmail: actor.principal, actor };
   };
+
+  if (isGit || /^\/api\/code\/[^/]+\/(search|attest|promote|mirror|github-webhook)$/.test(path)) {
+    const extResp = await handleGitSmartHttpAndCodeExtensions(
+      request,
+      env,
+      securityHeaders,
+      nowSec,
+      {
+        requireRepoAuth: async (repo, access) => {
+          const auth = await requireRepoAuth(repo, access, false);
+          if (auth.denied) {
+            return { denied: auth.denied, actorEmail: "", isSuperuser: false };
+          }
+          const rbac = await getRbac();
+          return {
+            denied: null,
+            actorEmail: auth.actorEmail,
+            isSuperuser: isSiteSuperuser(env, rbac, auth.actor.email),
+          };
+        },
+        loadRepoTextFiles: async (repo, branch) => {
+          const files = new Map<string, string>();
+          if (!r2) return files;
+          const rec = kv ? await readJsonKv<StoredRepoRecord>(kv, codeRepoKey(repo)) : null;
+          const archiveFilename = `${branch}.tar.gz`;
+          const archiveKey =
+            rec?.archives?.[archiveFilename]?.key || `code/${repo}/archives/${archiveFilename}`;
+          const obj = await r2.get(archiveKey);
+          if (obj) {
+            try {
+              const gzBuf = await obj.arrayBuffer();
+              if (gzBuf && gzBuf.byteLength > 0) {
+                const parsed = await parseTarGzArchive(gzBuf, repo);
+                const dec = new TextDecoder("utf-8", { fatal: false });
+                for (const [relPath, bytes] of parsed.entries()) {
+                  if (bytes.byteLength > 512 * 1024) continue;
+                  files.set(relPath, dec.decode(bytes));
+                }
+              }
+            } catch {
+              // Ignore malformed archive during search.
+            }
+          }
+          return files;
+        },
+        githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
+      },
+    );
+    if (extResp) return extResp;
+  }
 
   // ===========================================================================
   // 1. HOSTED CODE / GIT REPOSITORY STORAGE (/api/code/*)
