@@ -248,3 +248,196 @@ test("Git Smart HTTP info/refs, branch test attestation gate, promote, and searc
   );
   assert.equal(echo.action, "ignored-echo");
 });
+
+test("Git Smart HTTP receive-pack unpacks PACK v2 into R2, blocks secrets, and upload-pack walks full DAG with side-band-64k + RepoRefsDO CAS", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { RepoRefsDO } = await import("../worker/git-http.ts");
+  const { parseGitPackfile } = await import("../worker/git-pack.ts");
+
+  const env = makeMemoryEnv();
+  // Wire real in-memory RepoRefsDO Durable Object binding
+  const doInstances = new Map<string, InstanceType<typeof RepoRefsDO>>();
+  env.REPO_REFS = {
+    idFromName(name: string) {
+      return name;
+    },
+    get(id: unknown) {
+      const key = String(id);
+      let inst = doInstances.get(key);
+      if (!inst) {
+        const mem = new Map<string, unknown>();
+        inst = new RepoRefsDO({
+          storage: {
+            async get<T>(k: string) {
+              return mem.get(k) as T | undefined;
+            },
+            async put(k: string, v: unknown) {
+              mem.set(k, v);
+            },
+          },
+        });
+        doInstances.set(key, inst);
+      }
+      return inst;
+    },
+  };
+
+  const hooks = {
+    requireRepoAuth: async () => ({ denied: null, actorEmail: "timcash@gmail.com", isSuperuser: true }),
+    loadRepoTextFiles: async () => new Map<string, string>(),
+  };
+
+  // Build a real multi-commit Git repo with real stock `git` (which produces OFS_DELTA packfiles!)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dialtone-git-pack-"));
+  try {
+    const runGit = (cwd: string, args: string[], input?: Buffer) =>
+      execFileSync("git", args, {
+        cwd,
+        input,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Tim Cash",
+          GIT_AUTHOR_EMAIL: "timcash@gmail.com",
+          GIT_COMMITTER_NAME: "Tim Cash",
+          GIT_COMMITTER_EMAIL: "timcash@gmail.com",
+        },
+      });
+
+    runGit(tmpDir, ["init", "-b", "work/packtest"]);
+    fs.mkdirSync(path.join(tmpDir, "web/src"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "web/src/app.ts"), "export const v = 1;\n".repeat(40));
+    runGit(tmpDir, ["add", "."]);
+    runGit(tmpDir, ["commit", "-m", "commit 1"]);
+    // Second commit modifies only 1 line so git pack-objects emits a real OFS_DELTA!
+    fs.writeFileSync(path.join(tmpDir, "web/src/app.ts"), "export const v = 1;\n".repeat(39) + "export const v2 = 2;\n");
+    runGit(tmpDir, ["add", "."]);
+    runGit(tmpDir, ["commit", "-m", "commit 2"]);
+    const headSha = runGit(tmpDir, ["rev-parse", "HEAD"]).toString("utf8").trim();
+    const revList = runGit(tmpDir, ["rev-list", "--objects", "--all"]);
+    const packBuf = runGit(tmpDir, ["pack-objects", "--stdout", "--delta-base-offset"], revList);
+
+    // 1. Push real git packfile to git-receive-pack
+    const recvBody = new Uint8Array([
+      ...pktLine(`0000000000000000000000000000000000000000 ${headSha} refs/heads/work/packtest\0report-status\n`),
+      ...pktFlush(),
+      ...new Uint8Array(packBuf),
+    ]);
+    const recvResp = await handleGitSmartHttpAndCodeExtensions(
+      new Request("https://dialtone.earth/git/assembler.git/git-receive-pack", {
+        method: "POST",
+        body: recvBody,
+      }),
+      env,
+      {},
+      1797800100,
+      hooks,
+    );
+    assert.equal(recvResp?.status, 200);
+    const recvText = await recvResp!.text();
+    assert.ok(recvText.includes("unpack ok"), `Expected unpack ok, got: ${recvText}`);
+    assert.ok(recvText.includes("ok refs/heads/work/packtest"), `Expected ok ref, got: ${recvText}`);
+
+    // Verify commit object was stored in R2
+    const storedCommit = await getR2GitObject(env.DIALTONE_REGISTRY!, "assembler", headSha);
+    assert.ok(storedCommit);
+    assert.equal(storedCommit.type, "commit");
+
+    // 2. CAS conflict: pushing again with stale ZERO_SHA must fail
+    const staleResp = await handleGitSmartHttpAndCodeExtensions(
+      new Request("https://dialtone.earth/git/assembler.git/git-receive-pack", {
+        method: "POST",
+        body: new Uint8Array([
+          ...pktLine(`0000000000000000000000000000000000000000 ${headSha} refs/heads/work/packtest\0report-status\n`),
+          ...pktFlush(),
+        ]),
+      }),
+      env,
+      {},
+      1797800101,
+      hooks,
+    );
+    assert.ok((await staleResp!.text()).includes("ng refs/heads/work/packtest"));
+
+    // 3. Pre-receive secret scan rejects a packfile containing a private key
+    const secretBlob = new TextEncoder().encode("-----BEGIN RSA PRIVATE KEY-----\nFAKE\n");
+    const secretBlobSha = await hashGitObject("blob", secretBlob);
+    const secretPack = await buildGitPackfile([{ type: "blob", sha: secretBlobSha, data: secretBlob }]);
+    const secretResp = await handleGitSmartHttpAndCodeExtensions(
+      new Request("https://dialtone.earth/git/assembler.git/git-receive-pack", {
+        method: "POST",
+        body: new Uint8Array([
+          ...pktLine(`0000000000000000000000000000000000000000 ${secretBlobSha} refs/heads/work/leak\0report-status\n`),
+          ...pktFlush(),
+          ...secretPack,
+        ]),
+      }),
+      env,
+      {},
+      1797800102,
+      hooks,
+    );
+    const secretText = await secretResp!.text();
+    assert.ok(secretText.includes("forbidden secret/ticket pattern"), `Expected secret block, got: ${secretText}`);
+
+    // 4. git-upload-pack walks full commit -> tree -> blob DAG and frames in side-band-64k
+    const uploadReq = new Uint8Array([
+      ...pktLine(`want ${headSha} side-band-64k\n`),
+      ...pktFlush(),
+      ...pktLine("done\n"),
+    ]);
+    const uploadResp = await handleGitSmartHttpAndCodeExtensions(
+      new Request("https://dialtone.earth/git/assembler.git/git-upload-pack", {
+        method: "POST",
+        body: uploadReq,
+      }),
+      env,
+      {},
+      1797800103,
+      hooks,
+    );
+    assert.equal(uploadResp?.status, 200);
+    const uploadBytes = new Uint8Array(await uploadResp!.arrayBuffer());
+    // Strip NAK pkt-line + demux side-band channel 1 packets
+    let p = 0;
+    const packChunks: Uint8Array[] = [];
+    while (p + 4 <= uploadBytes.byteLength) {
+      const len = parseInt(new TextDecoder().decode(uploadBytes.subarray(p, p + 4)), 16);
+      p += 4;
+      if (len === 0) break;
+      const pkt = uploadBytes.subarray(p, p + len - 4);
+      p += len - 4;
+      if (pkt[0] === 1) packChunks.push(pkt.subarray(1));
+    }
+    const mergedPack = Buffer.concat(packChunks.map((c) => Buffer.from(c)));
+    const roundTripped = await parseGitPackfile(new Uint8Array(mergedPack));
+    assert.ok(roundTripped.length >= 6, `Expected full DAG (>=6 objects across 2 commits), got ${roundTripped.length}`);
+
+    // Verify stock `git unpack-objects` accepts our Worker-generated PACK v2 byte-for-byte!
+    const unpackDir = fs.mkdtempSync(path.join(os.tmpdir(), "dialtone-git-unpack-"));
+    try {
+      runGit(unpackDir, ["init", "--bare"]);
+      runGit(unpackDir, ["unpack-objects"], mergedPack);
+      const checkedOutBlob = runGit(unpackDir, ["show", `${headSha}:web/src/app.ts`]).toString("utf8");
+      assert.ok(checkedOutBlob.includes("export const v2 = 2;"));
+    } finally {
+      fs.rmSync(unpackDir, { recursive: true, force: true });
+    }
+
+    // 5. Mirror sync endpoint works cleanly
+    const syncResp = await handleGitSmartHttpAndCodeExtensions(
+      new Request("https://dialtone.earth/api/code/assembler/mirror/sync", { method: "POST" }),
+      env,
+      {},
+      1797800104,
+      hooks,
+    );
+    assert.equal(syncResp?.status, 200);
+    const syncJson = (await syncResp!.json()) as { ok: boolean; mirror_status: string };
+    assert.equal(syncJson.ok, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

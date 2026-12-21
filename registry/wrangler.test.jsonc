@@ -28,8 +28,16 @@
   // and always-on GCP VM cloud origins (METAL_ORIGIN) — zero Legion/Rosie/Build-1 dependency.
   "triggers": { "crons": ["*/10 * * * *"] },
   // Mesh snapshots pushed by nodes (cloud serve --publish-mesh); one SQLite DO per channel.
-  "durable_objects": { "bindings": [{ "name": "MESH_CHANNEL", "class_name": "MeshChannelDO" }] },
-  "migrations": [{ "tag": "v1-mesh-channel", "new_sqlite_classes": ["MeshChannelDO"] }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "MESH_CHANNEL", "class_name": "MeshChannelDO" },
+      { "name": "REPO_REFS", "class_name": "RepoRefsDO" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1-mesh-channel", "new_sqlite_classes": ["MeshChannelDO"] },
+    { "tag": "v2-repo-refs", "new_sqlite_classes": ["RepoRefsDO"] }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

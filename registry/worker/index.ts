@@ -4,6 +4,7 @@ import { runChannelAgentsSweep } from "./video-control";
 
 // Durable Object classes must be exported from the main module.
 export { MeshChannelDO } from "./mesh-snapshots";
+export { RepoRefsDO } from "./git-http";
 
 export default {
   async fetch(request: Request, env: GatewayEnv): Promise<Response> {

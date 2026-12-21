@@ -3,6 +3,10 @@
 // Runs natively on Cloudflare Workers + R2 + Durable Objects (zero external tools).
 
 import type { RegistryEnv } from "./registry.ts";
+import {
+  collectReachableGitObjects,
+  parseGitPackfile,
+} from "./git-pack.ts";
 
 export type GitObjectType = "commit" | "tree" | "blob" | "tag";
 
@@ -63,10 +67,10 @@ const FORBIDDEN_SECRET_PATTERNS = [
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
 
-export function concatBytes(chunks: Uint8Array[]): Uint8Array {
+export function concatBytes(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
   let total = 0;
   for (const c of chunks) total += c.byteLength;
-  const out = new Uint8Array(total);
+  const out = new Uint8Array(new ArrayBuffer(total));
   let off = 0;
   for (const c of chunks) {
     out.set(c, off);
@@ -374,60 +378,183 @@ export async function loadRepoRefState(
 ): Promise<RepoRefState> {
   const kv = env.DIALTONE_AUTH_TOKENS;
   const state = defaultRepoRefState(repo, nowIso);
-  if (!kv) return state;
 
-  const raw = await kv.get(refStateKvKey(repo));
-  if (raw) {
+  // Prefer strongly-consistent per-repo RepoRefsDO Durable Object when bound.
+  if (env.REPO_REFS) {
     try {
-      const parsed = JSON.parse(raw) as RepoRefState;
-      state.default_branch = parsed.default_branch || "main";
-      state.refs = parsed.refs || {};
-      state.attestations = parsed.attestations || {};
-      state.mirror = parsed.mirror || state.mirror;
-      state.updated_at = parsed.updated_at || nowIso;
+      const stub = env.REPO_REFS.get(env.REPO_REFS.idFromName(repo));
+      const resp = await stub.fetch(new Request(`https://repo-refs.internal/state?repo=${encodeURIComponent(repo)}`));
+      if (resp.ok) {
+        const parsed = (await resp.json()) as RepoRefState;
+        state.default_branch = parsed.default_branch || "main";
+        state.refs = parsed.refs || {};
+        state.attestations = parsed.attestations || {};
+        state.mirror = parsed.mirror || state.mirror;
+        state.updated_at = parsed.updated_at || nowIso;
+      }
     } catch {
-      // Keep default state on parse error.
+      // Fall back to KV mirror if DO unavailable in local test harness.
+    }
+  } else if (kv) {
+    const raw = await kv.get(refStateKvKey(repo));
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as RepoRefState;
+        state.default_branch = parsed.default_branch || "main";
+        state.refs = parsed.refs || {};
+        state.attestations = parsed.attestations || {};
+        state.mirror = parsed.mirror || state.mirror;
+        state.updated_at = parsed.updated_at || nowIso;
+      } catch {
+        // Keep default state on parse error.
+      }
     }
   }
 
   // Seed canonical refs from existing registry:code:repo:<repo> metadata when absent
   // so standard `git ls-remote` / Smart HTTP info/refs immediately advertises real branch SHAs.
-  const legacyRaw = await kv.get(`registry:code:repo:${repo}`);
-  if (legacyRaw) {
-    try {
-      const legacy = JSON.parse(legacyRaw) as {
-        default_branch?: string;
-        head_sha?: string;
-        branches?: Record<string, { sha?: string }>;
-      };
-      if (legacy.default_branch) {
-        state.default_branch = legacy.default_branch;
-      }
-      if (legacy.branches && typeof legacy.branches === "object") {
-        for (const [bName, meta] of Object.entries(legacy.branches)) {
-          const sha = String(meta?.sha || "").trim().toLowerCase();
-          const refKey = `refs/heads/${bName}`;
-          if (SHA_RE.test(sha) && !state.refs[refKey]) {
-            state.refs[refKey] = sha;
+  if (kv) {
+    const legacyRaw = await kv.get(`registry:code:repo:${repo}`);
+    if (legacyRaw) {
+      try {
+        const legacy = JSON.parse(legacyRaw) as {
+          default_branch?: string;
+          head_sha?: string;
+          branches?: Record<string, { sha?: string }>;
+        };
+        if (legacy.default_branch) {
+          state.default_branch = legacy.default_branch;
+        }
+        if (legacy.branches && typeof legacy.branches === "object") {
+          for (const [bName, meta] of Object.entries(legacy.branches)) {
+            const sha = String(meta?.sha || "").trim().toLowerCase();
+            const refKey = `refs/heads/${bName}`;
+            if (SHA_RE.test(sha) && !state.refs[refKey]) {
+              state.refs[refKey] = sha;
+            }
           }
         }
+        const headSha = String(legacy.head_sha || "").trim().toLowerCase();
+        const defRef = `refs/heads/${state.default_branch || "main"}`;
+        if (SHA_RE.test(headSha) && !state.refs[defRef]) {
+          state.refs[defRef] = headSha;
+        }
+      } catch {
+        // Ignore malformed legacy metadata.
       }
-      const headSha = String(legacy.head_sha || "").trim().toLowerCase();
-      const defRef = `refs/heads/${state.default_branch || "main"}`;
-      if (SHA_RE.test(headSha) && !state.refs[defRef]) {
-        state.refs[defRef] = headSha;
-      }
-    } catch {
-      // Ignore malformed legacy metadata.
     }
   }
   return state;
 }
 
 export async function saveRepoRefState(env: RegistryEnv, state: RepoRefState): Promise<void> {
+  if (env.REPO_REFS) {
+    const stub = env.REPO_REFS.get(env.REPO_REFS.idFromName(state.repo));
+    await stub.fetch(
+      new Request(`https://repo-refs.internal/save?repo=${encodeURIComponent(state.repo)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(state),
+      }),
+    );
+  }
   const kv = env.DIALTONE_AUTH_TOKENS;
-  if (!kv) return;
-  await kv.put(refStateKvKey(state.repo), JSON.stringify(state));
+  if (kv) {
+    await kv.put(refStateKvKey(state.repo), JSON.stringify(state));
+  }
+}
+
+export async function casRepoRef(
+  env: RegistryEnv,
+  repo: string,
+  ref: string,
+  oldSha: string,
+  newSha: string,
+  nowIso: string,
+): Promise<{ ok: true; state: RepoRefState } | { ok: false; status: number; error: string }> {
+  if (env.REPO_REFS) {
+    const stub = env.REPO_REFS.get(env.REPO_REFS.idFromName(repo));
+    const resp = await stub.fetch(
+      new Request(`https://repo-refs.internal/cas?repo=${encodeURIComponent(repo)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ref, old_sha: oldSha, new_sha: newSha }),
+      }),
+    );
+    const data = (await resp.json()) as { ok?: boolean; state?: RepoRefState; error?: string };
+    if (!resp.ok || !data.ok || !data.state) {
+      return { ok: false, status: resp.status || 409, error: data.error || "ref CAS conflict" };
+    }
+    if (env.DIALTONE_AUTH_TOKENS) {
+      await env.DIALTONE_AUTH_TOKENS.put(refStateKvKey(repo), JSON.stringify(data.state));
+    }
+    return { ok: true, state: data.state };
+  }
+  const state = await loadRepoRefState(env, repo, nowIso);
+  const curSha = state.refs[ref] || ZERO_SHA;
+  if (oldSha && oldSha !== curSha) {
+    return { ok: false, status: 409, error: "non-fast-forward CAS conflict" };
+  }
+  if (newSha === ZERO_SHA) {
+    delete state.refs[ref];
+  } else {
+    state.refs[ref] = newSha;
+  }
+  state.updated_at = nowIso;
+  await saveRepoRefState(env, state);
+  return { ok: true, state };
+}
+
+/**
+ * Materializes an HTTP/MCP file commit as canonical Git blob -> tree -> commit objects
+ * in R2 (`git/<repo>/objects/...`) and advances `refs/heads/<branch>` so standard
+ * `git clone` / `git pull` immediately sees every HTTP commit.
+ */
+export async function writeHttpCommitAsGitObjects(opts: {
+  env: RegistryEnv;
+  repo: string;
+  branch: string;
+  files: Array<{ path: string; bytes: Uint8Array; mode?: string }>;
+  message: string;
+  authorEmail: string;
+  nowSec: number;
+}): Promise<{ commitSha: string; treeSha: string; objectCount: number } | null> {
+  const r2 = opts.env.DIALTONE_REGISTRY;
+  if (!r2 || opts.files.length === 0) return null;
+  const nowIso = new Date(opts.nowSec * 1000).toISOString();
+  const state = await loadRepoRefState(opts.env, opts.repo, nowIso);
+  const refName = `refs/heads/${opts.branch}`;
+  const parentSha = state.refs[refName] || state.refs[`refs/heads/${state.default_branch}`] || "";
+
+  const treeEntries: Array<{ path: string; sha: string; mode?: string }> = [];
+  let objectCount = 0;
+  for (const f of opts.files) {
+    const blobSha = await hashGitObject("blob", f.bytes);
+    await putR2GitObject(r2, opts.repo, { type: "blob", sha: blobSha, data: f.bytes });
+    treeEntries.push({ path: f.path, sha: blobSha, mode: f.mode || "100644" });
+    objectCount++;
+  }
+  const { rootTreeSha, trees } = await buildGitTreeObjects(treeEntries);
+  for (const t of trees) {
+    await putR2GitObject(r2, opts.repo, t);
+    objectCount++;
+  }
+  const commitPayload = buildGitCommitPayload({
+    treeSha: rootTreeSha,
+    parentSha: SHA_RE.test(parentSha) ? parentSha : undefined,
+    authorName: opts.authorEmail.split("@")[0] || "assembler",
+    authorEmail: opts.authorEmail,
+    timestampSec: opts.nowSec,
+    message: opts.message,
+  });
+  const commitSha = await hashGitObject("commit", commitPayload);
+  await putR2GitObject(r2, opts.repo, { type: "commit", sha: commitSha, data: commitPayload });
+  objectCount++;
+
+  state.refs[refName] = commitSha;
+  state.updated_at = nowIso;
+  await saveRepoRefState(opts.env, state);
+  return { commitSha, treeSha: rootTreeSha, objectCount };
 }
 
 /**
@@ -449,6 +576,15 @@ export class RepoRefsDO {
 
     if (request.method === "GET" && url.pathname === "/state") {
       return new Response(JSON.stringify(current), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (request.method === "PUT" && url.pathname === "/save") {
+      const next = (await request.json()) as RepoRefState;
+      next.repo = next.repo || repo;
+      next.updated_at = next.updated_at || nowIso;
+      await this.state.storage.put("state", next);
+      return new Response(JSON.stringify({ ok: true, state: next }), {
         headers: { "Content-Type": "application/json" },
       });
     }
@@ -751,22 +887,54 @@ export async function handleGitSmartHttpAndCodeExtensions(
       return jsonResp({ error: "DIALTONE_REGISTRY R2 binding not configured" }, 503, securityHeaders);
     }
     const bodyBytes = new Uint8Array(await request.arrayBuffer());
-    const { lines } = parsePktLines(bodyBytes);
     const wantedShas: string[] = [];
-    for (const ln of lines) {
-      const text = textDecoder.decode(ln).trim();
-      if (text.startsWith("want ")) {
-        const sha = text.slice(5, 45);
-        if (SHA_RE.test(sha)) wantedShas.push(sha);
+    const haveShas: string[] = [];
+    let useSideBand64k = false;
+
+    // Parse all pkt-line sections (wants flush, haves flush, done)
+    let off = 0;
+    while (off + 4 <= bodyBytes.byteLength) {
+      const slice = bodyBytes.subarray(off);
+      const parsed = parsePktLines(slice);
+      if (parsed.restOffset === 0) break;
+      off += parsed.restOffset;
+      for (const ln of parsed.lines) {
+        const text = textDecoder.decode(ln).trim();
+        if (text.startsWith("want ")) {
+          const sha = text.slice(5, 45).toLowerCase();
+          if (SHA_RE.test(sha)) wantedShas.push(sha);
+          if (text.includes("side-band-64k") || text.includes("side-band")) {
+            useSideBand64k = true;
+          }
+        } else if (text.startsWith("have ")) {
+          const sha = text.slice(5, 45).toLowerCase();
+          if (SHA_RE.test(sha)) haveShas.push(sha);
+        }
       }
     }
-    const objects: GitObject[] = [];
-    for (const sha of wantedShas) {
-      const obj = await getR2GitObject(r2, repo, sha);
-      if (obj) objects.push(obj);
-    }
+
+    const objects = await collectReachableGitObjects(
+      (sha) => getR2GitObject(r2, repo, sha),
+      wantedShas,
+      haveShas,
+    );
     const pack = await buildGitPackfile(objects);
-    const respBody = concatBytes([pktLine("NAK\n"), pack]);
+    let respBody: Uint8Array<ArrayBuffer>;
+    if (useSideBand64k) {
+      const sbParts: Uint8Array[] = [pktLine("NAK\n")];
+      const maxChunk = 65500;
+      for (let i = 0; i < pack.byteLength; i += maxChunk) {
+        const chunk = pack.subarray(i, Math.min(pack.byteLength, i + maxChunk));
+        const framed = new Uint8Array(chunk.byteLength + 1);
+        framed[0] = 1; // side-band channel 1 = pack data
+        framed.set(chunk, 1);
+        sbParts.push(pktLine(framed));
+      }
+      sbParts.push(pktFlush());
+      respBody = concatBytes(sbParts);
+    } else {
+      respBody = concatBytes([pktLine("NAK\n"), pack]);
+    }
     return new Response(respBody, {
       status: 200,
       headers: {
@@ -785,33 +953,93 @@ export async function handleGitSmartHttpAndCodeExtensions(
     }
     const auth = await hooks.requireRepoAuth(repo, "write");
     if (auth.denied) return auth.denied;
+    const r2 = env.DIALTONE_REGISTRY;
     const bodyBytes = new Uint8Array(await request.arrayBuffer());
-    const { lines } = parsePktLines(bodyBytes);
-    const state = await loadRepoRefState(env, repo, nowIso);
-    const statusLines: Uint8Array[] = [pktLine("unpack ok\n")];
+    const { lines, restOffset } = parsePktLines(bodyBytes);
+    const refUpdates: Array<{ oldSha: string; newSha: string; refName: string }> = [];
     for (const ln of lines) {
       const rawLine = textDecoder.decode(ln).split("\0")[0].trim();
       const parts = rawLine.split(" ");
       if (parts.length < 3) continue;
-      const [oldSha, newSha, refName] = parts;
-      if (refName === "refs/heads/main" && !auth.isSuperuser) {
-        statusLines.push(pktLine(`ng ${refName} direct push to main blocked; push to a work branch and promote after tests\n`));
-        continue;
-      }
-      const curSha = state.refs[refName] || ZERO_SHA;
-      if (oldSha !== curSha) {
-        statusLines.push(pktLine(`ng ${refName} non-fast-forward CAS conflict\n`));
-        continue;
-      }
-      if (newSha === ZERO_SHA) {
-        delete state.refs[refName];
-      } else if (SHA_RE.test(newSha)) {
-        state.refs[refName] = newSha;
-      }
-      statusLines.push(pktLine(`ok ${refName}\n`));
+      refUpdates.push({
+        oldSha: parts[0].toLowerCase(),
+        newSha: parts[1].toLowerCase(),
+        refName: parts[2],
+      });
     }
-    state.updated_at = nowIso;
-    await saveRepoRefState(env, state);
+
+    // Unpack incoming PACK v2 stream (when attached), scan every blob for secrets, and persist objects in R2.
+    const packSlice = bodyBytes.subarray(restOffset);
+    let unpackErr = "";
+    if (
+      packSlice.byteLength >= 32 &&
+      packSlice[0] === 0x50 &&
+      packSlice[1] === 0x41 &&
+      packSlice[2] === 0x43 &&
+      packSlice[3] === 0x4b
+    ) {
+      try {
+        const unpacked = await parseGitPackfile(
+          packSlice,
+          r2 ? (sha) => getR2GitObject(r2, repo, sha) : undefined,
+        );
+        // Pre-receive secret scan on every pushed blob before persisting or advancing refs.
+        for (const obj of unpacked) {
+          if (obj.type !== "blob") continue;
+          const text = textDecoder.decode(obj.data);
+          for (const pat of FORBIDDEN_SECRET_PATTERNS) {
+            if (pat.test(text)) {
+              unpackErr = `refused: forbidden secret/ticket pattern detected in blob ${obj.sha.slice(0, 12)}`;
+              break;
+            }
+          }
+          if (unpackErr) break;
+        }
+        if (!unpackErr && r2) {
+          for (const obj of unpacked) {
+            await putR2GitObject(r2, repo, obj);
+          }
+        }
+      } catch (err) {
+        unpackErr = err instanceof Error ? err.message : "pack unpack failed";
+      }
+    }
+
+    if (unpackErr) {
+      const statusLines: Uint8Array[] = [pktLine(`unpack ${unpackErr}\n`)];
+      for (const u of refUpdates) {
+        statusLines.push(pktLine(`ng ${u.refName} ${unpackErr}\n`));
+      }
+      statusLines.push(pktFlush());
+      return new Response(concatBytes(statusLines), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/x-git-receive-pack-result",
+          "Cache-Control": "no-cache",
+          ...securityHeaders,
+        },
+      });
+    }
+
+    const statusLines: Uint8Array[] = [pktLine("unpack ok\n")];
+    for (const u of refUpdates) {
+      if (u.refName === "refs/heads/main" && !auth.isSuperuser) {
+        statusLines.push(
+          pktLine(`ng ${u.refName} direct push to main blocked; push to a work branch and promote after tests\n`),
+        );
+        continue;
+      }
+      if (u.newSha !== ZERO_SHA && !SHA_RE.test(u.newSha)) {
+        statusLines.push(pktLine(`ng ${u.refName} invalid target sha\n`));
+        continue;
+      }
+      const cas = await casRepoRef(env, repo, u.refName, u.oldSha, u.newSha, nowIso);
+      if (!cas.ok) {
+        statusLines.push(pktLine(`ng ${u.refName} ${cas.error}\n`));
+        continue;
+      }
+      statusLines.push(pktLine(`ok ${u.refName}\n`));
+    }
     statusLines.push(pktFlush());
     return new Response(concatBytes(statusLines), {
       status: 200,
@@ -914,12 +1142,17 @@ export async function handleGitSmartHttpAndCodeExtensions(
       return jsonResp({ ok: false, error: gate.error }, 412, securityHeaders);
     }
     const prevMain = state.refs["refs/heads/main"] || ZERO_SHA;
-    state.refs["refs/heads/main"] = gate.branchSha;
-    state.mirror.last_mirrored_sha = gate.branchSha;
-    state.mirror.last_sync_at = nowIso;
-    state.mirror.last_direction = "outbound";
-    state.updated_at = nowIso;
-    await saveRepoRefState(env, state);
+    const cas = await casRepoRef(env, repo, "refs/heads/main", prevMain, gate.branchSha, nowIso);
+    if (!cas.ok) {
+      return jsonResp({ ok: false, error: cas.error }, 409, securityHeaders);
+    }
+    const nextState = cas.state;
+    nextState.attestations = state.attestations;
+    nextState.mirror.last_mirrored_sha = gate.branchSha;
+    nextState.mirror.last_sync_at = nowIso;
+    nextState.mirror.last_direction = "outbound";
+    nextState.updated_at = nowIso;
+    await saveRepoRefState(env, nextState);
     return jsonResp(
       {
         ok: true,
@@ -928,14 +1161,15 @@ export async function handleGitSmartHttpAndCodeExtensions(
         previous_main_sha: prevMain,
         main_sha: gate.branchSha,
         attestation: gate.attestation,
-        mirror_policy: state.mirror.policy,
+        mirror_policy: nextState.mirror.policy,
+        durable_object_cas: Boolean(env.REPO_REFS),
       },
       200,
       securityHeaders,
     );
   }
 
-  // --- E. Bidirectional GitHub Mirror Status & Inbound Webhook ---
+  // --- E. Bidirectional GitHub Mirror Status, Sync & Inbound Webhook ---
   const mirrorMatch = /^\/api\/code\/([^/]+)\/mirror$/.exec(path);
   if (mirrorMatch && request.method === "GET") {
     const repo = mirrorMatch[1];
@@ -952,8 +1186,72 @@ export async function handleGitSmartHttpAndCodeExtensions(
         canonical_main_sha: state.refs["refs/heads/main"] || "",
         mirror: state.mirror,
         git_http_url: `${url.origin}/git/${repo}.git`,
+        durable_object_backed: Boolean(env.REPO_REFS),
       },
       200,
+      securityHeaders,
+    );
+  }
+
+  const mirrorSyncMatch = /^\/api\/code\/([^/]+)\/mirror\/sync$/.exec(path);
+  if (mirrorSyncMatch && request.method === "POST") {
+    const repo = mirrorSyncMatch[1];
+    if (!REPO_NAME_RE.test(repo)) {
+      return jsonResp({ error: "Invalid repo name" }, 400, securityHeaders);
+    }
+    const auth = await hooks.requireRepoAuth(repo, "write");
+    if (auth.denied) return auth.denied;
+    const state = await loadRepoRefState(env, repo, nowIso);
+    const canonicalMain = state.refs["refs/heads/main"] || "";
+    const ghToken = (env.GITHUB_MIRROR_TOKEN || "").trim();
+    let githubStatus: "synced" | "skipped-no-token" | "error" = "skipped-no-token";
+    let githubDetail = "Set GITHUB_MIRROR_TOKEN (or lease github-mirror via Vault) for edge-initiated GitHub mirror push";
+
+    if (ghToken && SHA_RE.test(canonicalMain)) {
+      try {
+        const ghRes = await fetch(
+          `https://api.github.com/repos/${state.mirror.github_repo}/git/refs/heads/main`,
+          {
+            method: "PATCH",
+            headers: {
+              Authorization: `Bearer ${ghToken}`,
+              Accept: "application/vnd.github+json",
+              "User-Agent": "dialtone.earth-mirror/2.0",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ sha: canonicalMain, force: false }),
+          },
+        );
+        if (ghRes.ok) {
+          githubStatus = "synced";
+          githubDetail = `Updated ${state.mirror.github_repo} refs/heads/main -> ${canonicalMain}`;
+        } else {
+          githubStatus = "error";
+          githubDetail = `GitHub API returned HTTP ${ghRes.status}`;
+        }
+      } catch (err) {
+        githubStatus = "error";
+        githubDetail = err instanceof Error ? err.message : "GitHub mirror fetch failed";
+      }
+    }
+
+    if (canonicalMain) {
+      state.mirror.last_mirrored_sha = canonicalMain;
+      state.mirror.last_sync_at = nowIso;
+      state.mirror.last_direction = "outbound";
+      state.updated_at = nowIso;
+      await saveRepoRefState(env, state);
+    }
+    return jsonResp(
+      {
+        ok: githubStatus !== "error",
+        repo,
+        canonical_main_sha: canonicalMain,
+        mirror_status: githubStatus,
+        detail: githubDetail,
+        mirror: state.mirror,
+      },
+      githubStatus === "error" ? 502 : 200,
       securityHeaders,
     );
   }

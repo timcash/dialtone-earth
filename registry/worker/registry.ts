@@ -20,7 +20,15 @@ import {
   loadRbacState,
 } from "./rbac.ts";
 import { parseTarGzArchive } from "./tar-archive.ts";
-import { handleGitSmartHttpAndCodeExtensions } from "./git-http.ts";
+import {
+  handleGitSmartHttpAndCodeExtensions,
+  writeHttpCommitAsGitObjects,
+} from "./git-http.ts";
+
+export interface RepoRefsDoNamespace {
+  idFromName(name: string): unknown;
+  get(id: unknown): { fetch(request: Request): Promise<Response> };
+}
 
 export interface R2ObjectBodyLike {
   text?: () => Promise<string>;
@@ -51,9 +59,11 @@ export interface R2BucketBinding {
 export interface RegistryEnv extends MagicLinkEnv {
   DIALTONE_AUTH_TOKENS?: KvNamespaceBinding;
   DIALTONE_REGISTRY?: R2BucketBinding;
+  REPO_REFS?: RepoRefsDoNamespace;
   LIVE_CONTROL_TOKEN?: string;
   OWNER_EMAIL?: string;
   GITHUB_WEBHOOK_SECRET?: string;
+  GITHUB_MIRROR_TOKEN?: string;
 }
 
 export interface RepoCommitSummary {
@@ -1316,7 +1326,28 @@ export async function handleRegistryRoute(
       }
     }
 
-    const commitSha = (await sha256Hex(new TextEncoder().encode(hashInputs.join("\n")).buffer)).slice(0, 12);
+    // Materialize real Git blob -> tree -> commit objects in R2 + advance RepoRefsDO
+    // so standard `git clone/pull` immediately sees every HTTP/MCP commit.
+    const gitFilesForCommit: Array<{ path: string; bytes: Uint8Array }> = [];
+    for (const relPath of Object.keys(tree.files).sort()) {
+      const obj = await r2.get(`code/${repo}/files/${branch}/${relPath}`);
+      if (obj) {
+        gitFilesForCommit.push({ path: relPath, bytes: new Uint8Array(await obj.arrayBuffer()) });
+      }
+    }
+    const materializedGit = await writeHttpCommitAsGitObjects({
+      env,
+      repo,
+      branch,
+      files: gitFilesForCommit,
+      message,
+      authorEmail: actorEmail,
+      nowSec,
+    });
+
+    const commitSha =
+      materializedGit?.commitSha ||
+      (await sha256Hex(new TextEncoder().encode(hashInputs.join("\n")).buffer)).slice(0, 12);
     const filesSha256 = await sha256Hex(new TextEncoder().encode(fileShaInputs.sort().join("\n")).buffer);
     tree.head_sha = commitSha;
     tree.updated_at = nowIso;
@@ -1382,6 +1413,13 @@ export async function handleRegistryRoute(
         repo,
         branch,
         sha: commitSha,
+        ...(materializedGit
+          ? {
+              git_commit_sha: materializedGit.commitSha,
+              git_tree_sha: materializedGit.treeSha,
+              git_objects_written: materializedGit.objectCount,
+            }
+          : {}),
         message,
         author: actorEmail,
         changed_files: changedPaths,
