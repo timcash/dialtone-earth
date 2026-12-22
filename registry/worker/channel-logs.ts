@@ -29,6 +29,9 @@ export interface ChannelLogRecord {
   http_status?: number;
   code?: string;
   detail?: string;
+  file?: string;
+  func?: string;
+  line?: number;
 }
 
 export interface ChannelLogInput {
@@ -44,6 +47,9 @@ export interface ChannelLogInput {
   http_status?: number;
   code?: string;
   detail?: string;
+  file?: string;
+  func?: string;
+  line?: number;
   ts?: string;
 }
 
@@ -82,9 +88,8 @@ function randomHex(bytes = 6): string {
 export function sanitizeLogText(raw: unknown, maxLen: number): string {
   const s = String(raw ?? "")
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
-    .replace(/dtcli_[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
-    .replace(/authsec1_[A-Za-z0-9._-]+/g, "[REDACTED_KEY]")
-    .replace(/ed25519sec_[A-Za-z0-9._-]+/g, "[REDACTED_KEY]")
+    .replace(/\b(?:dtcli|dtagent|dtinv|dtgrp|amr_inv)_[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
+    .replace(/\b(?:authsec1|ed25519sec)_[A-Za-z0-9._-]+/g, "[REDACTED_KEY]")
     .replace(/dialtone-invite-v2:[A-Za-z0-9._+/=-]+/g, "dialtone-invite-v2:[REDACTED]")
     .replace(/tok=[A-Za-z0-9._-]+/gi, "tok=[REDACTED]")
     .trim();

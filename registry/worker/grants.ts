@@ -6,6 +6,7 @@ import {
   type SendEmailPayload,
 } from "./auth.ts";
 import { appendChannelLogEntries } from "./channel-logs.ts";
+import { workerLog } from "./logfmt.ts";
 import { getOwnerEmail } from "./live.ts";
 import {
   isApnsConfigured,
@@ -1016,7 +1017,7 @@ async function sendGrantEmail(
     await env.SEND_EMAIL.send(payload);
     return;
   }
-  console.error("[grants] SEND_EMAIL binding is not configured");
+  workerLog("ERROR", "registry/worker/grants.ts:sendGrantEmail:1020", "component=grants error=SEND_EMAIL_not_configured");
 }
 
 function renderGrantApprovalEmailHtml(opts: {

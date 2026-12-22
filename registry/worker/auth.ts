@@ -1,3 +1,4 @@
+import { workerLog } from "./logfmt.ts";
 import { clearUserPresence } from "./presence.ts";
 import { isEmailAllowedForHostViaRbac } from "./rbac.ts";
 
@@ -536,12 +537,13 @@ async function handleRequestMagicLink(
         } else if (env.SEND_EMAIL) {
           await env.SEND_EMAIL.send(message);
         } else {
-          console.error("[auth] SEND_EMAIL binding is not configured");
+          workerLog("ERROR", "registry/worker/auth.ts:handleAuthRequest:540", "component=auth error=SEND_EMAIL_not_configured");
         }
       } catch (err) {
-        console.error(
-          "[auth] failed to send magic link email:",
-          err instanceof Error ? err.message : String(err),
+        workerLog(
+          "ERROR",
+          "registry/worker/auth.ts:handleAuthRequest:543",
+          `component=auth action=send_magic_link err=${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
