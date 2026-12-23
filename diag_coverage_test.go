@@ -552,7 +552,6 @@ func TestDiagNoEmDashInDiagnosticFiles(t *testing.T) {
 		"diag_test.go",
 		"diag_coverage_test.go",
 		filepath.Join("docs", "diagnostic-loop.md"),
-		filepath.Join("registry", "worker", "diagnostics.ts"),
 	}
 	for _, rel := range files {
 		raw, err := os.ReadFile(rel)

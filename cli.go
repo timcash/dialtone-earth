@@ -600,11 +600,8 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if *dryRun {
-		root, err := projectRoot()
-		if err != nil {
-			return err
-		}
-		return deployWorkerPureGo(root, scriptName, true, stdout, stderr)
+		_ = scriptName
+		return errWorkerDeployMovedToAssembler
 	}
 	if *live {
 		root, err := projectRoot()

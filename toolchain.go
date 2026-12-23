@@ -388,7 +388,7 @@ func typecheckTypeScript(root string, stdout, stderr io.Writer) error {
 		return err
 	}
 	regDir := filepath.Join(root, "registry")
-	if fileExists(filepath.Join(regDir, "tsconfig.json")) {
+	if fileExists(filepath.Join(regDir, "tsconfig.json")) && (dirExists(filepath.Join(regDir, "src")) || dirExists(filepath.Join(regDir, "worker"))) {
 		if dirExists(filepath.Join(regDir, "node_modules")) {
 			if err := runToolWithNodePath(root, regDir, stdout, stderr, tsgoBin, "--noEmit", "-p", "tsconfig.json"); err != nil {
 				return fmt.Errorf("tsgo (registry): %w", err)
@@ -447,11 +447,15 @@ func typecheckTypeScript(root string, stdout, stderr io.Writer) error {
 }
 
 func buildRegistryFrontend(root string, stdout, stderr io.Writer) error {
+	regDir := filepath.Join(root, "registry")
+	if !fileExists(filepath.Join(regDir, "src", "main.ts")) {
+		fmt.Fprintln(stdout, "build: skipping retired registry/src frontend (canonical source moved to assembler/sites/dialtone-earth)")
+		return nil
+	}
 	esbuildBin, err := ensureLocalTool(root, esbuildBinaryPath(root), stdout, stderr)
 	if err != nil {
 		return err
 	}
-	regDir := filepath.Join(root, "registry")
 	distDir := filepath.Join(regDir, "dist")
 	assetsDir := filepath.Join(distDir, "assets")
 	if err := os.RemoveAll(distDir); err != nil {
@@ -898,167 +902,8 @@ func uploadWorkerStaticAssetsPureGo(client *http.Client, apiToken, accountID, sc
 	return jwt, len(manifest), nil
 }
 
-// deployWorkerPureGo builds registry/dist + bundles registry/worker/index.ts with Go esbuild
-// and uploads BOTH static assets and the Worker directly to the Cloudflare Workers REST API
-// (zero GitHub, zero Wrangler, zero Node/pnpm).
-func deployWorkerPureGo(root, scriptName string, dryRun bool, stdout, stderr io.Writer) error {
-	esbuildBin, err := ensureLocalTool(root, esbuildBinaryPath(root), stdout, stderr)
-	if err != nil {
-		return err
-	}
-	if err := typecheckTypeScript(root, stdout, stderr); err != nil {
-		return err
-	}
-	if err := buildRegistryFrontend(root, stdout, stderr); err != nil {
-		return err
-	}
-	outDir := filepath.Join(root, "deploy", "worker")
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return err
-	}
-	bundlePath := filepath.Join(outDir, scriptName+".mjs")
-	regDir := filepath.Join(root, "registry")
-	if err := runToolWithNodePath(root, regDir, stdout, stderr, esbuildBin,
-		"worker/index.ts",
-		"--bundle",
-		"--format=esm",
-		"--platform=neutral",
-		"--conditions=workerd,worker,browser",
-		"--target=es2022",
-		"--minify",
-		"--outfile="+bundlePath,
-	); err != nil {
-		return fmt.Errorf("bundle worker/index.ts: %w", err)
-	}
-	bundleBytes, err := os.ReadFile(bundlePath)
-	if err != nil {
-		return err
-	}
+// errWorkerDeployMovedToAssembler is returned when the retired duplicate Worker deployer is invoked.
+// The single canonical dialtone.earth Worker source and deployer live in assembler/sites/dialtone-earth
+// (`./assembler.sh deploy dialtone-earth --live`).
+var errWorkerDeployMovedToAssembler = errors.New("dialtone-earth Worker source and deployer moved to assembler/sites/dialtone-earth; run `./assembler.sh deploy dialtone-earth --live`")
 
-	apiToken, accountID := loadCloudflareDeployEnv(root)
-	client := &http.Client{Timeout: 60 * time.Second}
-	doBindings, doMigrations, doSummary, err := planWorkerDO(context.Background(), client, root, scriptName, apiToken, accountID)
-	if err != nil {
-		return fmt.Errorf("durable objects plan: %w", err)
-	}
-	vpcBindings, vpcSummary, err := loadWorkerVPCServiceBindings(wranglerConfigForScript(root, scriptName))
-	if err != nil {
-		return fmt.Errorf("vpc services plan: %w", err)
-	}
-	if dryRun {
-		_, sha := diagGitInfo(root)
-		fmt.Fprintf(stdout, "deploy --dry-run (pure-Go Cloudflare API deployer, zero GitHub, zero Wrangler):\n")
-		fmt.Fprintf(stdout, "  script:     %s\n", scriptName)
-		fmt.Fprintf(stdout, "  commit:     %s\n", sha)
-		fmt.Fprintf(stdout, "  bundle:     %s (%d bytes)\n", filepath.ToSlash(bundlePath), len(bundleBytes))
-		fmt.Fprintf(stdout, "  assets_dir: %s\n", filepath.ToSlash(filepath.Join(regDir, "dist")))
-		fmt.Fprintf(stdout, "  account_id: %s\n", map[bool]string{true: accountID, false: "(set CLOUDFLARE_ACCOUNT_ID or .dialtone-earth/cloudflare-token.env)"}[accountID != ""])
-		fmt.Fprintf(stdout, "  api_token:  %s\n", map[bool]string{true: "configured", false: "(set CLOUDFLARE_API_TOKEN or .dialtone-earth/cloudflare-token.env)"}[apiToken != ""])
-		fmt.Fprintf(stdout, "  config:     %s\n", filepath.ToSlash(wranglerConfigForScript(root, scriptName)))
-		fmt.Fprintf(stdout, "  keep:       existing secret/plain_text/kv/r2/send_email bindings (unchanged)\n")
-		for _, line := range doSummary {
-			fmt.Fprintf(stdout, "  durable:    %s\n", line)
-		}
-		for _, line := range vpcSummary {
-			fmt.Fprintf(stdout, "  vpc:        %s\n", line)
-		}
-		return nil
-	}
-	if apiToken == "" || accountID == "" {
-		return errors.New("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID required (in env or .dialtone-earth/cloudflare-token.env)")
-	}
-
-	assetsJWT, _, err := uploadWorkerStaticAssetsPureGo(client, apiToken, accountID, scriptName, filepath.Join(regDir, "dist"), stdout)
-	if err != nil {
-		return fmt.Errorf("upload static assets: %w", err)
-	}
-
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	metaPart, err := mw.CreateFormField("metadata")
-	if err != nil {
-		return err
-	}
-	keepBindings := []string{"secret_text", "plain_text", "kv_namespace", "r2_bucket", "send_email", "assets"}
-	if len(vpcBindings) == 0 {
-		keepBindings = append(keepBindings, "vpc_service")
-	}
-	metaPayload := map[string]any{
-		"main_module":        "index.mjs",
-		"compatibility_date": "2026-11-12",
-		"keep_bindings":      keepBindings,
-	}
-	var allBindings []map[string]any
-	allBindings = append(allBindings, doBindings...)
-	allBindings = append(allBindings, vpcBindings...)
-	if len(allBindings) > 0 {
-		metaPayload["bindings"] = allBindings
-	}
-	if doMigrations != nil {
-		metaPayload["migrations"] = doMigrations
-	}
-	for _, line := range doSummary {
-		fmt.Fprintf(stdout, "deploy: %s\n", line)
-	}
-	for _, line := range vpcSummary {
-		fmt.Fprintf(stdout, "deploy: %s\n", line)
-	}
-	if assetsJWT != "" {
-		metaPayload["assets"] = map[string]any{
-			"jwt": assetsJWT,
-			"config": map[string]any{
-				"not_found_handling": "404-page",
-				"run_worker_first":   true,
-			},
-		}
-	}
-	metaJSON, err := json.Marshal(metaPayload)
-	if err != nil {
-		return err
-	}
-	_, _ = metaPart.Write(metaJSON)
-
-	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", `form-data; name="index.mjs"; filename="index.mjs"`)
-	h.Set("Content-Type", "application/javascript+module")
-	modPart, err := mw.CreatePart(h)
-	if err != nil {
-		return err
-	}
-	if _, err := modPart.Write(bundleBytes); err != nil {
-		return err
-	}
-	if err := mw.Close(); err != nil {
-		return err
-	}
-
-	apiURL := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/workers/scripts/%s", accountID, scriptName)
-	req, err := http.NewRequest(http.MethodPut, apiURL, &body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+apiToken)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Cloudflare Workers API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
-	}
-	fmt.Fprintf(stdout, "deploy: uploaded %s (%d bytes) + static assets directly to Cloudflare Workers API (zero Wrangler, zero GitHub)\n", scriptName, len(bundleBytes))
-	var uploadResp struct {
-		Result struct {
-			DeploymentID string `json:"deployment_id"`
-			Etag         string `json:"etag"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(respRaw, &uploadResp) == nil {
-		if id := firstNonEmpty(uploadResp.Result.DeploymentID, uploadResp.Result.Etag); id != "" {
-			fmt.Fprintf(stdout, "Current Version ID: %s\n", id)
-		}
-	}
-	return nil
-}

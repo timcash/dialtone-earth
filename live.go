@@ -583,34 +583,8 @@ func siteURLForTarget(target string) string {
 // (deployWorkerPureGo). Missing credentials are a hard error; nothing shells out
 // to pnpm or Wrangler.
 func runDeployLive(target string, stdout, stderr io.Writer) error {
-	root, err := projectRoot()
-	if err != nil {
-		return err
-	}
-	scriptName, err := workerScriptForTarget(target)
-	if err != nil {
-		return err
-	}
-	if apiTok, accID := loadCloudflareDeployEnv(root); apiTok == "" || accID == "" {
-		return errMissingCloudflareCreds
-	}
-	regDir := filepath.Join(root, "registry")
-	if !dirExists(regDir) {
-		return fmt.Errorf("registry directory not found at %s", regDir)
-	}
-	// Sync root install.sh & install.ps1 into registry/public so /install.{sh,ps1} stay current.
-	for _, script := range []string{"install.sh", "install.ps1"} {
-		src := filepath.Join(root, script)
-		if fileExists(src) {
-			_ = copyFile(src, filepath.Join(regDir, "public", script))
-		}
-	}
-	fmt.Fprintf(stdout, "deploy --live: publishing Worker %s (%s/) via pure-Go Cloudflare API\n", scriptName, siteURLForTarget(target))
-	if err := deployWorkerPureGo(root, scriptName, false, stdout, stderr); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "deploy --live: published live to %s/\n", siteURLForTarget(target))
-	return nil
+	_, _, _ = target, stdout, stderr
+	return errWorkerDeployMovedToAssembler
 }
 
 // putWorkerSecretPureGo sets a secret_text binding on a Worker via the Cloudflare API
