@@ -34,20 +34,10 @@ Flags:
   --tag <vX.Y.Z>       Optional release tag to attach on push
   --live               After pushing, deploy via pure-Go Cloudflare API (no Wrangler fallback)
   --target <prod|test> Worker for --live: prod = dialtone-earth, test = dialtone-earth-test
-  --no-mirror          Skip the best-effort one-way mirror of main to GitHub (see below)
   --no-archive         Skip uploading main.tar.gz and main.zip source archives on push
   --url <url>          Registry base URL (default: https://dialtone.earth)
-  --token-file <path>  Path to LIVE_CONTROL_TOKEN file (or set DIALTONE_LIVE_TOKEN)
+  --token-file <path>  Path to CLI or LIVE_CONTROL_TOKEN file (default: saved from auth login)
   --json               Emit raw JSON response
-
-GitHub mirror (downstream copy only; Cloudflare R2 is the source of truth):
-  After a successful push of branch main, the CLI runs
-  "git push --force <mirror> <sha>:refs/heads/main" with a short timeout. Failure only
-  prints a warning and never changes the exit code. Configure with:
-    git config dialtone.mirror <url>        (or env DIALTONE_MIRROR; "off" disables)
-    git config dialtone.mirrorKey <path>    (or env DIALTONE_MIRROR_KEY; default
-                                             ~/.config/timcash-auth/github-mirror-<repo>.key)
-    env DIALTONE_MIRROR_TIMEOUT=60s
 `
 
 const releaseUsage = `usage: dialtone-earth release <subcommand> [flags]
@@ -213,6 +203,25 @@ func runGitOutput(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func resolvePushBranch(dir, explicit string) string {
+	if b := strings.TrimSpace(explicit); b != "" {
+		return b
+	}
+	if cur, err := runGitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && cur != "" && cur != "HEAD" {
+		return cur
+	}
+	return "main"
+}
+
 // ---------------------------------------------------------------------------
 // code subcommands
 // ---------------------------------------------------------------------------
@@ -226,7 +235,7 @@ func runCodeList(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -276,7 +285,7 @@ func runCodeStatus(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -380,12 +389,13 @@ func pushCodeBundle(dir, repo, branch, tag, baseURL, token string, includeArchiv
 		repo, branch, sha[:minInt(10, len(sha))], pushResp.BundleURL, pushResp.BundleBytes, pushResp.BundleSHA256[:minInt(12, len(pushResp.BundleSHA256))])
 
 	if includeArchives {
+		safeBranch := strings.ReplaceAll(branch, "/", "-")
 		for _, spec := range []struct {
 			format string
 			name   string
 		}{
-			{"tar.gz", branch + ".tar.gz"},
-			{"zip", branch + ".zip"},
+			{"tar.gz", safeBranch + ".tar.gz"},
+			{"zip", safeBranch + ".zip"},
 		} {
 			archPath := filepath.Join(tmpDir, spec.name)
 			if _, err := runGitOutput(dir, "archive", "--format="+spec.format, "--prefix="+repo+"/", "-o", archPath, "HEAD"); err != nil {
@@ -415,14 +425,14 @@ func runCodePush(args []string, stdout, stderr io.Writer) error {
 	tag := fs.String("tag", "", "Optional release tag (e.g. v0.6.0)")
 	live := fs.Bool("live", false, "Deploy live (pure-Go Cloudflare API) immediately after pushing")
 	target := fs.String("target", "prod", "Worker target for --live: prod (dialtone-earth) or test (dialtone-earth-test)")
-	noMirror := fs.Bool("no-mirror", false, "Skip the best-effort one-way mirror of main to GitHub")
+	_ = fs.Bool("no-mirror", true, "Deprecated no-op (dialtone.earth R2 is canonical; GitHub mirroring retired)")
 	noArchive := fs.Bool("no-archive", false, "Skip uploading source tar.gz and zip archives")
 	baseURL := fs.String("url", defaultLiveSiteURL, "Registry base URL")
-	tokenFile := fs.String("token-file", "", "Path to LIVE_CONTROL_TOKEN file")
+	tokenFile := fs.String("token-file", "", "Path to CLI or LIVE_CONTROL_TOKEN file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -436,13 +446,9 @@ func runCodePush(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	pushedBranch := resolvePushBranch(wd, *branch)
-	sha, err := pushCodeBundle(wd, *repo, pushedBranch, *tag, *baseURL, token, !*noArchive, stdout)
-	if err != nil {
+	if _, err := pushCodeBundle(wd, *repo, pushedBranch, *tag, *baseURL, token, !*noArchive, stdout); err != nil {
 		return err
 	}
-	// Cloudflare R2 is canonical and already has the push. GitHub is a downstream
-	// copy only: mirror best-effort; this never changes the exit code.
-	mirrorToGitHub(wd, *repo, pushedBranch, sha, *noMirror, stdout)
 	if *live {
 		return runDeployLive(*target, stdout, stderr)
 	}
@@ -459,7 +465,7 @@ func runCodePull(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -496,22 +502,35 @@ func runCodePull(args []string, stdout, stderr io.Writer) error {
 func runCodeClone(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("code clone", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", "", "Repository slug (optional; can also be passed positionally)")
 	baseURL := fs.String("url", defaultLiveSiteURL, "Registry base URL")
-	tokenFile := fs.String("token-file", "", "Path to LIVE_CONTROL_TOKEN file")
+	tokenFile := fs.String("token-file", "", "Path to CLI or LIVE_CONTROL_TOKEN file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: dialtone-earth code clone <repo> [dir]")
+	repo := strings.TrimSpace(*repoFlag)
+	var targetDir string
+	if repo != "" {
+		if fs.NArg() > 1 {
+			return errors.New("usage: dialtone-earth code clone [--repo <repo>] [dir]")
+		}
+		targetDir = repo
+		if fs.NArg() == 1 {
+			targetDir = fs.Arg(0)
+		}
+	} else {
+		if fs.NArg() < 1 || fs.NArg() > 2 {
+			return errors.New("usage: dialtone-earth code clone <repo> [dir]")
+		}
+		repo = fs.Arg(0)
+		targetDir = repo
+		if fs.NArg() == 2 {
+			targetDir = fs.Arg(1)
+		}
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
-	}
-	repo := fs.Arg(0)
-	targetDir := repo
-	if fs.NArg() == 2 {
-		targetDir = fs.Arg(1)
 	}
 	endpoint := strings.TrimRight(*baseURL, "/") + "/api/code/" + url.PathEscape(repo) + "/bundle"
 	raw, respHeaders, err := registryHTTPDo(http.MethodGet, endpoint, token, nil, nil)
@@ -667,7 +686,7 @@ func runReleaseTag(args []string, stdout, stderr io.Writer) error {
 	if tag == "" {
 		return errors.New("usage: dialtone-earth release tag <vX.Y.Z> [--notes ...] [--build] [--live [--target prod|test]]")
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}
@@ -831,7 +850,7 @@ func runReleaseChannel(args []string, stdout, stderr io.Writer) error {
 		if len(pos) != 2 {
 			return errors.New("usage: dialtone-earth release channel set <channel> <vX.Y.Z> [--repo dialtone]")
 		}
-		token, err := loadLiveControlToken(*tokenFile)
+		token, err := loadPlatformAuthToken(*tokenFile)
 		if err != nil {
 			return err
 		}
@@ -862,7 +881,7 @@ func runReleaseChannel(args []string, stdout, stderr io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		token, err := loadLiveControlToken(*tokenFile)
+		token, err := loadPlatformAuthToken(*tokenFile)
 		if err != nil {
 			return err
 		}
@@ -927,7 +946,7 @@ func promoteTestReleaseChannelToLatest(baseURL, tokenFile string, stdout io.Writ
 		fmt.Fprintf(stdout, "promote: dialtone auto-update channel 'latest' is already at %s\n", latestTag)
 		return latestTag
 	}
-	token, err := loadLiveControlToken(tokenFile)
+	token, err := loadPlatformAuthToken(tokenFile)
 	if err != nil {
 		fmt.Fprintf(stdout, "promote: skipped dialtone channel promote (%v)\n", err)
 		return ""
@@ -1102,7 +1121,7 @@ func runPluginsPublish(args []string, stdout, stderr io.Writer) error {
 	if name == "" {
 		return errors.New("usage: dialtone-earth plugins publish <name> [--from-local] [--version ...] [--file ...]")
 	}
-	token, err := loadLiveControlToken(*tokenFile)
+	token, err := loadPlatformAuthToken(*tokenFile)
 	if err != nil {
 		return err
 	}

@@ -41,6 +41,12 @@ Actions:
   diag        Run or watch automated diagnostic DAG loops across earth, metal, and plugins
   cloud       Run lightweight pure-Go cloud origin and test runner for GCP VMs
   tunnel      Turn the metal origin + tunnel replica on/off per node, status, verify
+  mesh        Durable Object mesh snapshots: per-node ingest keys, publisher on/off/status/preview
+  vm          Manage GCP VMs: list, status, start, restart, stop, safe gcloud exec (replaces timcash/net)
+  bootstrap   Bootstrap dialtone from dialtone.earth onto any GCP VM or SSH host (Linux/macOS/Windows)
+  cf          Safe scoped Cloudflare CLI status and execution (blocks auth mutations)
+  shell       Manage persistent cross-OS bash/PowerShell sessions over Dialtone QUIC (dialtone/shell/1)
+  dialtone    Local Dialtone mesh status, remote QUIC exec, shell, bootstrap, and plugin install
   dev         Start the test dashboard without running tests
   help        Show this help
 
@@ -59,6 +65,11 @@ Flags:
   tunnel status [--node <n>] [--json]       Which nodes serve metal.dialtone.earth (Cloudflare connectors)
   tunnel on|off --node <n> [--dry-run]      Add/remove a node's origin + tunnel replica (off: --all, --purge)
   tunnel verify [--count 10]                Tally which node answers /api/channels/metal/mesh/state
+  vm <list|status|start|restart|stop|exec>  Manage GCE VMs & join dialtone.earth (aliases: gcp, start, restart, stop)
+  bootstrap --gcp <vm>|--ssh <user@host>    Zero-GitHub cross-OS dialtone bootstrap & QUIC shell verification
+  cf <status|exec> [--profile P] [--dry-run] Safe scoped Cloudflare CLI wrapper
+  shell <new|send|capture|ls|interrupt|kill> Persistent remote bash/PowerShell sessions over Dialtone QUIC
+  dialtone <status|bootstrap|install|shell|exec> Local mesh daemon inspection & remote control
   deploy --dry-run [--target prod|test]     Preview the pure-Go Cloudflare API deploy (no changes)
   deploy --live [--target prod|test] [--require-pass]
                            Publish via pure-Go Cloudflare API (no Wrangler fallback; needs CLOUDFLARE_API_TOKEN/ACCOUNT_ID)
@@ -69,10 +80,11 @@ Flags:
   dev --port <port>        Serve the dashboard on another port
 
 How the Cloudflare + Iroh workflow works (zero GitHub, zero Tailscale):
-  code push [--live] [--no-mirror]        Pack git bundle + archives to Cloudflare R2, then best-effort mirror main -> GitHub
-  code pull / code clone <repo> [dir]     Sync or clone a repository directly from dialtone.earth R2
-  release tag v0.6.0 --build [--live --target prod|test]  Tag HEAD, cross-compile 6 binaries + .sha256 to R2, deploy
-  plugins list / plugins info <name>      Discover public Dialtone plugins & live iroh-blobs:// tickets
+  auth login <email>                      1-tap PKCE email sign-in (works for superuser & invited plugin contributors)
+  code push [--live]                      Pack git bundle + archives directly to dialtone.earth R2
+  code pull / code clone <repo> [dir]     Sync or clone any hosted repo/plugin directly from dialtone.earth R2
+  release tag v0.6.0 --build [--live --target prod|test]  Tag HEAD, cross-compile binaries + .sha256 to R2, deploy
+  plugins list / plugins info <name>      Discover Dialtone plugins & live iroh-blobs:// tickets
   plugins publish <name> --from-local     Publish an installed local Dialtone plugin to dialtone.earth
   live watch                              Watch edits -> run synced CDP browser tests -> deploy on pass
 
@@ -130,8 +142,26 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runDiag(args[1:], stdout, stderr)
 	case "cloud":
 		err = runCloud(args[1:], stdout, stderr)
+	case "logs":
+		err = runLogs(args[1:], stdout, stderr)
 	case "tunnel":
 		err = runTunnel(args[1:], stdout, stderr)
+	case "mesh":
+		err = runMesh(args[1:], stdout, stderr)
+	case "vm", "gcp":
+		err = runVM(args[1:], stdout, stderr)
+	case "start", "restart", "stop":
+		err = runVM(args, stdout, stderr)
+	case "bootstrap":
+		err = runBootstrap(args[1:], stdout, stderr)
+	case "cf":
+		err = runCF(args[1:], stdout, stderr)
+	case "shell":
+		err = runShellFleet(args[1:], stdout, stderr)
+	case "dialtone":
+		err = runDialtoneFleet(args[1:], stdout, stderr)
+	case "agent":
+		err = runAgentCLI(args[1:], stdout, stderr)
 	case "dev":
 		err = runDev(args[1:], stdout, stderr)
 	default:
@@ -570,11 +600,8 @@ func runDeploy(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if *dryRun {
-		root, err := projectRoot()
-		if err != nil {
-			return err
-		}
-		return deployWorkerPureGo(root, scriptName, true, stdout, stderr)
+		_ = scriptName
+		return errWorkerDeployMovedToAssembler
 	}
 	if *live {
 		root, err := projectRoot()

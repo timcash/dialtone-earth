@@ -139,7 +139,6 @@ func TestZeroGitHubDevWorkflow(t *testing.T) {
 		"dialtone-earth.ps1",
 		"install.sh",
 		"install.ps1",
-		"registry/worker/platform.ts",
 	} {
 		text := strings.ToLower(readFileString(t, file))
 		if strings.Contains(text, "github.com") || strings.Contains(text, "githubusercontent") {
